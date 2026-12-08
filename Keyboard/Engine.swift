@@ -293,6 +293,12 @@ final class Engine {
                 }
             }
         }
+        // Odd length with an extra letter typed: corrected whole words.
+        if buffer.count % 2 == 1, buffer.count >= 3 {
+            for row in boosted(fuzzy(buffer)) {
+                add(row.0, buffer.count, row.1)
+            }
+        }
         // Completions for an unfinished buffer.
         for row in boosted(prefix(buffer, limit: 30)) {
             add(row.0, buffer.count, row.1)
@@ -325,16 +331,38 @@ final class Engine {
     /// key (one typo), score penalised so exact matches normally win.
     private func fuzzy(_ buffer: String) -> [(String, Int)] {
         let chars = Array(buffer)
-        var best: [String: Int] = [:]
+        var variants = Set<String>()
+        // Adjacent-key substitution (nihj / nihl for nihk).
         for index in chars.indices {
             for neighbour in Self.neighbours[chars[index]] ?? [] {
                 var variant = chars
                 variant[index] = neighbour
-                for row in exact(String(variant), limit: 3) {
-                    let score = row.1 - 1200
-                    if best[row.0] == nil || score > best[row.0]! {
-                        best[row.0] = score
-                    }
+                variants.insert(String(variant))
+            }
+        }
+        // Transposed letters (nhik for nihk).
+        if chars.count >= 2 {
+            for index in 0..<(chars.count - 1) {
+                var variant = chars
+                variant.swapAt(index, index + 1)
+                variants.insert(String(variant))
+            }
+        }
+        // One extra letter typed (nihkk / niuhk): delete one.
+        if chars.count >= 3, (chars.count - 1) % 2 == 0 {
+            for index in chars.indices {
+                var variant = chars
+                variant.remove(at: index)
+                variants.insert(String(variant))
+            }
+        }
+        variants.remove(buffer)
+        var best: [String: Int] = [:]
+        for variant in variants {
+            for row in exact(variant, limit: 3) {
+                let score = row.1 - 900
+                if best[row.0] == nil || score > best[row.0]! {
+                    best[row.0] = score
                 }
             }
         }
