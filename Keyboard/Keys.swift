@@ -74,12 +74,19 @@ final class KeyButton: UIControl {
     override func layoutSubviews() {
         super.layoutSubviews()
         altLabel.frame = CGRect(x: 0, y: 2, width: bounds.width, height: 14)
-        let hasHint = hintLabel.text != nil
-        let top: CGFloat = altLabel.text == nil ? 0 : 6
-        let bottom: CGFloat = hasHint ? 13 : 0
-        mainLabel.frame = CGRect(x: 0, y: top, width: bounds.width,
-                                 height: bounds.height - top - bottom)
         hintLabel.frame = CGRect(x: 1, y: bounds.height - 15, width: bounds.width - 2, height: 13)
+        if altLabel.text != nil, hintLabel.text != nil {
+            // Letter sits midway between the alternate symbol above and
+            // the final hint below, so both gaps look equal.
+            let centerY = (altLabel.frame.midY + hintLabel.frame.midY) / 2
+            mainLabel.frame = CGRect(x: 0, y: centerY - 15,
+                                     width: bounds.width, height: 30)
+        } else {
+            let top: CGFloat = altLabel.text == nil ? 0 : 6
+            let bottom: CGFloat = hintLabel.text == nil ? 0 : 13
+            mainLabel.frame = CGRect(x: 0, y: top, width: bounds.width,
+                                     height: bounds.height - top - bottom)
+        }
     }
 
     private func setHighlighted(_ highlighted: Bool) {
