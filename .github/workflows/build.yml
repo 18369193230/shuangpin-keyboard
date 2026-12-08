@@ -9,6 +9,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Build dictionary
+        run: |
+          mkdir -p dict-src
+          curl -fsSL -o dict-src/8105.dict.yaml https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/8105.dict.yaml
+          curl -fsSL -o dict-src/base.dict.yaml https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/base.dict.yaml
+          python3 tools/build_dict.py
+          ls -la Keyboard/dict.db
+
       - name: Install XcodeGen
         run: brew install xcodegen
 
@@ -31,11 +39,11 @@ jobs:
         run: |
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/Shuangpin.app Payload/
-          zip -qry Shuangpin-verify.ipa Payload
-          ls -la Shuangpin-verify.ipa
-          unzip -l Shuangpin-verify.ipa | grep -E 'appex|Info.plist'
+          zip -qry Shuangpin.ipa Payload
+          ls -la Shuangpin.ipa
+          unzip -l Shuangpin.ipa
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Shuangpin-verify-ipa
-          path: Shuangpin-verify.ipa
+          name: Shuangpin-ipa
+          path: Shuangpin.ipa
