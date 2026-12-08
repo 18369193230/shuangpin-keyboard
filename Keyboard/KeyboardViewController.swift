@@ -28,6 +28,7 @@ final class KeyboardViewController: UIInputViewController {
     private var clipboardTimer: Timer?
     private var punctuationBarVisible = false
     private var candidateExpanded = false
+    private var expandSingleOnly = false
     private var markedTextActive = false
     private var cursorDragLast: CGPoint = .zero
     private var cursorDragRemainderX: CGFloat = 0
@@ -51,6 +52,8 @@ final class KeyboardViewController: UIInputViewController {
     private let expandOverlay = UIView()
     private let expandScroll = UIScrollView()
     private let expandStack = UIStackView()
+    private let expandCodeLabel = UILabel()
+    private let expandSegment = UISegmentedControl(items: ["词频", "单字"])
     private let contentView = UIView()
     private let flashLabel = UILabel()
 
@@ -221,17 +224,58 @@ final class KeyboardViewController: UIInputViewController {
             expandOverlay.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             expandOverlay.trailingAnchor.constraint(equalTo: view.trailingAnchor)
         ])
+        expandCodeLabel.font = .systemFont(ofSize: 15)
+        expandCodeLabel.textColor = .secondaryLabel
+        expandCodeLabel.translatesAutoresizingMaskIntoConstraints = false
+        expandOverlay.addSubview(expandCodeLabel)
+        expandSegment.selectedSegmentIndex = 0
+        expandSegment.translatesAutoresizingMaskIntoConstraints = false
+        expandSegment.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            self.expandSingleOnly = self.expandSegment.selectedSegmentIndex == 1
+            self.refreshTopBar()
+        }, for: .valueChanged)
+        expandOverlay.addSubview(expandSegment)
+        let expandDelete = UIButton(type: .system)
+        expandDelete.setTitle("⌫", for: .normal)
+        expandDelete.titleLabel?.font = .systemFont(ofSize: 22)
+        expandDelete.setTitleColor(.label, for: .normal)
+        expandDelete.backgroundColor = UIColor.systemGray4
+        expandDelete.translatesAutoresizingMaskIntoConstraints = false
+        expandDelete.addAction(UIAction { [weak self] _ in
+            _ = self?.deleteStep()
+        }, for: .touchUpInside)
+        expandOverlay.addSubview(expandDelete)
+        NSLayoutConstraint.activate([
+            expandCodeLabel.leadingAnchor.constraint(
+                equalTo: expandOverlay.leadingAnchor, constant: 12),
+            expandCodeLabel.topAnchor.constraint(
+                equalTo: expandOverlay.topAnchor, constant: 10),
+            expandSegment.centerXAnchor.constraint(
+                equalTo: expandOverlay.centerXAnchor),
+            expandSegment.topAnchor.constraint(
+                equalTo: expandOverlay.topAnchor, constant: 6),
+            expandSegment.widthAnchor.constraint(equalToConstant: 180),
+            expandDelete.trailingAnchor.constraint(
+                equalTo: expandOverlay.trailingAnchor),
+            expandDelete.bottomAnchor.constraint(
+                equalTo: expandOverlay.bottomAnchor),
+            expandDelete.widthAnchor.constraint(equalToConstant: 72),
+            expandDelete.heightAnchor.constraint(equalToConstant: 50)
+        ])
         expandScroll.showsVerticalScrollIndicator = true
         expandScroll.translatesAutoresizingMaskIntoConstraints = false
         expandOverlay.addSubview(expandScroll)
         NSLayoutConstraint.activate([
-            expandScroll.topAnchor.constraint(equalTo: expandOverlay.topAnchor),
-            expandScroll.bottomAnchor.constraint(equalTo: expandOverlay.bottomAnchor),
-            expandScroll.leadingAnchor.constraint(equalTo: expandOverlay.leadingAnchor, constant: 8),
-            expandScroll.trailingAnchor.constraint(equalTo: expandOverlay.trailingAnchor, constant: -8)
+            expandScroll.topAnchor.constraint(
+                equalTo: expandOverlay.topAnchor, constant: 42),
+            expandScroll.bottomAnchor.constraint(
+                equalTo: expandOverlay.bottomAnchor, constant: -50),
+            expandScroll.leadingAnchor.constraint(equalTo: expandOverlay.leadingAnchor),
+            expandScroll.trailingAnchor.constraint(equalTo: expandOverlay.trailingAnchor)
         ])
         expandStack.axis = .vertical
-        expandStack.spacing = 4
+        expandStack.spacing = 0
         expandStack.alignment = .leading
         expandStack.translatesAutoresizingMaskIntoConstraints = false
         expandScroll.addSubview(expandStack)
@@ -259,38 +303,61 @@ final class KeyboardViewController: UIInputViewController {
             for: .normal)
         guard show else { return }
         view.bringSubviewToFront(expandOverlay)
+        // Header like WeChat: code on the left (ni'hk), 词频/单字 tabs.
+        var pairs: [String] = []
+        var rest = buffer
+        while rest.count >= 2 {
+            pairs.append(String(rest.prefix(2)))
+            rest = String(rest.dropFirst(2))
+        }
+        if !rest.isEmpty { pairs.append(rest) }
+        expandCodeLabel.text = pairs.joined(separator: "'")
         expandStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        let maxWidth = max(view.bounds.width - 16, 200)
-        var row = UIStackView()
-        row.axis = .horizontal
-        row.spacing = 2
-        row.alignment = .center
-        var rowWidth: CGFloat = 0
-        func flushRow() {
-            if !row.arrangedSubviews.isEmpty { expandStack.addArrangedSubview(row) }
-            row = UIStackView()
+        let shown = candidates.enumerated().filter {
+            !expandSingleOnly || $0.element.text.count == 1
+        }
+        let columns = 5
+        let cellWidth = max(view.bounds.width, 200) / CGFloat(columns)
+        var index = 0
+        while index < shown.count {
+            let row = UIStackView()
             row.axis = .horizontal
-            row.spacing = 2
+            row.spacing = 0
             row.alignment = .center
-            rowWidth = 0
-        }
-        for (offset, candidate) in candidates.enumerated() {
-            let button = candidateButton(title: candidate.text)
-            if offset == 0 {
-                button.setTitleColor(UIColor.systemGreen, for: .normal)
-                button.titleLabel?.font = .systemFont(ofSize: 20, weight: .semibold)
+            for _ in 0..<columns {
+                if index < shown.count {
+                    let (offset, candidate) = shown[index]
+                    let button = candidateButton(title: candidate.text)
+                    if offset == 0, !expandSingleOnly {
+                        button.setTitleColor(UIColor.systemGreen, for: .normal)
+                        button.titleLabel?.font = .systemFont(
+                            ofSize: 20, weight: .semibold)
+                    }
+                    button.tag = offset
+                    button.addTarget(self,
+                                     action: #selector(candidateTapped(_:)),
+                                     for: .touchUpInside)
+                    button.widthAnchor.constraint(
+                        equalToConstant: cellWidth).isActive = true
+                    button.heightAnchor.constraint(
+                        equalToConstant: 50).isActive = true
+                    row.addArrangedSubview(button)
+                    index += 1
+                } else {
+                    let spacer = UIView()
+                    spacer.widthAnchor.constraint(
+                        equalToConstant: cellWidth).isActive = true
+                    row.addArrangedSubview(spacer)
+                }
             }
-            button.tag = offset
-            button.addTarget(self, action: #selector(candidateTapped(_:)),
-                             for: .touchUpInside)
-            let width = CGFloat(candidate.text.count) * 24 + 24
-            if rowWidth + width > maxWidth, !row.arrangedSubviews.isEmpty {
-                flushRow()
-            }
-            row.addArrangedSubview(button)
-            rowWidth += width
+            expandStack.addArrangedSubview(row)
+            let separator = UIView()
+            separator.backgroundColor = UIColor.separator
+            separator.heightAnchor.constraint(equalToConstant: 0.5).isActive = true
+            separator.widthAnchor.constraint(
+                equalToConstant: max(view.bounds.width, 200)).isActive = true
+            expandStack.addArrangedSubview(separator)
         }
-        flushRow()
         expandScroll.setContentOffset(.zero, animated: false)
     }
 
