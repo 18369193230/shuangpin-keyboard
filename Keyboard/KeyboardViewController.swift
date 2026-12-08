@@ -24,6 +24,8 @@ final class KeyboardViewController: UIInputViewController {
     private var llmMarkedWords: Set<String> = []
     private var llmTask: Task<Void, Never>?
     private var sentenceTask: Task<Void, Never>?
+    private var expandDragDistance: CGFloat = 0
+    private var expandPan: UIPanGestureRecognizer?
     private var llmGeneration = 0
     private var llmCache: [String: [String]] = [:]
     private var deleteRestoreStack: [DeletedUnit] = []
@@ -176,8 +178,8 @@ final class KeyboardViewController: UIInputViewController {
             toolbarStack.trailingAnchor.constraint(equalTo: topBar.trailingAnchor, constant: -16)
         ])
 
-        let emoji = toolbarButton(systemImage: "face.smiling") { [weak self] in self?.showPanel(.emoji) }
-        let clipboard = toolbarButton(systemImage: "doc.on.clipboard") { [weak self] in
+        let emoji = toolbarButton(systemImage: "face.smiling.inverse") { [weak self] in self?.showPanel(.emoji) }
+        let clipboard = toolbarButton(systemImage: "list.clipboard") { [weak self] in
             guard let self else { return }
             ClipboardStore.shared.captureIfChanged(hasFullAccess: self.hasFullAccess, force: true)
             self.showPanel(.clipboard)
@@ -257,8 +259,8 @@ final class KeyboardViewController: UIInputViewController {
         // Nearly opaque: the expanded grid must hide the keys under it.
         expandOverlay.backgroundColor = UIColor {
             $0.userInterfaceStyle == .dark
-                ? UIColor(white: 0.10, alpha: 0.96)
-                : UIColor(white: 0.96, alpha: 0.96)
+                ? UIColor(white: 0.12, alpha: 1)
+                : UIColor(white: 0.96, alpha: 1)
         }
         expandOverlay.isHidden = true
         expandOverlay.translatesAutoresizingMaskIntoConstraints = false
@@ -323,6 +325,11 @@ final class KeyboardViewController: UIInputViewController {
                 equalTo: expandOverlay.bottomAnchor),
             expandSidebar.widthAnchor.constraint(equalToConstant: 64)
         ])
+        let pan = UIPanGestureRecognizer(
+            target: self, action: #selector(expandPanned(_:)))
+        pan.delegate = self
+        expandPan = pan
+        expandScroll.addGestureRecognizer(pan)
         expandScroll.showsVerticalScrollIndicator = true
         expandScroll.canCancelContentTouches = true
         expandScroll.delaysContentTouches = false
@@ -351,6 +358,16 @@ final class KeyboardViewController: UIInputViewController {
         ])
     }
 
+    @objc private func expandPanned(_ gesture: UIPanGestureRecognizer) {
+        let t = gesture.translation(in: expandScroll)
+        expandDragDistance = max(abs(t.x), abs(t.y))
+        if gesture.state == .ended || gesture.state == .cancelled {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                [weak self] in self?.expandDragDistance = 0
+            }
+        }
+    }
+
     /// Expanded candidate grid (下拉选词): all candidates laid out in
     /// rows over the keyboard area instead of one long horizontal strip.
     private func refreshExpandOverlay() {
@@ -358,7 +375,8 @@ final class KeyboardViewController: UIInputViewController {
         expandOverlay.isHidden = !show
         // Expanded grid replaces the candidate strip; otherwise its
         // first row duplicates the strip above it.
-        candidateScroll.isHidden = show
+        candidateScroll.alpha = show ? 0 : 1
+        candidateScroll.isUserInteractionEnabled = !show
         expandButton.isHidden = buffer.isEmpty || candidates.count <= 6
         clearAssocButton.isHidden = !(buffer.isEmpty && calcCandidates.isEmpty
                                       && !assocSuggestions.isEmpty)
@@ -429,7 +447,8 @@ final class KeyboardViewController: UIInputViewController {
                             ofSize: 20, weight: .semibold)
                     }
                     button.addAction(UIAction { [weak self] _ in
-                        guard let self else { return }
+                        guard let self, self.expandDragDistance < 10
+                        else { return }
                         self.feedback()
                         self.selectCandidate(candidate)
                     }, for: .touchUpInside)
@@ -486,10 +505,10 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    private func toolbarButton(systemImage: String, size: CGFloat = 28,
+    private func toolbarButton(systemImage: String, size: CGFloat = 26,
                                action: @escaping () -> Void) -> UIButton {
         let button = UIButton(type: .system)
-        let config = UIImage.SymbolConfiguration(pointSize: 17, weight: .regular)
+        let config = UIImage.SymbolConfiguration(pointSize: 14, weight: .regular)
         button.setImage(UIImage(systemName: systemImage, withConfiguration: config),
                         for: .normal)
         button.tintColor = .label
@@ -612,6 +631,9 @@ final class KeyboardViewController: UIInputViewController {
         button.titleLabel?.font = .systemFont(ofSize: 20)
         button.setTitleColor(.label, for: .normal)
         button.contentEdgeInsets = UIEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
+        button.titleLabel?.adjustsFontSizeToFitWidth = true
+        button.titleLabel?.minimumScaleFactor = 0.55
+        button.titleLabel?.lineBreakMode = .byClipping
         return button
     }
 
@@ -1645,6 +1667,7 @@ extension KeyboardViewController: UIGestureRecognizerDelegate {
         _ gestureRecognizer: UIGestureRecognizer,
         shouldReceive touch: UITouch
     ) -> Bool {
+        if gestureRecognizer === expandPan { return true }
         // Panels (clipboard etc.) own their gestures; the cursor pan
         // must not compete with swipe actions there.
         guard panel == .letters || panel == .numbers else { return false }
