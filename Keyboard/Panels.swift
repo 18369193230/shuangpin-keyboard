@@ -98,7 +98,7 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
             bar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
             bar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             bar.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
-            bar.heightAnchor.constraint(equalToConstant: 42)
+            bar.heightAnchor.constraint(equalToConstant: 34)
         ])
         selectCategory(1)
     }
@@ -112,7 +112,7 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
             button.tintColor = i == index ? .label : .tertiaryLabel
             button.backgroundColor = i == index
                 ? UIColor(white: 1, alpha: 0.12) : .clear
-            button.layer.cornerRadius = 21
+            button.layer.cornerRadius = 17
         }
         collectionView.reloadData()
         collectionView.setContentOffset(.zero, animated: false)
