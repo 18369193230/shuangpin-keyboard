@@ -37,7 +37,7 @@ final class KeyboardViewController: UIInputViewController {
     private var hapticIntensity: Double = {
         let defaults = UserDefaults.standard
         return defaults.object(forKey: "haptic_intensity") == nil
-            ? 0.6 : defaults.double(forKey: "haptic_intensity")
+            ? 0.75 : defaults.double(forKey: "haptic_intensity")
     }()
 
     private let topBar = UIView()
@@ -89,6 +89,7 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        hapticGenerator.prepare()
         ClipboardStore.shared.captureIfChanged(hasFullAccess: hasFullAccess)
         clipboardTimer?.invalidate()
         clipboardTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
@@ -221,7 +222,7 @@ final class KeyboardViewController: UIInputViewController {
                     guard let self else { return }
                     self.punctuationBarVisible = false
                     self.commitBuffer()
-                    self.textDocumentProxy.insertText(mark)
+                    self.insertPairedSymbol(mark)
                     self.refreshTopBar()
                 }, for: .touchUpInside)
                 candidateStack.addArrangedSubview(button)
@@ -444,7 +445,7 @@ final class KeyboardViewController: UIInputViewController {
                 guard let self else { return }
                 self.feedback()
                 self.commitBuffer()
-                self.textDocumentProxy.insertText(alternate)
+                self.insertPairedSymbol(alternate)
             }
         }
         return key
@@ -804,7 +805,7 @@ final class KeyboardViewController: UIInputViewController {
             guard let self else { return }
             self.feedback()
             self.commitBuffer(clearCalc: false)
-            self.textDocumentProxy.insertText(symbol)
+            self.insertPairedSymbol(symbol)
             if !self.calcBuffer.isEmpty, symbol.count == 1,
                "+-×÷%().0123456789".contains(symbol) {
                 self.calcBuffer += symbol
@@ -812,13 +813,6 @@ final class KeyboardViewController: UIInputViewController {
             } else {
                 self.calcBuffer = ""
                 self.refreshTopBar()
-            }
-            // Paired brackets: leave the cursor between the pair.
-            let pairs = ["（）", "【】", "《》", "〈〉", "「」", "『』",
-                         "〔〕", "〖〗", "［］", "｛｝", "()", "[]", "{}",
-                         "<>", "\"\"", "''", "“”", "‘’"]
-            if pairs.contains(symbol) {
-                self.textDocumentProxy.adjustTextPosition(byCharacterOffset: -1)
             }
         }
         panelView.onBack = { [weak self] in self?.showPanel(.letters) }
@@ -838,17 +832,43 @@ final class KeyboardViewController: UIInputViewController {
         return panelView
     }
 
+    /// Insert a symbol, auto-completing paired symbols: typing the
+    /// left half inserts both halves with the cursor in the middle.
+    private func insertPairedSymbol(_ symbol: String) {
+        let closing: [String: String] = [
+            "\"": "\"", "'": "'", "“": "”", "‘": "’",
+            "《": "》", "「": "」", "『": "』", "（": "）",
+            "(": ")", "[": "]", "{": "}", "<": ">",
+            "【": "】", "〈": "〉", "〔": "〕", "〖": "〗",
+            "［": "］", "｛": "｝"]
+        if let right = closing[symbol] {
+            textDocumentProxy.insertText(symbol + right)
+            textDocumentProxy.adjustTextPosition(byCharacterOffset: -1)
+            return
+        }
+        textDocumentProxy.insertText(symbol)
+        let pairs = ["（）", "【】", "《》", "〈〉", "「」", "『』",
+                     "〔〕", "〖〗", "［］", "｛｝", "()", "[]", "{}",
+                     "<>", "\"\"", "''", "“”", "‘’"]
+        if pairs.contains(symbol) {
+            textDocumentProxy.adjustTextPosition(byCharacterOffset: -1)
+        }
+    }
+
     // MARK: - Input actions
 
     /// Haptic feedback only, no keyboard sound. Intensity is adjustable
     /// in the settings panel; 0 turns it off. Needs Full Access on iOS.
+    /// One prepared rigid generator reused for every key press:
+    /// creating a generator per tap adds latency, which reads as a
+    /// soft membrane instead of a solid key.
+    private let hapticGenerator = UIImpactFeedbackGenerator(style: .rigid)
+
     private func feedback(scale: Double = 1) {
         guard hasFullAccess, hapticIntensity > 0.01 else { return }
-        let style: UIImpactFeedbackGenerator.FeedbackStyle =
-            hapticIntensity < 0.34 ? .light : (hapticIntensity < 0.67 ? .medium : .heavy)
-        let generator = UIImpactFeedbackGenerator(style: style)
-        generator.prepare()
-        generator.impactOccurred(intensity: CGFloat(min(1, hapticIntensity * scale)))
+        hapticGenerator.impactOccurred(
+            intensity: CGFloat(min(1, hapticIntensity * scale)))
+        hapticGenerator.prepare()
     }
 
     private func letterTapped(_ letter: String) {
