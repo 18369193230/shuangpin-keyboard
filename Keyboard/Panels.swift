@@ -246,7 +246,17 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
     private var showingPhrases: Bool { segmented.selectedSegmentIndex == 1 }
     private var earlierExpanded = false
 
+    private var lastSignature = ""
     func reload() {
+        // The 1.5s capture timer calls this constantly; reloading
+        // unconditionally recreated cells and snapped swiped cards
+        // shut. Only reload when content actually changed.
+        let signature = showingPhrases
+            ? phrases.joined(separator: "\u{1}")
+            : ClipboardStore.shared.items
+                .map { $0.text }.joined(separator: "\u{1}")
+        guard signature != lastSignature else { return }
+        lastSignature = signature
         tableView.reloadData()
         let empty = showingPhrases ? phrases.isEmpty
             : ClipboardStore.shared.items.isEmpty
@@ -423,11 +433,11 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
             cell.contentView.addSubview(actions)
             NSLayoutConstraint.activate([
                 actions.topAnchor.constraint(
-                    equalTo: cell.contentView.topAnchor, constant: 4),
+                    equalTo: cell.contentView.topAnchor, constant: 6),
                 actions.bottomAnchor.constraint(
-                    equalTo: cell.contentView.bottomAnchor, constant: -4),
+                    equalTo: cell.contentView.bottomAnchor, constant: -6),
                 actions.trailingAnchor.constraint(
-                    equalTo: cell.contentView.trailingAnchor, constant: -12)
+                    equalTo: cell.contentView.trailingAnchor, constant: -16)
             ])
         }
         let card = UIView()
