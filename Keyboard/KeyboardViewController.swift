@@ -24,6 +24,7 @@ final class KeyboardViewController: UIInputViewController {
     private var llmMarkedWords: Set<String> = []
     private var llmTask: Task<Void, Never>?
     private var llmGeneration = 0
+    private var llmCache: [String: [String]] = [:]
     private var deleteRestoreStack: [DeletedUnit] = []
     private var clipboardTimer: Timer?
     private var punctuationBarVisible = false
@@ -1262,33 +1263,53 @@ final class KeyboardViewController: UIInputViewController {
 
     /// Ask the configured large model for next-word suggestions.
     /// Local candidates always come first; this fills in asynchronously.
+    /// Large-model words always lead the association bar, in the
+    /// order they were generated, ahead of local suggestions.
+    private func insertLLMWord(_ word: String) {
+        llmMarkedWords.insert(word)
+        assocSuggestions.removeAll { $0 == word }
+        let insertAt = assocSuggestions.prefix(
+            while: { llmMarkedWords.contains($0) }).count
+        assocSuggestions.insert(word, at: insertAt)
+        assocSuggestions = Array(assocSuggestions.prefix(16))
+    }
+
     private func scheduleLLMPrediction() {
         let config = LLMConfig.load()
         guard config.isReady, panel == .letters, chineseMode,
               buffer.isEmpty,
               let before = textDocumentProxy.documentContextBeforeInput,
               !before.isEmpty else { return }
-        let context = String(before.suffix(60))
+        let context = String(before.suffix(40))
+        if let cached = llmCache[context] {
+            for suggestion in cached { insertLLMWord(suggestion) }
+            refreshTopBar()
+            return
+        }
         llmGeneration += 1
         let generation = llmGeneration
         llmTask?.cancel()
         llmTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 150_000_000)
-            guard !Task.isCancelled,
-                  let suggestions = try? await LLMClient.predict(
-                    context: context, config: config) else { return }
+            guard !Task.isCancelled else { return }
+            let suggestions = (try? await LLMClient.predictStream(
+                context: context, config: config) { [weak self] word in
+                Task { @MainActor in
+                    guard let self, generation == self.llmGeneration,
+                          self.buffer.isEmpty, self.panel == .letters else { return }
+                    self.insertLLMWord(word)
+                    self.refreshTopBar()
+                }
+            }) ?? []
             await MainActor.run {
                 guard let self, generation == self.llmGeneration,
                       self.buffer.isEmpty, self.panel == .letters,
                       self.textDocumentProxy.documentContextBeforeInput?
                         .hasSuffix(context) == true else { return }
+                self.llmCache[context] = suggestions
+                if self.llmCache.count > 200 { self.llmCache.removeAll() }
                 for suggestion in suggestions {
-                    self.llmMarkedWords.insert(suggestion)
-                    if !self.assocSuggestions.contains(suggestion) {
-                        self.assocSuggestions.append(suggestion)
-                    }
+                    self.insertLLMWord(suggestion)
                 }
-                self.assocSuggestions = Array(self.assocSuggestions.prefix(16))
                 self.refreshTopBar()
             }
         }
