@@ -6,7 +6,7 @@ final class KeyButton: UIControl {
     var onTap: (() -> Void)?
     var onAlternate: (() -> Void)?
     var onLongPress: (() -> Void)?
-    /// Drag support (used by the space key to slide the cursor).
+    /// Drag support: sliding on any key (except delete) moves the cursor.
     var onDragBegan: (() -> Void)?
     var onDragChanged: ((CGPoint) -> Void)?
     var onDragEnded: (() -> Void)?
@@ -129,11 +129,18 @@ final class KeyButton: UIControl {
         let point = touch.location(in: self)
         if onDragChanged != nil {
             let translation = CGPoint(x: point.x - startPoint.x, y: point.y - startPoint.y)
-            if !dragging, hypot(translation.x, translation.y) > 10 {
-                dragging = true
-                longPressTimer?.invalidate()
-                hidePopup()
-                onDragBegan?()
+            if !dragging {
+                // A mostly-upward swipe on a key with an alternate keeps
+                // firing the alternate; other directions slide the cursor.
+                let upwardAlternate = onAlternate != nil
+                    && translation.y < -10
+                    && abs(translation.y) > abs(translation.x) * 1.5
+                if !upwardAlternate, hypot(translation.x, translation.y) > 10 {
+                    dragging = true
+                    longPressTimer?.invalidate()
+                    hidePopup()
+                    onDragBegan?()
+                }
             }
             if dragging {
                 onDragChanged?(translation)
@@ -178,8 +185,6 @@ final class DeleteKey: UIControl {
     /// Delete one unit; return what was deleted so it can be restored.
     var onDeleteStep: (() -> String?)?
     var onRestoreStep: ((String) -> Void)?
-    /// (deletedCount, deletedTextInOriginalOrder) for a floating preview.
-    var onStackChanged: ((Int, String) -> Void)?
     var onTouchEnded: (() -> Void)?
 
     var keyBackground: UIColor = UIColor.systemGray4 {
@@ -223,22 +228,16 @@ final class DeleteKey: UIControl {
         backgroundColor = highlighted ? UIColor.systemGray3 : keyBackground
     }
 
-    private func notify() {
-        onStackChanged?(stack.count, stack.reversed().joined())
-    }
-
     @discardableResult
     private func performDelete() -> Bool {
         guard let unit = onDeleteStep?() else { return false }
         stack.append(unit)
-        notify()
         return true
     }
 
     private func performRestore() {
         guard let unit = stack.popLast() else { return }
         onRestoreStep?(unit)
-        notify()
     }
 
     private func scheduleRepeat(delay: TimeInterval) {
