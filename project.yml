@@ -22,6 +22,7 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: 自然双拼
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CFBundleIcons:
           CFBundlePrimaryIcon:
             CFBundleIconFiles:
@@ -40,7 +41,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.bianyuan.shuangpin
         MARKETING_VERSION: "1.0"
-        CURRENT_PROJECT_VERSION: "13"
+        CURRENT_PROJECT_VERSION: "14"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -74,7 +75,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.bianyuan.shuangpin.keyboard
         MARKETING_VERSION: "1.0"
-        CURRENT_PROJECT_VERSION: "13"
+        CURRENT_PROJECT_VERSION: "14"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1"
         OTHER_LDFLAGS: "-lsqlite3"
