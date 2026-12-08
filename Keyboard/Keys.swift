@@ -6,6 +6,10 @@ final class KeyButton: UIControl {
     var onTap: (() -> Void)?
     var onAlternate: (() -> Void)?
     var onLongPress: (() -> Void)?
+    /// Drag support (used by the space key to slide the cursor).
+    var onDragBegan: (() -> Void)?
+    var onDragChanged: ((CGPoint) -> Void)?
+    var onDragEnded: (() -> Void)?
 
     var keyBackground: UIColor = .white {
         didSet { if !isHighlightedKey { backgroundColor = keyBackground } }
@@ -19,6 +23,7 @@ final class KeyButton: UIControl {
     private var startPoint: CGPoint = .zero
     private var alternateFired = false
     private var longPressFired = false
+    private var dragging = false
     private var longPressTimer: Timer?
     private var isHighlightedKey = false
 
@@ -106,6 +111,7 @@ final class KeyButton: UIControl {
         startPoint = touch.location(in: self)
         alternateFired = false
         longPressFired = false
+        dragging = false
         setHighlighted(true)
         showPopup()
         if onLongPress != nil {
@@ -121,6 +127,19 @@ final class KeyButton: UIControl {
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let touch = touches.first, !alternateFired, !longPressFired else { return }
         let point = touch.location(in: self)
+        if onDragChanged != nil {
+            let translation = CGPoint(x: point.x - startPoint.x, y: point.y - startPoint.y)
+            if !dragging, hypot(translation.x, translation.y) > 10 {
+                dragging = true
+                longPressTimer?.invalidate()
+                hidePopup()
+                onDragBegan?()
+            }
+            if dragging {
+                onDragChanged?(translation)
+                return
+            }
+        }
         if point.y - startPoint.y < -26, onAlternate != nil {
             alternateFired = true
             longPressTimer?.invalidate()
@@ -133,7 +152,10 @@ final class KeyButton: UIControl {
         longPressTimer?.invalidate()
         setHighlighted(false)
         hidePopup()
-        if !alternateFired && !longPressFired {
+        if dragging {
+            dragging = false
+            onDragEnded?()
+        } else if !alternateFired && !longPressFired {
             onTap?()
         }
     }
@@ -142,6 +164,10 @@ final class KeyButton: UIControl {
         longPressTimer?.invalidate()
         setHighlighted(false)
         hidePopup()
+        if dragging {
+            dragging = false
+            onDragEnded?()
+        }
     }
 }
 
