@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import SQLite3
 
@@ -8,7 +9,25 @@ struct Candidate {
     let score: Int
 }
 
-/// Natural-code double pinyin engine backed by a bundled SQLite dictionary.
+/// One cloud dictionary in the catalog hosted at jtcdm.xyz/shuangpin/.
+/// The app package ships without any dictionary; dictionaries are imported
+/// on demand and can be maintained server-side without an app update.
+struct CloudDictionary: Codable {
+    let id: String
+    let name: String
+    let version: String
+    let url: String
+    let sha256: String
+    let bytes: Int
+    let entries: Int
+    let description: String?
+}
+
+private struct DictionaryCatalog: Codable {
+    let dictionaries: [CloudDictionary]
+}
+
+/// Natural-code double pinyin engine backed by an imported SQLite dictionary.
 /// Codes are two letters per syllable, so a buffer splits cleanly into pairs.
 final class Engine {
     static let shared = Engine()
@@ -16,16 +35,171 @@ final class Engine {
     private var db: OpaquePointer?
     private var userCounts: [String: Int] = [:]
     private let userCountsURL: URL
+    private let dictsURL: URL
+
+    static let catalogURL = URL(string: "https://jtcdm.xyz/shuangpin/manifest.json")!
+
+    var hasDictionary: Bool { db != nil }
+
+    var activeDictionaryID: String? {
+        UserDefaults.standard.string(forKey: "active_dict_id")
+    }
 
     private init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         userCountsURL = docs.appendingPathComponent("user_counts.json")
+        dictsURL = docs.appendingPathComponent("dicts", isDirectory: true)
         if let data = try? Data(contentsOf: userCountsURL),
            let decoded = try? JSONDecoder().decode([String: Int].self, from: data) {
             userCounts = decoded
         }
-        if let path = Bundle.main.path(forResource: "dict", ofType: "db") {
-            sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil)
+        if let active = activeDictionaryID {
+            openDictionary(id: active)
+        }
+    }
+
+    // MARK: - Cloud dictionary import
+
+    private func dictionaryURL(id: String) -> URL {
+        dictsURL.appendingPathComponent("\(id).db")
+    }
+
+    func importedVersion(id: String) -> String? {
+        let versions = UserDefaults.standard
+            .dictionary(forKey: "dict_versions") as? [String: String]
+        guard FileManager.default.fileExists(atPath: dictionaryURL(id: id).path)
+        else { return nil }
+        return versions?[id]
+    }
+
+    @discardableResult
+    private func openDictionary(id: String) -> Bool {
+        if let db { sqlite3_close(db) }
+        db = nil
+        let path = dictionaryURL(id: id).path
+        guard FileManager.default.fileExists(atPath: path),
+              sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK
+        else { return false }
+        UserDefaults.standard.set(id, forKey: "active_dict_id")
+        return true
+    }
+
+    func fetchCatalog(completion: @escaping (Result<[CloudDictionary], Error>) -> Void) {
+        var request = URLRequest(url: Self.catalogURL)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 20
+        URLSession.shared.dataTask(with: request) { data, _, error in
+            DispatchQueue.main.async {
+                if let error {
+                    completion(.failure(error))
+                    return
+                }
+                guard let data,
+                      let catalog = try? JSONDecoder()
+                          .decode(DictionaryCatalog.self, from: data)
+                else {
+                    completion(.failure(EngineError.badCatalog))
+                    return
+                }
+                completion(.success(catalog.dictionaries))
+            }
+        }.resume()
+    }
+
+    /// Download (or reuse) a dictionary, verify it, and make it active.
+    func importDictionary(_ dictionary: CloudDictionary,
+                          completion: @escaping (Result<Void, Error>) -> Void) {
+        if importedVersion(id: dictionary.id) == dictionary.version {
+            let ok = openDictionary(id: dictionary.id)
+            DispatchQueue.main.async {
+                completion(ok ? .success(()) : .failure(EngineError.badDictionary))
+            }
+            return
+        }
+        guard let url = URL(string: dictionary.url) else {
+            completion(.failure(EngineError.badCatalog))
+            return
+        }
+        var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 120
+        URLSession.shared.downloadTask(with: request) { [weak self] tempURL, _, error in
+            guard let self else { return }
+            let finish: (Result<Void, Error>) -> Void = { result in
+                DispatchQueue.main.async { completion(result) }
+            }
+            if let error {
+                finish(.failure(error))
+                return
+            }
+            guard let tempURL,
+                  Self.sha256(of: tempURL) == dictionary.sha256.lowercased(),
+                  Self.isValidDictionary(at: tempURL)
+            else {
+                finish(.failure(EngineError.badDictionary))
+                return
+            }
+            do {
+                try FileManager.default.createDirectory(
+                    at: self.dictsURL, withIntermediateDirectories: true)
+                let destination = self.dictionaryURL(id: dictionary.id)
+                if FileManager.default.fileExists(atPath: destination.path) {
+                    try FileManager.default.removeItem(at: destination)
+                }
+                try FileManager.default.moveItem(at: tempURL, to: destination)
+            } catch {
+                finish(.failure(error))
+                return
+            }
+            var versions = UserDefaults.standard
+                .dictionary(forKey: "dict_versions") as? [String: String] ?? [:]
+            versions[dictionary.id] = dictionary.version
+            UserDefaults.standard.set(versions, forKey: "dict_versions")
+            DispatchQueue.main.async {
+                let ok = self.openDictionary(id: dictionary.id)
+                completion(ok ? .success(()) : .failure(EngineError.badDictionary))
+            }
+        }.resume()
+    }
+
+    private static func sha256(of fileURL: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let chunk = handle.readData(ofLength: 1 << 20)
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func isValidDictionary(at fileURL: URL) -> Bool {
+        var handle: OpaquePointer?
+        guard sqlite3_open_v2(fileURL.path, &handle,
+                              SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
+              let handle
+        else { return false }
+        defer { sqlite3_close(handle) }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, "SELECT count(*) FROM entries",
+                                 -1, &stmt, nil) == SQLITE_OK,
+              let stmt
+        else { return false }
+        defer { sqlite3_finalize(stmt) }
+        return sqlite3_step(stmt) == SQLITE_ROW
+            && sqlite3_column_int(stmt, 0) > 0
+    }
+
+    enum EngineError: LocalizedError {
+        case badCatalog
+        case badDictionary
+
+        var errorDescription: String? {
+            switch self {
+            case .badCatalog: return "词库目录读取失败"
+            case .badDictionary: return "词库文件校验失败"
+            }
         }
     }
 
