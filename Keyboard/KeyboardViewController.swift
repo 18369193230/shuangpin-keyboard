@@ -33,6 +33,8 @@ final class KeyboardViewController: UIInputViewController {
     private var expandFilterConsumed = 0  // 0 = all
     private var markedTextActive = false
     private var pendingTouchDown = false
+    private var heightConstraint: NSLayoutConstraint?
+    private var lastSpaceTapAt: Date?
     private var cursorDragLast: CGPoint = .zero
     private var cursorDragRemainderX: CGFloat = 0
     private var cursorDragRemainderY: CGFloat = 0
@@ -83,7 +85,10 @@ final class KeyboardViewController: UIInputViewController {
         super.viewDidLoad()
         view.backgroundColor = backgroundColor
         view.isMultipleTouchEnabled = true
-        let height = view.heightAnchor.constraint(equalToConstant: 302)
+        let savedHeight = UserDefaults.standard.double(forKey: "kb_height")
+        let height = view.heightAnchor.constraint(
+            equalToConstant: savedHeight > 0 ? savedHeight : 302)
+        heightConstraint = height
         height.priority = UILayoutPriority(999)
         height.isActive = true
         setupTopBar()
@@ -515,7 +520,7 @@ final class KeyboardViewController: UIInputViewController {
             candidateScroll.setContentOffset(.zero, animated: false)
             return
         }
-        for (offset, candidate) in candidates.enumerated() {
+        for (offset, candidate) in candidates.prefix(30).enumerated() {
             let button = candidateButton(title: candidate.text)
             if offset == 0 {
                 button.setTitleColor(UIColor.systemGreen, for: .normal)
@@ -710,9 +715,24 @@ final class KeyboardViewController: UIInputViewController {
         let key = DeleteKey()
         key.keyBackground = functionKeyColor
         key.onDeleteStep = { [weak self] in self?.deleteStep() }
+        key.onTapHaptic = { [weak self] in self?.feedback() }
         key.onRestoreStep = { [weak self] _ in self?.restoreStep() }
         key.onTouchEnded = { [weak self] in
             self?.deleteRestoreStack = []
+        }
+        key.onDeleteParagraph = { [weak self] in
+            guard let self,
+                  let before = self.textDocumentProxy
+                    .documentContextBeforeInput, !before.isEmpty else { return nil }
+            let paragraph: String
+            if let newline = before.lastIndex(of: "\n") {
+                paragraph = String(before[before.index(after: newline)...])
+            } else {
+                paragraph = before
+            }
+            guard !paragraph.isEmpty else { return nil }
+            for _ in paragraph { self.textDocumentProxy.deleteBackward() }
+            return paragraph
         }
         return key
     }
@@ -1042,6 +1062,7 @@ final class KeyboardViewController: UIInputViewController {
             ClipboardStore.shared.add(text)
             self.showPanel(.letters)
         }
+        panelView.onBack = { [weak self] in self?.showPanel(.letters) }
         clipboardPanel = panelView
         panelView.reload()
         return panelView
@@ -1076,6 +1097,9 @@ final class KeyboardViewController: UIInputViewController {
             self.hapticIntensity = value
             UserDefaults.standard.set(value, forKey: "haptic_intensity")
             self.feedback()
+        }
+        panelView.onHeightChanged = { [weak self] value in
+            self?.heightConstraint?.constant = value
         }
         return panelView
     }
@@ -1130,7 +1154,16 @@ final class KeyboardViewController: UIInputViewController {
             }
         } else {
             commitBuffer()
-            let text = (shiftOn || capsLock) ? letter : letter.lowercased()
+            var autoCap = false
+            if !chineseMode {
+                let before = textDocumentProxy.documentContextBeforeInput ?? ""
+                let trimmed = before.trimmingCharacters(in: .whitespaces)
+                autoCap = trimmed.isEmpty
+                    || trimmed.hasSuffix(".") || trimmed.hasSuffix("!")
+                    || trimmed.hasSuffix("?") || trimmed.hasSuffix("\n")
+            }
+            let text = (shiftOn || capsLock || autoCap)
+                ? letter : letter.lowercased()
             textDocumentProxy.insertText(text)
             if shiftOn && !capsLock {
                 shiftOn = false
@@ -1180,7 +1213,18 @@ final class KeyboardViewController: UIInputViewController {
             }
         } else {
             calcBuffer = ""
-            textDocumentProxy.insertText(" ")
+            let now = Date()
+            let before = textDocumentProxy.documentContextBeforeInput ?? ""
+            if let last = lastSpaceTapAt, now.timeIntervalSince(last) < 0.35,
+               before.hasSuffix(" ") {
+                // Double-space inserts a period, WeChat/system style.
+                textDocumentProxy.deleteBackward()
+                textDocumentProxy.insertText(chineseMode ? "。" : ". ")
+                lastSpaceTapAt = nil
+            } else {
+                textDocumentProxy.insertText(" ")
+                lastSpaceTapAt = now
+            }
             refreshTopBar()
         }
     }
