@@ -216,7 +216,7 @@ final class KeyButton: UIControl {
         dragArmTimer?.invalidate()
         if onDragChanged != nil {
             dragArmTimer = Timer.scheduledTimer(
-                withTimeInterval: 0.09, repeats: false) { [weak self] _ in
+                withTimeInterval: 0.15, repeats: false) { [weak self] _ in
                 guard let self, !self.alternateFired, !self.longPressFired
                 else { return }
                 self.dragArmed = true
@@ -283,7 +283,7 @@ final class KeyButton: UIControl {
                 // Distance-based detection, no hold wait: a clear slide
                 // (>18pt) starts cursor control immediately; after the
                 // short hold gate, even 6pt counts for fine adjustment.
-                let threshold: CGFloat = dragArmed ? 6 : 18
+                let threshold: CGFloat = dragArmed ? 10 : 26
                 if !upwardAlternate,
                    hypot(translation.x, translation.y) > threshold {
                     dragging = true
