@@ -132,11 +132,6 @@ final class KeyboardViewController: UIInputViewController {
             toolbarStack.trailingAnchor.constraint(equalTo: topBar.trailingAnchor, constant: -16)
         ])
 
-        let globe = toolbarButton(systemImage: "globe") { [weak self] in
-            guard let self else { return }
-            self.commitBuffer()
-            self.advanceToNextInputMode()
-        }
         let emoji = toolbarButton(systemImage: "face.smiling") { [weak self] in self?.showPanel(.emoji) }
         let clipboard = toolbarButton(systemImage: "doc.on.clipboard") { [weak self] in
             guard let self else { return }
@@ -151,7 +146,7 @@ final class KeyboardViewController: UIInputViewController {
             self.commitBuffer()
             self.dismissKeyboard()
         }
-        [globe, emoji, clipboard, settings, spacer, dismiss].forEach {
+        [settings, emoji, clipboard, spacer, dismiss].forEach {
             toolbarStack.addArrangedSubview($0)
         }
 
