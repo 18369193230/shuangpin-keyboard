@@ -69,21 +69,48 @@ final class KeyboardViewController: UIInputViewController {
     private weak var returnButton: KeyButton?
     private weak var clipboardPanel: ClipboardPanelView?
 
+    // Liquid Glass style: translucent material backdrop, glass keys.
     private var backgroundColor: UIColor {
-        UIColor { $0.userInterfaceStyle == .dark ? UIColor.systemGray6 : UIColor(red: 0.82, green: 0.84, blue: 0.86, alpha: 1) }
+        UIColor { $0.userInterfaceStyle == .dark
+            ? UIColor(white: 0.08, alpha: 0.72)
+            : UIColor(white: 0.92, alpha: 0.72) }
     }
     private var keyColor: UIColor {
-        UIColor { $0.userInterfaceStyle == .dark ? UIColor.systemGray4 : .white }
+        UIColor { $0.userInterfaceStyle == .dark
+            ? UIColor(white: 1, alpha: 0.16)
+            : UIColor(white: 1, alpha: 0.62) }
     }
     private var functionKeyColor: UIColor {
-        UIColor { $0.userInterfaceStyle == .dark ? UIColor.systemGray5 : UIColor(red: 0.67, green: 0.70, blue: 0.74, alpha: 1) }
+        UIColor { $0.userInterfaceStyle == .dark
+            ? UIColor(white: 1, alpha: 0.09)
+            : UIColor(white: 0.55, alpha: 0.28) }
     }
 
     // MARK: - Lifecycle
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = backgroundColor
+        view.backgroundColor = .clear
+        let blur = UIVisualEffectView(
+            effect: UIBlurEffect(style: .systemUltraThinMaterial))
+        blur.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(blur)
+        NSLayoutConstraint.activate([
+            blur.topAnchor.constraint(equalTo: view.topAnchor),
+            blur.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            blur.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            blur.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
+        let tint = UIView()
+        tint.backgroundColor = backgroundColor
+        tint.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(tint)
+        NSLayoutConstraint.activate([
+            tint.topAnchor.constraint(equalTo: view.topAnchor),
+            tint.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            tint.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            tint.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
         view.isMultipleTouchEnabled = true
         let savedHeight = UserDefaults.standard.double(forKey: "kb_height")
         let height = view.heightAnchor.constraint(
@@ -628,7 +655,7 @@ final class KeyboardViewController: UIInputViewController {
         updateToggleTitles()
     }
 
-    private func rowStack(_ views: [UIView], spacing: CGFloat = 6) -> UIStackView {
+    private func rowStack(_ views: [UIView], spacing: CGFloat = 5) -> UIStackView {
         let stack = UIStackView(arrangedSubviews: views)
         stack.axis = .horizontal
         stack.spacing = spacing
@@ -650,7 +677,7 @@ final class KeyboardViewController: UIInputViewController {
     private static let finalHints: [String: String] = [
         "Q": "iu", "W": "ia/ua", "E": "e", "R": "uan", "T": "üe",
         "Y": "ing/uai", "U": "u", "I": "i", "O": "uo", "P": "un",
-        "A": "a", "S": "ong", "D": "iang", "F": "en", "G": "eng",
+        "A": "a", "S": "ong", "D": "uang", "F": "en", "G": "eng",
         "H": "ang", "J": "an", "K": "ao", "L": "ai",
         "Z": "ei", "X": "ie", "C": "iao", "V": "ü/ui", "B": "ou",
         "N": "in", "M": "ian"
@@ -668,6 +695,19 @@ final class KeyboardViewController: UIInputViewController {
             // cursor drag never shows insert-then-delete.
             self.pendingTouchDown = true
             self.letterTapped(letter)
+        }
+        key.longPressOptions = alternate.map { [letter, $0, letter.lowercased()] }
+            ?? [letter, letter.lowercased()]
+        key.onPickOption = { [weak self] option in
+            guard let self else { return }
+            self.feedback()
+            self.commitBuffer()
+            if option.count == 1, option.first!.isLetter {
+                self.textDocumentProxy.insertText(option)
+            } else {
+                self.insertPairedSymbol(option)
+            }
+            self.refreshTopBar()
         }
         key.onTouchUp = { [weak self] in
             guard let self, self.pendingTouchDown else { return }
@@ -782,8 +822,8 @@ final class KeyboardViewController: UIInputViewController {
             if !gapPanActive {
                 // Same 400ms hold gate as the keys.
                 guard let beganAt = gapPanBeganAt,
-                      Date().timeIntervalSince(beganAt) >= 0.2,
-                      hypot(translation.x, translation.y) > 10 else { return }
+                      Date().timeIntervalSince(beganAt) >= 0.09,
+                      hypot(translation.x, translation.y) > 6 else { return }
                 gapPanActive = true
                 commitBuffer()
                 cursorDragLast = translation
@@ -805,8 +845,8 @@ final class KeyboardViewController: UIInputViewController {
         let dx = translation.x - cursorDragLast.x + cursorDragRemainderX
         let dy = translation.y - cursorDragLast.y + cursorDragRemainderY
         cursorDragLast = translation
-        let stepsX = Int(dx / 10)
-        cursorDragRemainderX = dx - CGFloat(stepsX) * 10
+        let stepsX = Int(dx / 7)
+        cursorDragRemainderX = dx - CGFloat(stepsX) * 7
         if stepsX != 0 {
             // Clamp to the text actually around the cursor: overshooting
             // the start can wrap the cursor back to the end in some hosts.
@@ -1232,6 +1272,11 @@ final class KeyboardViewController: UIInputViewController {
     /// Tap is send: commit the best candidate, then return. In a
     /// send/search field the host treats the return as send.
     private func returnTapped() {
+        if !buffer.isEmpty {
+            // Return while composing commits the raw letters (nihk).
+            insertRawLetters()
+            return
+        }
         commitBuffer()
         calcBuffer = ""
         clearLLMSuggestions()
@@ -1242,6 +1287,10 @@ final class KeyboardViewController: UIInputViewController {
     /// Long press is newline.
     private func newlineTapped() {
         feedback()
+        if !buffer.isEmpty {
+            insertRawLetters()
+            return
+        }
         commitBuffer()
         calcBuffer = ""
         textDocumentProxy.insertText("\n")
@@ -1274,6 +1323,14 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     /// Commit the buffer as displayed full pinyin, replacing marked text.
+    private func insertRawLetters() {
+        textDocumentProxy.insertText(buffer)
+        markedTextActive = false
+        buffer = ""
+        refreshCandidates()
+        refreshTopBar()
+    }
+
     private func insertRawBuffer() {
         textDocumentProxy.insertText(PinyinDisplay.fullPinyin(for: buffer))
         markedTextActive = false
