@@ -19,6 +19,9 @@ final class KeyButton: UIControl {
     /// alternate swipe, long press, or cursor drag instead.
     var onUndoTouchDown: (() -> Void)?
     var onTouchUp: (() -> Void)?
+    /// Long-press options (e.g. H / ) / h): hold, slide, release to pick.
+    var longPressOptions: [String] = []
+    var onPickOption: ((String) -> Void)?
 
     var keyBackground: UIColor = .white {
         didSet { if !isHighlightedKey { backgroundColor = keyBackground } }
@@ -40,12 +43,17 @@ final class KeyButton: UIControl {
     private var longPressTimer: Timer?
     private var isHighlightedKey = false
     private weak var activeTouch: UITouch?
+    private var optionsView: UIView?
+    private var optionLabels: [UILabel] = []
+    private var selectedOption = 0
 
     init(title: String, alternate: String? = nil, hint: String? = nil, fontSize: CGFloat = 22, bold: Bool = false) {
         super.init(frame: .zero)
         isExclusiveTouch = false
         isMultipleTouchEnabled = true
-        layer.cornerRadius = 6
+        layer.cornerRadius = 11
+        layer.borderWidth = 0.5
+        layer.borderColor = UIColor(white: 1, alpha: 0.22).cgColor
         layer.shadowColor = UIColor.black.cgColor
         layer.shadowOffset = CGSize(width: 0, height: 1.5)
         layer.shadowOpacity = 0.28
@@ -135,10 +143,59 @@ final class KeyButton: UIControl {
         popup = nil
     }
 
+    private func showOptions() {
+        guard let window else { return }
+        hideOptions()
+        let container = UIView()
+        container.backgroundColor = UIColor.systemGray4
+        container.layer.cornerRadius = 12
+        container.layer.shadowColor = UIColor.black.cgColor
+        container.layer.shadowOpacity = 0.25
+        container.layer.shadowOffset = CGSize(width: 0, height: 2)
+        container.layer.shadowRadius = 6
+        let cellWidth: CGFloat = 52
+        let width = cellWidth * CGFloat(longPressOptions.count)
+        let frameInWindow = convert(bounds, to: window)
+        var x = frameInWindow.midX - width / 2
+        x = max(4, min(x, window.bounds.width - width - 4))
+        container.frame = CGRect(x: x, y: frameInWindow.minY - 62,
+                                 width: width, height: 54)
+        optionLabels = longPressOptions.enumerated().map { index, option in
+            let label = UILabel()
+            label.text = option
+            label.font = .systemFont(ofSize: 26)
+            label.textAlignment = .center
+            label.frame = CGRect(x: CGFloat(index) * cellWidth, y: 0,
+                                 width: cellWidth, height: 54)
+            label.layer.cornerRadius = 10
+            label.layer.masksToBounds = true
+            container.addSubview(label)
+            return label
+        }
+        window.addSubview(container)
+        optionsView = container
+        selectedOption = longPressOptions.count / 2
+        updateOptionHighlight()
+    }
+
+    private func updateOptionHighlight() {
+        for (index, label) in optionLabels.enumerated() {
+            label.backgroundColor = index == selectedOption
+                ? .systemGreen : .clear
+            label.textColor = index == selectedOption ? .white : .label
+        }
+    }
+
+    private func hideOptions() {
+        optionsView?.removeFromSuperview()
+        optionsView = nil
+        optionLabels = []
+    }
+
     /// Slightly larger hit area than the visible key, like system
     /// keyboards: gaps between keys still register the nearest key.
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-        bounds.insetBy(dx: -3, dy: -4).contains(point)
+        bounds.insetBy(dx: -4, dy: -5).contains(point)
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -159,7 +216,7 @@ final class KeyButton: UIControl {
         dragArmTimer?.invalidate()
         if onDragChanged != nil {
             dragArmTimer = Timer.scheduledTimer(
-                withTimeInterval: 0.2, repeats: false) { [weak self] _ in
+                withTimeInterval: 0.09, repeats: false) { [weak self] _ in
                 guard let self, !self.alternateFired, !self.longPressFired
                 else { return }
                 self.dragArmed = true
@@ -178,27 +235,44 @@ final class KeyButton: UIControl {
             touchDownFired = true
             onTap?()
         }
-        if onLongPress != nil {
-            longPressTimer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: false) { [weak self] _ in
-                guard let self, !self.alternateFired else { return }
+        if onLongPress != nil || !longPressOptions.isEmpty {
+            longPressTimer = Timer.scheduledTimer(withTimeInterval: 0.38, repeats: false) { [weak self] _ in
+                guard let self, !self.alternateFired, !self.dragging else { return }
                 self.longPressFired = true
+                self.dragArmed = false
                 self.hidePopup()
                 if self.touchDownFired {
                     self.touchDownFired = false
                     self.onUndoTouchDown?()
                 }
-                self.onLongPress?()
+                if !self.longPressOptions.isEmpty {
+                    self.showOptions()
+                } else {
+                    self.onLongPress?()
+                }
             }
         }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let activeTouch, touches.contains(activeTouch),
-              !alternateFired, !longPressFired else { return }
+              !alternateFired else { return }
+        if optionsView != nil {
+            let dx = activeTouch.location(in: self).x - startPoint.x
+            let center = longPressOptions.count / 2
+            let index = max(0, min(longPressOptions.count - 1,
+                                   center + Int((dx / 44).rounded())))
+            if index != selectedOption {
+                selectedOption = index
+                updateOptionHighlight()
+            }
+            return
+        }
+        guard !longPressFired else { return }
         let touch = activeTouch
         let point = touch.location(in: self)
         lastPoint = point
-        if onDragChanged != nil, dragArmed {
+        if onDragChanged != nil {
             let translation = CGPoint(x: point.x - startPoint.x, y: point.y - startPoint.y)
             if !dragging {
                 // A mostly-upward swipe on a key with an alternate keeps
@@ -206,10 +280,19 @@ final class KeyButton: UIControl {
                 let upwardAlternate = onAlternate != nil
                     && translation.y < -10
                     && abs(translation.y) > abs(translation.x) * 1.5
-                if !upwardAlternate, hypot(translation.x, translation.y) > 10 {
+                // Distance-based detection, no hold wait: a clear slide
+                // (>18pt) starts cursor control immediately; after the
+                // short hold gate, even 6pt counts for fine adjustment.
+                let threshold: CGFloat = dragArmed ? 6 : 18
+                if !upwardAlternate,
+                   hypot(translation.x, translation.y) > threshold {
                     dragging = true
                     longPressTimer?.invalidate()
                     hidePopup()
+                    if touchDownFired {
+                        touchDownFired = false
+                        onUndoTouchDown?()
+                    }
                     onDragBegan?()
                 }
             }
@@ -242,7 +325,11 @@ final class KeyButton: UIControl {
         dragArmTimer?.invalidate()
         setHighlighted(false)
         hidePopup()
-        if dragging {
+        if optionsView != nil {
+            let picked = longPressOptions[selectedOption]
+            hideOptions()
+            onPickOption?(picked)
+        } else if dragging {
             dragging = false
             onDragEnded?()
         } else if !alternateFired && !longPressFired && !dragArmed && !touchDownFired {
@@ -265,6 +352,7 @@ final class KeyButton: UIControl {
         dragArmed = false
         setHighlighted(false)
         hidePopup()
+        hideOptions()
         if dragging {
             dragging = false
             onDragEnded?()
@@ -302,7 +390,9 @@ final class DeleteKey: UIControl {
     init() {
         super.init(frame: .zero)
         isExclusiveTouch = false
-        layer.cornerRadius = 6
+        layer.cornerRadius = 11
+        layer.borderWidth = 0.5
+        layer.borderColor = UIColor(white: 1, alpha: 0.22).cgColor
         layer.shadowColor = UIColor.black.cgColor
         layer.shadowOffset = CGSize(width: 0, height: 1.5)
         layer.shadowOpacity = 0.28
