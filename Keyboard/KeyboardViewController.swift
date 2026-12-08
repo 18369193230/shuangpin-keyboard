@@ -88,7 +88,7 @@ final class KeyboardViewController: UIInputViewController {
     private var functionKeyColor: UIColor {
         UIColor { $0.userInterfaceStyle == .dark
             ? UIColor(white: 1, alpha: 0.09)
-            : UIColor(white: 0.62, alpha: 0.55) }
+            : UIColor(white: 0.78, alpha: 0.50) }
     }
 
     // MARK: - Lifecycle
@@ -200,14 +200,20 @@ final class KeyboardViewController: UIInputViewController {
         candidateStack.spacing = 2
         candidateStack.alignment = .center
         candidateScroll.showsHorizontalScrollIndicator = false
+        candidateScroll.delaysContentTouches = false
         candidateScroll.addSubview(candidateStack)
         candidateStack.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            candidateStack.topAnchor.constraint(equalTo: candidateScroll.topAnchor),
-            candidateStack.bottomAnchor.constraint(equalTo: candidateScroll.bottomAnchor),
-            candidateStack.leadingAnchor.constraint(equalTo: candidateScroll.leadingAnchor),
-            candidateStack.trailingAnchor.constraint(equalTo: candidateScroll.trailingAnchor),
-            candidateStack.heightAnchor.constraint(equalTo: candidateScroll.heightAnchor)
+            candidateStack.topAnchor.constraint(
+                equalTo: candidateScroll.contentLayoutGuide.topAnchor),
+            candidateStack.bottomAnchor.constraint(
+                equalTo: candidateScroll.contentLayoutGuide.bottomAnchor),
+            candidateStack.leadingAnchor.constraint(
+                equalTo: candidateScroll.contentLayoutGuide.leadingAnchor),
+            candidateStack.trailingAnchor.constraint(
+                equalTo: candidateScroll.contentLayoutGuide.trailingAnchor),
+            candidateStack.heightAnchor.constraint(
+                equalTo: candidateScroll.frameLayoutGuide.heightAnchor)
         ])
         candidateContainer.axis = .horizontal
         candidateContainer.spacing = 8
@@ -227,7 +233,7 @@ final class KeyboardViewController: UIInputViewController {
             self.refreshTopBar()
         }, for: .touchUpInside)
         candidateContainer.addArrangedSubview(expandButton)
-        let clearConfig = UIImage.SymbolConfiguration(pointSize: 9.5, weight: .regular)
+        let clearConfig = UIImage.SymbolConfiguration(pointSize: 4.75, weight: .regular)
         clearAssocButton.setImage(
             UIImage(systemName: "xmark.circle.fill", withConfiguration: clearConfig),
             for: .normal)
@@ -353,11 +359,16 @@ final class KeyboardViewController: UIInputViewController {
         expandStack.translatesAutoresizingMaskIntoConstraints = false
         expandScroll.addSubview(expandStack)
         NSLayoutConstraint.activate([
-            expandStack.topAnchor.constraint(equalTo: expandScroll.topAnchor, constant: 6),
-            expandStack.bottomAnchor.constraint(equalTo: expandScroll.bottomAnchor, constant: -6),
-            expandStack.leadingAnchor.constraint(equalTo: expandScroll.leadingAnchor),
-            expandStack.trailingAnchor.constraint(equalTo: expandScroll.trailingAnchor),
-            expandStack.widthAnchor.constraint(equalTo: expandScroll.widthAnchor)
+            expandStack.topAnchor.constraint(
+                equalTo: expandScroll.contentLayoutGuide.topAnchor, constant: 6),
+            expandStack.bottomAnchor.constraint(
+                equalTo: expandScroll.contentLayoutGuide.bottomAnchor, constant: -6),
+            expandStack.leadingAnchor.constraint(
+                equalTo: expandScroll.contentLayoutGuide.leadingAnchor),
+            expandStack.trailingAnchor.constraint(
+                equalTo: expandScroll.contentLayoutGuide.trailingAnchor),
+            expandStack.widthAnchor.constraint(
+                equalTo: expandScroll.frameLayoutGuide.widthAnchor)
         ])
     }
 
@@ -420,9 +431,10 @@ final class KeyboardViewController: UIInputViewController {
             ? candidates
             : Engine.shared.candidates(
                 for: String(buffer.prefix(expandFilterConsumed)))
-        let shown = baseCandidates.enumerated().filter {
-            !expandSingleOnly || $0.element.text.count == 1
-        }
+        let shown = expandSingleOnly
+            ? Engine.shared.singleCharacters(for: buffer).enumerated()
+                .map { ($0.offset, $0.element) }
+            : baseCandidates.enumerated().map { ($0.offset, $0.element) }
         let columns = 5
         let cellWidth = max(view.bounds.width - 64, 200) / CGFloat(columns)
         var index = 0
