@@ -31,10 +31,12 @@ final class KeyButton: UIControl {
     private var dragArmTimer: Timer?
     private var longPressTimer: Timer?
     private var isHighlightedKey = false
+    private var activeTouch: UITouch?
 
     init(title: String, alternate: String? = nil, hint: String? = nil, fontSize: CGFloat = 22, bold: Bool = false) {
         super.init(frame: .zero)
         isExclusiveTouch = false
+        isMultipleTouchEnabled = true
         layer.cornerRadius = 6
         layer.shadowColor = UIColor.black.cgColor
         layer.shadowOffset = CGSize(width: 0, height: 1)
@@ -119,7 +121,8 @@ final class KeyButton: UIControl {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = touches.first else { return }
+        guard activeTouch == nil, let touch = touches.first else { return }
+        activeTouch = touch
         startPoint = touch.location(in: self)
         lastPoint = startPoint
         alternateFired = false
@@ -153,7 +156,9 @@ final class KeyButton: UIControl {
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = touches.first, !alternateFired, !longPressFired else { return }
+        guard let activeTouch, touches.contains(activeTouch),
+              !alternateFired, !longPressFired else { return }
+        let touch = activeTouch
         let point = touch.location(in: self)
         lastPoint = point
         if onDragChanged != nil, dragArmed {
@@ -187,6 +192,8 @@ final class KeyButton: UIControl {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let activeTouch, touches.contains(activeTouch) else { return }
+        self.activeTouch = nil
         longPressTimer?.invalidate()
         dragArmTimer?.invalidate()
         setHighlighted(false)
@@ -197,8 +204,8 @@ final class KeyButton: UIControl {
         } else if !alternateFired && !longPressFired && !dragArmed {
             // Less sensitive tap: finger must lift inside the key and not
             // have wandered, so fast typing does not graze neighbour keys.
-            if let touch = touches.first {
-                let point = touch.location(in: self)
+            do {
+                let point = activeTouch.location(in: self)
                 let moved = hypot(point.x - startPoint.x, point.y - startPoint.y)
                 if bounds.contains(point), moved <= 12 { onTap?() }
             }
@@ -207,6 +214,8 @@ final class KeyButton: UIControl {
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let activeTouch, touches.contains(activeTouch) else { return }
+        self.activeTouch = nil
         longPressTimer?.invalidate()
         dragArmTimer?.invalidate()
         dragArmed = false
@@ -239,6 +248,7 @@ final class DeleteKey: UIControl {
     private var repeatTimer: Timer?
     private var repeatCount = 0
     private var isHighlightedKey = false
+    private var activeTouch: UITouch?
     private let step: CGFloat = 16
 
     init() {
@@ -250,6 +260,7 @@ final class DeleteKey: UIControl {
         layer.shadowOpacity = 0.18
         layer.shadowRadius = 0
         backgroundColor = keyBackground
+        isMultipleTouchEnabled = true
         label.text = "⌫"
         label.font = .systemFont(ofSize: 22)
         label.textAlignment = .center
@@ -296,7 +307,8 @@ final class DeleteKey: UIControl {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = touches.first else { return }
+        guard activeTouch == nil, let touch = touches.first else { return }
+        activeTouch = touch
         stack = []
         deletedCount = 0
         repeatCount = 0
@@ -309,8 +321,8 @@ final class DeleteKey: UIControl {
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = touches.first else { return }
-        let x = touch.location(in: superview).x
+        guard let activeTouch, touches.contains(activeTouch) else { return }
+        let x = activeTouch.location(in: superview).x
         if abs(x - anchorX) > 8 {
             repeatTimer?.invalidate()
             repeatTimer = nil
@@ -327,12 +339,16 @@ final class DeleteKey: UIControl {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let activeTouch, touches.contains(activeTouch) else { return }
+        self.activeTouch = nil
         repeatTimer?.invalidate()
         setHighlighted(false)
         onTouchEnded?()
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let activeTouch, touches.contains(activeTouch) else { return }
+        self.activeTouch = nil
         repeatTimer?.invalidate()
         setHighlighted(false)
         onTouchEnded?()
