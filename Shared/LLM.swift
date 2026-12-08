@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Large-model next-word association configuration, shared between the
@@ -111,28 +112,41 @@ enum LLMClient {
               url.scheme == "https" || url.scheme == "http" else {
             throw LLMError.badURL
         }
-        var request = URLRequest(url: url, timeoutInterval: 8)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let key = config.apiKey.trimmingCharacters(in: .whitespaces)
-        if !key.isEmpty {
-            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        func send(includeSafetyID: Bool) async throws -> (Data, URLResponse) {
+            var request = URLRequest(url: url, timeoutInterval: 8)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            let key = config.apiKey.trimmingCharacters(in: .whitespaces)
+            if !key.isEmpty {
+                request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            }
+            var body: [String: Any] = [
+                "model": config.model.trimmingCharacters(in: .whitespaces),
+                "messages": [
+                    ["role": "system", "content": systemPrompt],
+                    ["role": "user", "content": "上文：\(context)"]
+                ],
+                "temperature": 0.2,
+                "max_tokens": 80,
+                "stream": false
+            ]
+            if includeSafetyID {
+                body["safety_identifier"] = safetyIdentifier()
+            }
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            return try await URLSession.shared.data(for: request)
         }
-        let body: [String: Any] = [
-            "model": config.model.trimmingCharacters(in: .whitespaces),
-            "messages": [
-                ["role": "system", "content": systemPrompt],
-                ["role": "user", "content": "上文：\(context)"]
-            ],
-            "temperature": 0.2,
-            "max_tokens": 80,
-            "stream": false
-        ]
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, response) = try await URLSession.shared.data(for: request)
+        // Kado requires a stable anonymous safety_identifier on every
+        // request; other providers get it only if they ask for it.
+        var (data, response) = try await send(
+            includeSafetyID: url.host?.contains("kado.so") == true)
+        if let http = response as? HTTPURLResponse, http.statusCode == 400,
+           String(data: data, encoding: .utf8)?.contains("safety_identifier") == true {
+            (data, response) = try await send(includeSafetyID: true)
+        }
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
             let text = String(data: data, encoding: .utf8) ?? ""
-            throw LLMError.http(http.statusCode, String(text.prefix(120)))
+            throw LLMError.http(http.statusCode, String(text.prefix(200)))
         }
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choices = object["choices"] as? [[String: Any]],
@@ -143,6 +157,21 @@ enum LLMClient {
         let suggestions = parse(content)
         if suggestions.isEmpty { throw LLMError.empty }
         return suggestions
+    }
+
+    /// Stable anonymous ID for providers that require safety_identifier:
+    /// SHA-256 of a random per-install UUID, no personal information.
+    private static func safetyIdentifier() -> String {
+        let defaults = UserDefaults(suiteName: "group.com.bianyuan.shuangpin")
+            ?? .standard
+        var seed = defaults.string(forKey: "llm_safety_seed") ?? ""
+        if seed.isEmpty {
+            seed = UUID().uuidString
+            defaults.set(seed, forKey: "llm_safety_seed")
+            UserDefaults.standard.set(seed, forKey: "llm_safety_seed")
+        }
+        return SHA256.hash(data: Data(seed.utf8))
+            .map { String(format: "%02x", $0) }.joined()
     }
 
     private static func parse(_ content: String) -> [String] {
