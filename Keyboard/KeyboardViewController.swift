@@ -317,8 +317,19 @@ final class KeyboardViewController: UIInputViewController {
         return stack
     }
 
+    /// Natural-code final （韵母） shown under each main letter as a hint.
+    private static let finalHints: [String: String] = [
+        "Q": "iu", "W": "ia/ua", "E": "e", "R": "uan", "T": "üe",
+        "Y": "ing/uai", "U": "u", "I": "i", "O": "uo", "P": "un",
+        "A": "a", "S": "ong", "D": "iang", "F": "en", "G": "eng",
+        "H": "ang", "J": "an", "K": "ao", "L": "ai",
+        "Z": "ei", "X": "ie", "C": "iao", "V": "ü/ui", "B": "ou",
+        "N": "in", "M": "ian"
+    ]
+
     private func letterKey(_ letter: String, alternate: String?) -> KeyButton {
-        let key = KeyButton(title: letter, alternate: alternate)
+        let key = KeyButton(title: letter, alternate: alternate,
+                            hint: Self.finalHints[letter])
         key.keyBackground = keyColor
         key.setTitleColor(.label)
         key.onTap = { [weak self] in self?.letterTapped(letter) }
