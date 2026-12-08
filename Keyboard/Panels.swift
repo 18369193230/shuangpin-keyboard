@@ -1258,7 +1258,7 @@ final class SymbolPanelView: UIView {
             back.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
             back.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
             back.widthAnchor.constraint(equalToConstant: 52),
-            back.heightAnchor.constraint(equalToConstant: 42),
+            back.heightAnchor.constraint(equalToConstant: 34),
             gridScroll.bottomAnchor.constraint(equalTo: back.topAnchor, constant: -6),
 
             categoryScroll.leadingAnchor.constraint(equalTo: back.trailingAnchor, constant: 6),
@@ -1274,7 +1274,7 @@ final class SymbolPanelView: UIView {
             delete.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
             delete.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
             delete.widthAnchor.constraint(equalToConstant: 52),
-            delete.heightAnchor.constraint(equalToConstant: 42)
+            delete.heightAnchor.constraint(equalToConstant: 34)
         ])
         reloadGrid()
     }
