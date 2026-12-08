@@ -23,6 +23,7 @@ targets:
       properties:
         CFBundleDisplayName: 自然双拼
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleIcons:
           CFBundlePrimaryIcon:
             CFBundleIconFiles:
@@ -63,6 +64,8 @@ targets:
       path: Keyboard/Info.plist
       properties:
         CFBundleDisplayName: 自然双拼
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
         NSExtension:
           NSExtensionAttributes:
             IsASCIICapable: false
