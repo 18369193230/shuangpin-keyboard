@@ -383,6 +383,14 @@ final class Engine {
         return rows
     }
 
+    /// All single characters for the first syllable, for 单字 tab.
+    func singleCharacters(for buffer: String) -> [Candidate] {
+        let code = String(buffer.prefix(2))
+        return exact(code, limit: 200)
+            .filter { $0.0.count == 1 }
+            .map { Candidate(text: $0.0, consumed: 2, score: $0.1) }
+    }
+
     private func exact(_ code: String, limit: Int) -> [(String, Int)] {
         query(sql: "SELECT word, score FROM entries WHERE code = ? ORDER BY score DESC LIMIT ?",
               bind: code, limit: limit)
