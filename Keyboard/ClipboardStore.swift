@@ -1,0 +1,82 @@
+import Foundation
+import UIKit
+
+struct ClipboardItem: Codable {
+    let text: String
+    let date: Date
+}
+
+/// Clipboard history kept in the keyboard extension's own sandbox.
+/// iOS only lets the keyboard read the pasteboard while it is on screen
+/// (and only with Full Access), so capture happens on appearance,
+/// on a timer while visible, and when the clipboard panel opens.
+final class ClipboardStore {
+    static let shared = ClipboardStore()
+
+    private(set) var items: [ClipboardItem] = []
+    private var lastChangeCount: Int
+    private let fileURL: URL
+    private let defaults = UserDefaults.standard
+    private let maxItems = 100
+
+    private init() {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        fileURL = docs.appendingPathComponent("clipboard_history.json")
+        lastChangeCount = defaults.integer(forKey: "clipboard_last_change_count")
+        if let data = try? Data(contentsOf: fileURL),
+           let decoded = try? JSONDecoder().decode([ClipboardItem].self, from: data) {
+            items = decoded
+        }
+    }
+
+    private func save() {
+        if let data = try? JSONEncoder().encode(items) {
+            try? data.write(to: fileURL, options: .atomic)
+        }
+        defaults.set(lastChangeCount, forKey: "clipboard_last_change_count")
+    }
+
+    /// Capture the current pasteboard if it changed since last seen.
+    /// With `force`, capture even if the change count looks unchanged
+    /// (first run, or the user explicitly opened the clipboard panel).
+    func captureIfChanged(hasFullAccess: Bool, force: Bool = false) {
+        guard hasFullAccess else { return }
+        let pasteboard = UIPasteboard.general
+        let count = pasteboard.changeCount
+        guard force || count != lastChangeCount else { return }
+        lastChangeCount = count
+        // Respect the concealed/transient markers password managers set.
+        let types = pasteboard.types
+        if types.contains("org.nspasteboard.ConcealedType")
+            || types.contains("org.nspasteboard.TransientType") {
+            save()
+            return
+        }
+        guard let text = pasteboard.string, !text.isEmpty else {
+            save()
+            return
+        }
+        add(text)
+    }
+
+    func add(_ text: String) {
+        items.removeAll { $0.text == text }
+        items.insert(ClipboardItem(text: text, date: Date()), at: 0)
+        if items.count > maxItems {
+            items = Array(items.prefix(maxItems))
+        }
+        lastChangeCount = UIPasteboard.general.changeCount
+        save()
+    }
+
+    func remove(at index: Int) {
+        guard items.indices.contains(index) else { return }
+        items.remove(at: index)
+        save()
+    }
+
+    func clear() {
+        items = []
+        save()
+    }
+}
