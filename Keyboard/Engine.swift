@@ -465,8 +465,27 @@ final class Engine {
                 }
             }
         }
-        // Odd length with an extra letter typed: corrected whole words.
+        // Odd length: one letter into the next syllable. Candidates for
+        // the completed part must still show (long sentences went blank
+        // here), plus corrected whole words.
         if buffer.count % 2 == 1, buffer.count >= 3 {
+            let evenPart = String(buffer.dropLast())
+            // Predictive sentence completions: best sentence so far plus
+            // likely next words starting with the letter just typed
+            // (更准确一 + x -> 更准确一些 / 更准确一下).
+            if evenPart.count >= 4, let sentence = bestSentence(evenPart),
+               let initial = buffer.last {
+                var added = 0
+                for row in boosted(prefix(String(initial), limit: 60)) {
+                    guard row.0.count <= 2, added < 8 else { continue }
+                    add(sentence.0 + row.0, buffer.count + 1,
+                        sentence.1 + row.1)
+                    added += 1
+                }
+            }
+            for candidate in computeCandidates(for: evenPart) {
+                add(candidate.text, candidate.consumed, candidate.score)
+            }
             for row in boosted(fuzzy(buffer)) {
                 add(row.0, buffer.count, row.1)
             }
