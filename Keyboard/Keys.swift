@@ -150,7 +150,7 @@ final class KeyButton: UIControl {
         dragArmTimer?.invalidate()
         if onDragChanged != nil {
             dragArmTimer = Timer.scheduledTimer(
-                withTimeInterval: 0.4, repeats: false) { [weak self] _ in
+                withTimeInterval: 0.2, repeats: false) { [weak self] _ in
                 guard let self, !self.alternateFired, !self.longPressFired
                 else { return }
                 self.dragArmed = true
