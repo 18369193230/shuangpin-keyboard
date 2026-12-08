@@ -83,6 +83,8 @@ final class KeyButton: UIControl {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        layer.shadowPath = UIBezierPath(
+            roundedRect: bounds, cornerRadius: layer.cornerRadius).cgPath
         altLabel.frame = CGRect(x: 0, y: 2, width: bounds.width, height: 14)
         hintLabel.frame = CGRect(x: 1, y: bounds.height - 15, width: bounds.width - 2, height: 13)
         if altLabel.text != nil, hintLabel.text != nil {
@@ -131,6 +133,12 @@ final class KeyButton: UIControl {
     private func hidePopup() {
         popup?.removeFromSuperview()
         popup = nil
+    }
+
+    /// Slightly larger hit area than the visible key, like system
+    /// keyboards: gaps between keys still register the nearest key.
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        bounds.insetBy(dx: -3, dy: -4).contains(point)
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -272,6 +280,8 @@ final class DeleteKey: UIControl {
     var onDeleteStep: (() -> String?)?
     var onRestoreStep: ((String) -> Void)?
     var onTouchEnded: (() -> Void)?
+    var onDeleteParagraph: (() -> String?)?
+    var onTapHaptic: (() -> Void)?
 
     var keyBackground: UIColor = UIColor.systemGray4 {
         didSet { if !isHighlightedKey { backgroundColor = keyBackground } }
@@ -280,6 +290,8 @@ final class DeleteKey: UIControl {
     private let label = UILabel()
     private var stack: [String] = []
     private var anchorX: CGFloat = 0
+    private var anchorY: CGFloat = 0
+    private var paragraphDeleted = false
     private var deletedCount = 0
     private var repeatTimer: Timer?
     private var repeatCount = 0
@@ -308,6 +320,8 @@ final class DeleteKey: UIControl {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        layer.shadowPath = UIBezierPath(
+            roundedRect: bounds, cornerRadius: layer.cornerRadius).cgPath
         label.frame = bounds
     }
 
@@ -354,7 +368,11 @@ final class DeleteKey: UIControl {
         deletedCount = 0
         repeatCount = 0
         anchorX = touch.location(in: superview).x
+        anchorY = touch.location(in: superview).y
+        paragraphDeleted = false
         setHighlighted(true)
+        // Tap vibrates once; holding to repeat-delete stays silent.
+        onTapHaptic?()
         if performDelete() {
             deletedCount = 1
         }
@@ -363,6 +381,22 @@ final class DeleteKey: UIControl {
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let activeTouch, touches.contains(activeTouch) else { return }
+        let y = activeTouch.location(in: superview).y
+        // Swipe up deletes the whole paragraph; swipe back down undoes.
+        if y - anchorY < -40, !paragraphDeleted {
+            repeatTimer?.invalidate()
+            if let unit = onDeleteParagraph?() {
+                stack.append(unit)
+                paragraphDeleted = true
+            }
+            return
+        }
+        if y - anchorY > 40, paragraphDeleted {
+            performRestore()
+            paragraphDeleted = false
+            return
+        }
+        if paragraphDeleted { return }
         let x = activeTouch.location(in: superview).x
         if abs(x - anchorX) > 8 {
             repeatTimer?.invalidate()
