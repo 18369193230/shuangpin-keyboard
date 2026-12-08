@@ -19,7 +19,8 @@ final class KeyboardViewController: UIInputViewController {
     /// so the candidate bar can offer "1+1=2" and "2".
     private var calcBuffer = ""
     /// Large-model next-word suggestions shown after a word is committed.
-    private var llmSuggestions: [String] = []
+    private var assocSuggestions: [String] = []
+    private var lastCommittedWord = ""
     private var llmTask: Task<Void, Never>?
     private var llmGeneration = 0
     private var deleteRestoreStack: [DeletedUnit] = []
@@ -146,7 +147,7 @@ final class KeyboardViewController: UIInputViewController {
             self.commitBuffer()
             self.dismissKeyboard()
         }
-        [settings, emoji, clipboard, spacer, dismiss].forEach {
+        [settings, spacer, emoji, clipboard, dismiss].forEach {
             toolbarStack.addArrangedSubview($0)
         }
 
@@ -205,7 +206,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func refreshTopBar() {
         let composing = !buffer.isEmpty || !calcCandidates.isEmpty
-            || !llmSuggestions.isEmpty
+            || !assocSuggestions.isEmpty
         toolbarStack.isHidden = composing || punctuationBarVisible
         candidateContainer.isHidden = !composing && !punctuationBarVisible
         candidateStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
@@ -225,15 +226,16 @@ final class KeyboardViewController: UIInputViewController {
             return
         }
         guard composing else { return }
-        if buffer.isEmpty, calcCandidates.isEmpty, !llmSuggestions.isEmpty {
-            for title in llmSuggestions {
+        if buffer.isEmpty, calcCandidates.isEmpty, !assocSuggestions.isEmpty {
+            for title in assocSuggestions {
                 let button = candidateButton(title: title)
                 button.addAction(UIAction { [weak self] _ in
                     guard let self else { return }
                     self.feedback()
-                    self.llmSuggestions = []
+                    Engine.shared.learnBigram(previous: self.lastCommittedWord, next: title)
+                    self.lastCommittedWord = title
                     self.textDocumentProxy.insertText(title)
-                    self.refreshTopBar()
+                    self.showLocalAssociations()
                     self.scheduleLLMPrediction()
                 }, for: .touchUpInside)
                 candidateStack.addArrangedSubview(button)
@@ -929,17 +931,31 @@ final class KeyboardViewController: UIInputViewController {
         textDocumentProxy.insertText(candidate.text)
         markedTextActive = false
         Engine.shared.learn(candidate.text)
+        Engine.shared.learnBigram(previous: lastCommittedWord, next: candidate.text)
+        lastCommittedWord = candidate.text
         buffer = String(buffer.dropFirst(candidate.consumed))
         refreshCandidates()
-        if buffer.isEmpty { scheduleLLMPrediction() }
+        if buffer.isEmpty {
+            showLocalAssociations()
+            scheduleLLMPrediction()
+        }
+    }
+
+    /// Local association is primary and instant; the large model only
+    /// appends its predictions behind these when it eventually returns.
+    private func showLocalAssociations() {
+        guard panel == .letters, chineseMode, buffer.isEmpty,
+              !lastCommittedWord.isEmpty else { return }
+        assocSuggestions = Engine.shared.associations(after: lastCommittedWord)
+        refreshTopBar()
     }
 
     private func clearLLMSuggestions() {
         llmGeneration += 1
         llmTask?.cancel()
         llmTask = nil
-        if !llmSuggestions.isEmpty {
-            llmSuggestions = []
+        if !assocSuggestions.isEmpty {
+            assocSuggestions = []
             refreshTopBar()
         }
     }
@@ -957,7 +973,7 @@ final class KeyboardViewController: UIInputViewController {
         let generation = llmGeneration
         llmTask?.cancel()
         llmTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 350_000_000)
+            try? await Task.sleep(nanoseconds: 150_000_000)
             guard !Task.isCancelled,
                   let suggestions = try? await LLMClient.predict(
                     context: context, config: config) else { return }
@@ -966,7 +982,11 @@ final class KeyboardViewController: UIInputViewController {
                       self.buffer.isEmpty, self.panel == .letters,
                       self.textDocumentProxy.documentContextBeforeInput?
                         .hasSuffix(context) == true else { return }
-                self.llmSuggestions = suggestions
+                for suggestion in suggestions
+                where !self.assocSuggestions.contains(suggestion) {
+                    self.assocSuggestions.append(suggestion)
+                }
+                self.assocSuggestions = Array(self.assocSuggestions.prefix(16))
                 self.refreshTopBar()
             }
         }
