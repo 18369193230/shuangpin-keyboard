@@ -32,6 +32,7 @@ final class KeyboardViewController: UIInputViewController {
     private var expandSingleOnly = false
     private var expandFilterConsumed = 0  // 0 = all
     private var markedTextActive = false
+    private var pendingTouchDown = false
     private var cursorDragLast: CGPoint = .zero
     private var cursorDragRemainderX: CGFloat = 0
     private var cursorDragRemainderY: CGFloat = 0
@@ -655,10 +656,23 @@ final class KeyboardViewController: UIInputViewController {
                             hint: Self.finalHints[letter])
         key.keyBackground = keyColor
         key.setTitleColor(.label)
-        key.onTap = { [weak self] in self?.letterTapped(letter) }
-        key.firesOnTouchDown = false
+        key.onTap = { [weak self] in
+            guard let self else { return }
+            // Touch-down counts immediately (WeChat/system style), but
+            // marked text waits for touch-up so an alternate swipe or
+            // cursor drag never shows insert-then-delete.
+            self.pendingTouchDown = true
+            self.letterTapped(letter)
+        }
+        key.onTouchUp = { [weak self] in
+            guard let self, self.pendingTouchDown else { return }
+            self.pendingTouchDown = false
+            self.updateMarkedText()
+        }
+        key.firesOnTouchDown = true
         key.onUndoTouchDown = { [weak self] in
             guard let self else { return }
+            self.pendingTouchDown = false
             if self.chineseMode, !self.shiftOn, !self.capsLock,
                self.buffer.last == letter.lowercased().first {
                 self.buffer.removeLast()
@@ -711,13 +725,12 @@ final class KeyboardViewController: UIInputViewController {
             self.cursorDragLast = .zero
             self.cursorDragRemainderX = 0
             self.cursorDragRemainderY = 0
-            self.feedback(scale: 0.6)
         }
         key.onDragChanged = { [weak self] translation in
             self?.cursorDragged(translation)
         }
         key.onDragEnded = { }
-        key.onDragArmed = { [weak self] in self?.feedback(scale: 0.6) }
+        key.onDragArmed = { }
     }
 
     private func makeSpaceKey(title: String) -> KeyButton {
@@ -775,8 +788,14 @@ final class KeyboardViewController: UIInputViewController {
         let stepsX = Int(dx / 10)
         cursorDragRemainderX = dx - CGFloat(stepsX) * 10
         if stepsX != 0 {
-            textDocumentProxy.adjustTextPosition(byCharacterOffset: stepsX)
-            feedback(scale: 0.45)
+            // Clamp to the text actually around the cursor: overshooting
+            // the start can wrap the cursor back to the end in some hosts.
+            let before = textDocumentProxy.documentContextBeforeInput?.count ?? 0
+            let after = textDocumentProxy.documentContextAfterInput?.count ?? 0
+            let clamped = min(max(stepsX, -before), after)
+            if clamped != 0 {
+                textDocumentProxy.adjustTextPosition(byCharacterOffset: clamped)
+            }
         }
         let stepsY = Int(dy / 30)
         cursorDragRemainderY = dy - CGFloat(stepsY) * 30
@@ -784,7 +803,6 @@ final class KeyboardViewController: UIInputViewController {
             for _ in 0..<abs(stepsY) {
                 moveCursorOneLine(down: stepsY > 0)
             }
-            feedback(scale: 0.45)
         }
     }
 
@@ -1195,6 +1213,7 @@ final class KeyboardViewController: UIInputViewController {
     /// Show the composing pinyin in the host text field as full pinyin
     /// (marked text), e.g. typing nihk displays nihao in the input box.
     private func updateMarkedText() {
+        if pendingTouchDown { return }
         if buffer.isEmpty {
             if markedTextActive {
                 textDocumentProxy.setMarkedText(
