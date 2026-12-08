@@ -31,7 +31,7 @@ final class KeyButton: UIControl {
     private var dragArmTimer: Timer?
     private var longPressTimer: Timer?
     private var isHighlightedKey = false
-    private var activeTouch: UITouch?
+    private weak var activeTouch: UITouch?
 
     init(title: String, alternate: String? = nil, hint: String? = nil, fontSize: CGFloat = 22, bold: Bool = false) {
         super.init(frame: .zero)
@@ -121,7 +121,10 @@ final class KeyButton: UIControl {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard activeTouch == nil, let touch = touches.first else { return }
+        guard let touch = touches.first else { return }
+        // Force takeover: a stale touch must never wedge the key.
+        longPressTimer?.invalidate()
+        dragArmTimer?.invalidate()
         activeTouch = touch
         startPoint = touch.location(in: self)
         lastPoint = startPoint
@@ -192,7 +195,10 @@ final class KeyButton: UIControl {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let activeTouch, touches.contains(activeTouch) else { return }
+        let endedTouch = activeTouch ?? touches.first
+        guard let activeTouch = endedTouch else {
+            setHighlighted(false); hidePopup(); return
+        }
         self.activeTouch = nil
         longPressTimer?.invalidate()
         dragArmTimer?.invalidate()
@@ -214,7 +220,6 @@ final class KeyButton: UIControl {
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let activeTouch, touches.contains(activeTouch) else { return }
         self.activeTouch = nil
         longPressTimer?.invalidate()
         dragArmTimer?.invalidate()
@@ -248,7 +253,7 @@ final class DeleteKey: UIControl {
     private var repeatTimer: Timer?
     private var repeatCount = 0
     private var isHighlightedKey = false
-    private var activeTouch: UITouch?
+    private weak var activeTouch: UITouch?
     private let step: CGFloat = 16
 
     init() {
@@ -307,7 +312,8 @@ final class DeleteKey: UIControl {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard activeTouch == nil, let touch = touches.first else { return }
+        guard let touch = touches.first else { return }
+        repeatTimer?.invalidate()
         activeTouch = touch
         stack = []
         deletedCount = 0
@@ -339,7 +345,6 @@ final class DeleteKey: UIControl {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let activeTouch, touches.contains(activeTouch) else { return }
         self.activeTouch = nil
         repeatTimer?.invalidate()
         setHighlighted(false)
@@ -347,7 +352,6 @@ final class DeleteKey: UIControl {
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let activeTouch, touches.contains(activeTouch) else { return }
         self.activeTouch = nil
         repeatTimer?.invalidate()
         setHighlighted(false)
