@@ -154,6 +154,7 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
 
 final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelegate {
     var onPick: ((String) -> Void)?
+    var onPickWord: ((String) -> Void)?
     var onBack: (() -> Void)?
 
     private let tableView = UITableView()
@@ -711,9 +712,7 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
         case .ended, .cancelled:
             if let s = pickerStart, let e = pickerEnd {
                 let picked = pickerTokens[min(s, e)...max(s, e)].joined()
-                overlay.removeFromSuperview()
-                pickerOverlay = nil
-                onPick?(picked)
+                onPickWord?(picked)
             }
         default:
             break
