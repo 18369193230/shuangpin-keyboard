@@ -633,6 +633,9 @@ final class KeyboardViewController: UIInputViewController {
             commitBuffer(clearCalc: newPanel != .numbers && newPanel != .symbols)
         }
         panel = newPanel
+        // Clipboard replaces the whole keyboard, WeChat style: no
+        // toolbar above it and no bottom bar below.
+        topBar.isHidden = newPanel == .clipboard
         contentView.subviews.forEach { $0.removeFromSuperview() }
         let built: UIView
         switch newPanel {
@@ -640,7 +643,7 @@ final class KeyboardViewController: UIInputViewController {
         case .numbers: built = buildNumbers()
         case .symbols: built = makeSymbolPanel()
         case .emoji: built = buildPanelWithBottomBar(panelView: makeEmojiPanel())
-        case .clipboard: built = buildPanelWithBottomBar(panelView: makeClipboardPanel())
+        case .clipboard: built = makeClipboardPanel()
         case .settings: built = buildPanelWithBottomBar(panelView: makeSettingsPanel())
         }
         built.translatesAutoresizingMaskIntoConstraints = false
