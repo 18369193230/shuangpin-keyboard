@@ -30,6 +30,7 @@ final class KeyboardViewController: UIInputViewController {
     private var cursorDragRemainderX: CGFloat = 0
     private var cursorDragRemainderY: CGFloat = 0
     private var gapPanActive = false
+    private var gapPanBeganAt: Date?
     private var gapPanIgnored = false
     private var hapticIntensity: Double = {
         let defaults = UserDefaults.standard
@@ -185,12 +186,12 @@ final class KeyboardViewController: UIInputViewController {
     private func toolbarButton(systemImage: String,
                                action: @escaping () -> Void) -> UIButton {
         let button = UIButton(type: .system)
-        let config = UIImage.SymbolConfiguration(pointSize: 21, weight: .regular)
+        let config = UIImage.SymbolConfiguration(pointSize: 17, weight: .regular)
         button.setImage(UIImage(systemName: systemImage, withConfiguration: config),
                         for: .normal)
         button.tintColor = .label
-        button.widthAnchor.constraint(equalToConstant: 40).isActive = true
-        button.heightAnchor.constraint(equalToConstant: 40).isActive = true
+        button.widthAnchor.constraint(equalToConstant: 34).isActive = true
+        button.heightAnchor.constraint(equalToConstant: 34).isActive = true
         button.addAction(UIAction { _ in action() }, for: .touchUpInside)
         return button
     }
@@ -462,6 +463,7 @@ final class KeyboardViewController: UIInputViewController {
             self?.cursorDragged(translation)
         }
         key.onDragEnded = { }
+        key.onDragArmed = { [weak self] in self?.feedback(scale: 0.6) }
     }
 
     private func makeSpaceKey(title: String) -> KeyButton {
@@ -480,6 +482,7 @@ final class KeyboardViewController: UIInputViewController {
         switch recognizer.state {
         case .began:
             gapPanActive = false
+            gapPanBeganAt = Date()
             let point = recognizer.location(in: view)
             let hit = view.hitTest(point, with: nil)
             gapPanIgnored = !(panel == .letters || panel == .numbers)
@@ -490,7 +493,10 @@ final class KeyboardViewController: UIInputViewController {
             guard !gapPanIgnored else { return }
             let translation = recognizer.translation(in: view)
             if !gapPanActive {
-                guard hypot(translation.x, translation.y) > 10 else { return }
+                // Same 400ms hold gate as the keys.
+                guard let beganAt = gapPanBeganAt,
+                      Date().timeIntervalSince(beganAt) >= 0.4,
+                      hypot(translation.x, translation.y) > 10 else { return }
                 gapPanActive = true
                 commitBuffer()
                 cursorDragLast = translation
