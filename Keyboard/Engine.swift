@@ -447,12 +447,14 @@ final class Engine {
             // score minus a penalty, so nihj / nihl still offer 你好.
             let fuzzyRows = boosted(fuzzy(buffer))
             let wholeWord = (exactRows + fuzzyRows).sorted { $0.1 > $1.1 }
-            let sentence = syllables >= 2 ? bestSentence(buffer) : nil
-            if syllables >= 3, let sentence {
-                add(sentence.0, buffer.count, sentence.1)
+            let sentences = syllables >= 2 ? bestSentences(buffer) : []
+            if syllables >= 3 {
+                for sentence in sentences.prefix(3) {
+                    add(sentence.0, buffer.count, sentence.1)
+                }
             }
             for row in wholeWord { add(row.0, buffer.count, row.1) }
-            if syllables < 3, let sentence {
+            if syllables < 3, let sentence = sentences.first {
                 add(sentence.0, buffer.count, sentence.1)
             }
             // Partial words: choose the first word, keep the rest composing.
@@ -560,30 +562,41 @@ final class Engine {
         return best.map { ($0.key, $0.value) }.sorted { $0.1 > $1.1 }.prefix(20).map { $0 }
     }
 
-    /// Best word segmentation of the whole buffer, by summed log frequency
-    /// with a per-word penalty favouring longer words.
-    private func bestSentence(_ buffer: String) -> (String, Int)? {
+    /// Beam-search segmentation: keep several paths per position so
+    /// a slightly lower-frequency word can still win in context
+    /// (白日依山尽 beats 百日一闪进 only as a whole).
+    private func bestSentences(_ buffer: String) -> [(String, Int)] {
         let syllables = buffer.count / 2
-        var dp: [(Int, String)?] = Array(repeating: nil, count: syllables + 1)
-        dp[0] = (0, "")
+        var dp: [[(Int, String)]] = Array(
+            repeating: [], count: syllables + 1)
+        dp[0] = [(0, "")]
         let chars = Array(buffer)
         for i in 0..<syllables {
-            guard let current = dp[i] else { continue }
-            for length in 1...4 {
-                let j = i + length
-                if j > syllables { break }
-                let code = String(chars[(i * 2)..<(j * 2)])
-                guard let best = exact(code, limit: 8)
-                    .map({ ($0.0, $0.1 + userBoost($0.0)) })
-                    .max(by: { $0.1 < $1.1 }) else { continue }
-                let value = current.0 + best.1 - 9500
-                if dp[j] == nil || value > dp[j]!.0 {
-                    dp[j] = (value, current.1 + best.0)
+            for current in dp[i] {
+                for length in 1...4 {
+                    let j = i + length
+                    if j > syllables { break }
+                    let code = String(chars[(i * 2)..<(j * 2)])
+                    for row in exact(code, limit: 5) {
+                        let value = current.0 + row.1
+                            + userBoost(row.0) - 9500
+                        dp[j].append((value, current.1 + row.0))
+                    }
                 }
             }
+            if i + 1 <= syllables {
+                dp[i + 1] = Array(dp[i + 1]
+                    .sorted { $0.0 > $1.0 }.prefix(24))
+            }
         }
-        guard let final = dp[syllables], !final.1.isEmpty else { return nil }
-        return (final.1, final.0)
+        var seen = Set<String>()
+        return dp[syllables].sorted { $0.0 > $1.0 }.filter {
+            !$0.1.isEmpty && seen.insert($0.1).inserted
+        }.prefix(5).map { $0 }
+    }
+
+    private func bestSentence(_ buffer: String) -> (String, Int)? {
+        bestSentences(buffer).first
     }
 
     // MARK: - Learning
