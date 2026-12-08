@@ -1,0 +1,260 @@
+import UIKit
+
+/// A keyboard key: tap fires `onTap`, swipe up fires `onAlternate`,
+/// long press fires `onLongPress` when set. Shows a popup preview while touched.
+final class KeyButton: UIControl {
+    var onTap: (() -> Void)?
+    var onAlternate: (() -> Void)?
+    var onLongPress: (() -> Void)?
+
+    var keyBackground: UIColor = .white {
+        didSet { if !isHighlightedKey { backgroundColor = keyBackground } }
+    }
+    var highlightedBackground: UIColor = UIColor.systemGray3
+
+    private let mainLabel = UILabel()
+    private let altLabel = UILabel()
+    private var popup: UILabel?
+    private var startPoint: CGPoint = .zero
+    private var alternateFired = false
+    private var longPressFired = false
+    private var longPressTimer: Timer?
+    private var isHighlightedKey = false
+
+    init(title: String, alternate: String? = nil, fontSize: CGFloat = 22, bold: Bool = false) {
+        super.init(frame: .zero)
+        isExclusiveTouch = false
+        layer.cornerRadius = 6
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowOffset = CGSize(width: 0, height: 1)
+        layer.shadowOpacity = 0.18
+        layer.shadowRadius = 0
+        backgroundColor = keyBackground
+
+        mainLabel.text = title
+        mainLabel.font = bold ? .systemFont(ofSize: fontSize, weight: .medium)
+                              : .systemFont(ofSize: fontSize)
+        mainLabel.textAlignment = .center
+        mainLabel.isUserInteractionEnabled = false
+        addSubview(mainLabel)
+
+        altLabel.text = alternate
+        altLabel.font = .systemFont(ofSize: 11)
+        altLabel.textColor = .secondaryLabel
+        altLabel.textAlignment = .center
+        altLabel.isUserInteractionEnabled = false
+        addSubview(altLabel)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func setTitle(_ title: String) { mainLabel.text = title }
+    func setTitleColor(_ color: UIColor) { mainLabel.textColor = color }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        altLabel.frame = CGRect(x: 0, y: 2, width: bounds.width, height: 14)
+        let top: CGFloat = altLabel.text == nil ? 0 : 8
+        mainLabel.frame = CGRect(x: 0, y: top, width: bounds.width, height: bounds.height - top)
+    }
+
+    private func setHighlighted(_ highlighted: Bool) {
+        isHighlightedKey = highlighted
+        backgroundColor = highlighted ? highlightedBackground : keyBackground
+    }
+
+    private func showPopup() {
+        guard let window, let title = mainLabel.text, title.count == 1 else { return }
+        hidePopup()
+        let label = UILabel()
+        label.text = title
+        label.font = .systemFont(ofSize: 34)
+        label.textAlignment = .center
+        label.backgroundColor = keyBackground
+        label.layer.cornerRadius = 10
+        label.layer.masksToBounds = true
+        label.layer.borderColor = UIColor.systemGray4.cgColor
+        label.layer.borderWidth = 0.5
+        let frameInWindow = convert(bounds, to: window)
+        label.frame = CGRect(x: frameInWindow.midX - 28, y: frameInWindow.minY - 58,
+                             width: 56, height: 56)
+        window.addSubview(label)
+        popup = label
+    }
+
+    private func hidePopup() {
+        popup?.removeFromSuperview()
+        popup = nil
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = touches.first else { return }
+        startPoint = touch.location(in: self)
+        alternateFired = false
+        longPressFired = false
+        setHighlighted(true)
+        showPopup()
+        if onLongPress != nil {
+            longPressTimer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: false) { [weak self] _ in
+                guard let self, !self.alternateFired else { return }
+                self.longPressFired = true
+                self.hidePopup()
+                self.onLongPress?()
+            }
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = touches.first, !alternateFired, !longPressFired else { return }
+        let point = touch.location(in: self)
+        if point.y - startPoint.y < -26, onAlternate != nil {
+            alternateFired = true
+            longPressTimer?.invalidate()
+            hidePopup()
+            onAlternate?()
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        longPressTimer?.invalidate()
+        setHighlighted(false)
+        hidePopup()
+        if !alternateFired && !longPressFired {
+            onTap?()
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        longPressTimer?.invalidate()
+        setHighlighted(false)
+        hidePopup()
+    }
+}
+
+/// Delete key with WeChat-style gestures:
+/// tap deletes one, hold repeats with acceleration, swipe left deletes
+/// char by char, and swiping back right (without lifting) restores them.
+final class DeleteKey: UIControl {
+    /// Delete one unit; return what was deleted so it can be restored.
+    var onDeleteStep: (() -> String?)?
+    var onRestoreStep: ((String) -> Void)?
+    /// (deletedCount, deletedTextInOriginalOrder) for a floating preview.
+    var onStackChanged: ((Int, String) -> Void)?
+    var onTouchEnded: (() -> Void)?
+
+    var keyBackground: UIColor = UIColor.systemGray4 {
+        didSet { if !isHighlightedKey { backgroundColor = keyBackground } }
+    }
+
+    private let label = UILabel()
+    private var stack: [String] = []
+    private var anchorX: CGFloat = 0
+    private var deletedCount = 0
+    private var repeatTimer: Timer?
+    private var repeatCount = 0
+    private var isHighlightedKey = false
+    private let step: CGFloat = 16
+
+    init() {
+        super.init(frame: .zero)
+        isExclusiveTouch = false
+        layer.cornerRadius = 6
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowOffset = CGSize(width: 0, height: 1)
+        layer.shadowOpacity = 0.18
+        layer.shadowRadius = 0
+        backgroundColor = keyBackground
+        label.text = "⌫"
+        label.font = .systemFont(ofSize: 22)
+        label.textAlignment = .center
+        label.isUserInteractionEnabled = false
+        addSubview(label)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        label.frame = bounds
+    }
+
+    private func setHighlighted(_ highlighted: Bool) {
+        isHighlightedKey = highlighted
+        backgroundColor = highlighted ? UIColor.systemGray3 : keyBackground
+    }
+
+    private func notify() {
+        onStackChanged?(stack.count, stack.reversed().joined())
+    }
+
+    @discardableResult
+    private func performDelete() -> Bool {
+        guard let unit = onDeleteStep?() else { return false }
+        stack.append(unit)
+        notify()
+        return true
+    }
+
+    private func performRestore() {
+        guard let unit = stack.popLast() else { return }
+        onRestoreStep?(unit)
+        notify()
+    }
+
+    private func scheduleRepeat(delay: TimeInterval) {
+        repeatTimer?.invalidate()
+        repeatTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            if self.performDelete() {
+                self.deletedCount += 1
+                self.anchorX += self.step
+                self.repeatCount += 1
+                let interval = max(0.04, 0.11 - Double(self.repeatCount) * 0.008)
+                self.scheduleRepeat(delay: interval)
+            }
+        }
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = touches.first else { return }
+        stack = []
+        deletedCount = 0
+        repeatCount = 0
+        anchorX = touch.location(in: superview).x
+        setHighlighted(true)
+        if performDelete() {
+            deletedCount = 1
+        }
+        scheduleRepeat(delay: 0.45)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = touches.first else { return }
+        let x = touch.location(in: superview).x
+        if abs(x - anchorX) > 8 {
+            repeatTimer?.invalidate()
+            repeatTimer = nil
+        }
+        let target = max(0, 1 - Int(floor((x - anchorX) / step)))
+        while deletedCount < target {
+            performDelete()
+            deletedCount += 1
+        }
+        while deletedCount > target {
+            performRestore()
+            deletedCount -= 1
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        repeatTimer?.invalidate()
+        setHighlighted(false)
+        onTouchEnded?()
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        repeatTimer?.invalidate()
+        setHighlighted(false)
+        onTouchEnded?()
+    }
+}
