@@ -29,6 +29,7 @@ final class KeyboardViewController: UIInputViewController {
     private var punctuationBarVisible = false
     private var candidateExpanded = false
     private var expandSingleOnly = false
+    private var expandFilterConsumed = 0  // 0 = all
     private var markedTextActive = false
     private var cursorDragLast: CGPoint = .zero
     private var cursorDragRemainderX: CGFloat = 0
@@ -54,6 +55,7 @@ final class KeyboardViewController: UIInputViewController {
     private let expandStack = UIStackView()
     private let expandCodeLabel = UILabel()
     private let expandSegment = UISegmentedControl(items: ["词频", "单字"])
+    private let expandSidebar = UIStackView()
     private let contentView = UIView()
     private let flashLabel = UILabel()
 
@@ -192,6 +194,7 @@ final class KeyboardViewController: UIInputViewController {
         expandButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
             self.candidateExpanded.toggle()
+            self.expandFilterConsumed = 0
             self.refreshTopBar()
         }, for: .touchUpInside)
         candidateContainer.addArrangedSubview(expandButton)
@@ -263,6 +266,21 @@ final class KeyboardViewController: UIInputViewController {
             expandDelete.widthAnchor.constraint(equalToConstant: 72),
             expandDelete.heightAnchor.constraint(equalToConstant: 50)
         ])
+        expandSidebar.axis = .vertical
+        expandSidebar.spacing = 0
+        expandSidebar.alignment = .fill
+        expandSidebar.backgroundColor = UIColor.systemGray5
+        expandSidebar.translatesAutoresizingMaskIntoConstraints = false
+        expandOverlay.addSubview(expandSidebar)
+        NSLayoutConstraint.activate([
+            expandSidebar.leadingAnchor.constraint(
+                equalTo: expandOverlay.leadingAnchor),
+            expandSidebar.topAnchor.constraint(
+                equalTo: expandOverlay.topAnchor, constant: 42),
+            expandSidebar.bottomAnchor.constraint(
+                equalTo: expandOverlay.bottomAnchor),
+            expandSidebar.widthAnchor.constraint(equalToConstant: 64)
+        ])
         expandScroll.showsVerticalScrollIndicator = true
         expandScroll.translatesAutoresizingMaskIntoConstraints = false
         expandOverlay.addSubview(expandScroll)
@@ -271,7 +289,8 @@ final class KeyboardViewController: UIInputViewController {
                 equalTo: expandOverlay.topAnchor, constant: 42),
             expandScroll.bottomAnchor.constraint(
                 equalTo: expandOverlay.bottomAnchor, constant: -50),
-            expandScroll.leadingAnchor.constraint(equalTo: expandOverlay.leadingAnchor),
+            expandScroll.leadingAnchor.constraint(
+                equalTo: expandOverlay.leadingAnchor, constant: 64),
             expandScroll.trailingAnchor.constraint(equalTo: expandOverlay.trailingAnchor)
         ])
         expandStack.axis = .vertical
@@ -316,11 +335,35 @@ final class KeyboardViewController: UIInputViewController {
         if !rest.isEmpty { pairs.append(rest) }
         expandCodeLabel.text = pairs.joined(separator: "'")
         expandStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        // Left sidebar: 全部 + one entry per syllable; tapping a syllable
+        // filters to candidates covering up to that syllable.
+        expandSidebar.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let syllables = pairs.map { PinyinDisplay.fullPinyin(for: $0) }
+        let sidebarItems = ["全部"] + syllables
+        for (itemIndex, title) in sidebarItems.enumerated() {
+            let consumed = itemIndex * 2
+            let button = UIButton(type: .system)
+            button.setTitle(title, for: .normal)
+            button.titleLabel?.font = .systemFont(ofSize: 16)
+            button.setTitleColor(.label, for: .normal)
+            button.backgroundColor = expandFilterConsumed == consumed
+                ? UIColor.systemGray4 : .clear
+            button.heightAnchor.constraint(equalToConstant: 50).isActive = true
+            button.addAction(UIAction { [weak self] _ in
+                self?.expandFilterConsumed = consumed
+                self?.refreshTopBar()
+            }, for: .touchUpInside)
+            expandSidebar.addArrangedSubview(button)
+        }
+        let sidebarSpacer = UIView()
+        expandSidebar.addArrangedSubview(sidebarSpacer)
         let shown = candidates.enumerated().filter {
-            !expandSingleOnly || $0.element.text.count == 1
+            (!expandSingleOnly || $0.element.text.count == 1)
+                && (expandFilterConsumed == 0
+                    || $0.element.consumed == expandFilterConsumed)
         }
         let columns = 5
-        let cellWidth = max(view.bounds.width, 200) / CGFloat(columns)
+        let cellWidth = max(view.bounds.width - 64, 200) / CGFloat(columns)
         var index = 0
         while index < shown.count {
             let row = UIStackView()
@@ -358,7 +401,7 @@ final class KeyboardViewController: UIInputViewController {
             separator.backgroundColor = UIColor.separator
             separator.heightAnchor.constraint(equalToConstant: 0.5).isActive = true
             separator.widthAnchor.constraint(
-                equalToConstant: max(view.bounds.width, 200)).isActive = true
+                equalToConstant: max(view.bounds.width - 64, 200)).isActive = true
             expandStack.addArrangedSubview(separator)
         }
         expandScroll.setContentOffset(.zero, animated: false)
@@ -700,7 +743,7 @@ final class KeyboardViewController: UIInputViewController {
             if !gapPanActive {
                 // Same 400ms hold gate as the keys.
                 guard let beganAt = gapPanBeganAt,
-                      Date().timeIntervalSince(beganAt) >= 0.4,
+                      Date().timeIntervalSince(beganAt) >= 0.2,
                       hypot(translation.x, translation.y) > 10 else { return }
                 gapPanActive = true
                 commitBuffer()
@@ -1295,7 +1338,6 @@ final class KeyboardViewController: UIInputViewController {
 
     private func restoreStep() {
         guard let unit = deleteRestoreStack.popLast() else { return }
-        feedback(scale: 0.7)
         switch unit {
         case .bufferLetter(let letter):
             buffer.append(letter)
