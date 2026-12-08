@@ -103,16 +103,6 @@ final class KeyboardViewController: UIInputViewController {
             blur.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             blur.trailingAnchor.constraint(equalTo: view.trailingAnchor)
         ])
-        let tint = UIView()
-        tint.backgroundColor = backgroundColor
-        tint.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(tint)
-        NSLayoutConstraint.activate([
-            tint.topAnchor.constraint(equalTo: view.topAnchor),
-            tint.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            tint.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            tint.trailingAnchor.constraint(equalTo: view.trailingAnchor)
-        ])
         view.isMultipleTouchEnabled = true
         let savedHeight = UserDefaults.standard.double(forKey: "kb_height")
         let height = view.heightAnchor.constraint(
@@ -260,7 +250,12 @@ final class KeyboardViewController: UIInputViewController {
             candidateContainer.trailingAnchor.constraint(equalTo: topBar.trailingAnchor, constant: -8)
         ])
 
-        expandOverlay.backgroundColor = backgroundColor
+        // Nearly opaque: the expanded grid must hide the keys under it.
+        expandOverlay.backgroundColor = UIColor {
+            $0.userInterfaceStyle == .dark
+                ? UIColor(white: 0.10, alpha: 0.96)
+                : UIColor(white: 0.96, alpha: 0.96)
+        }
         expandOverlay.isHidden = true
         expandOverlay.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(expandOverlay)
@@ -325,6 +320,8 @@ final class KeyboardViewController: UIInputViewController {
             expandSidebar.widthAnchor.constraint(equalToConstant: 64)
         ])
         expandScroll.showsVerticalScrollIndicator = true
+        expandScroll.canCancelContentTouches = true
+        expandScroll.delaysContentTouches = false
         expandScroll.translatesAutoresizingMaskIntoConstraints = false
         expandOverlay.addSubview(expandScroll)
         NSLayoutConstraint.activate([
@@ -484,7 +481,7 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    private func toolbarButton(systemImage: String, size: CGFloat = 38,
+    private func toolbarButton(systemImage: String, size: CGFloat = 28,
                                action: @escaping () -> Void) -> UIButton {
         let button = UIButton(type: .system)
         let config = UIImage.SymbolConfiguration(pointSize: 17, weight: .regular)
@@ -1016,7 +1013,7 @@ final class KeyboardViewController: UIInputViewController {
             }
         }
 
-        let shift = functionKey(shiftOn || capsLock ? "⇪" : "⇧", fontSize: 20) { [weak self] in
+        let shift = functionKey(capsLock ? "⬆" : (shiftOn ? "⇪" : "⇧"), fontSize: 20) { [weak self] in
             self?.shiftTapped()
         }
         shift.widthAnchor.constraint(equalToConstant: 52).isActive = true
@@ -1280,7 +1277,7 @@ final class KeyboardViewController: UIInputViewController {
             }
         }
         lastShiftTap = now
-        shiftButton?.setTitle(shiftOn || capsLock ? "⇪" : "⇧")
+        shiftButton?.setTitle(capsLock ? "⬆" : (shiftOn ? "⇪" : "⇧"))
     }
 
     /// Type a digit/operator into the text field and mirror it for
@@ -1570,7 +1567,7 @@ final class KeyboardViewController: UIInputViewController {
         case .join: title = "加入"
         case .route: title = "路线"
         case .continue: title = "继续"
-        default: title = "发送"
+        default: title = "换行"
         }
         returnButton?.setTitle(title)
     }
@@ -1590,8 +1587,18 @@ extension KeyboardViewController: UIGestureRecognizerDelegate {
         _ gestureRecognizer: UIGestureRecognizer,
         shouldReceive touch: UITouch
     ) -> Bool {
+        // Panels (clipboard etc.) own their gestures; the cursor pan
+        // must not compete with swipe actions there.
+        guard panel == .letters || panel == .numbers else { return false }
         let point = touch.location(in: view)
+        // Candidate areas scroll on their own: never treat a drag
+        // there as cursor sliding.
+        if !expandOverlay.isHidden,
+           expandOverlay.frame.contains(point) { return false }
+        if candidateScroll.frame.contains(point)
+            || topBar.frame.contains(point) { return false }
         let hit = view.hitTest(point, with: nil)
         return !(hit is KeyButton) && !(hit is DeleteKey)
+            && !(hit is UIButton)
     }
 }
