@@ -4,20 +4,45 @@ import UIKit
 
 final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionViewDelegateFlowLayout {
     var onPick: ((String) -> Void)?
+    var onBack: (() -> Void)?
+    var onDelete: (() -> Void)?
 
-    private let emojis: [String] = Array(
-        "😀😁😂🤣😊😍😘😎🤔😴😭😱🥺😤😡👍👎👏🙏💪👌✌️🤝🫡❤️💔💯🔥✨🎉🎂🍺🍜🍚🍎🍌🐶🐱🐼🌸🌹🌞🌙⭐⚡☔❄️🚗✈️🏠📱💻⌚🎵🎮⚽🏀💰🧧📌📎✂️🔑💡📚✏️✅❌❓❗💤👀👂👃👄🧠🦶👋🤚🖐️✋🖖👈👉👆👇☝️✊👊🤛🤜🤞🤟🤘👊🫶🙌👐🤲🤏🫰🤙💅🤳💃🕺👯🧖🏃🚶🧎🧍👫👬👭💑💏👨‍👩‍👧😺😸😹😻😼😽🙀😿😾🙈🙉🙊🐵🐒🦍🐕🐩🐺🦊🦝🐈🐈‍⬛🦁🐯🐅🐆🐴🫎🫏🐎🦄🦓🦌🦬🐮🐂🐃🐄🐷🐖🐗🐽🐏🐑🐐🐪🐫🦙🦒🐘🦣🦏🦛🐭🐁🐀🐹🐰🐇🐿️🦫🦔🦇🐻🐻‍❄️🐨🐾🦃🐔🐓🐣🐤🐥🐦🐧🕊️🦅🦆🦢🦉🦤🪶🦩🦚🦜🐸🐊🐢🦎🐍🐲🐉🦕🦖🐳🐋🐬🦭🐟🐠🐡🦈🐙🐚🪸🪼🦀🦞🦐🦑🐌🦋🐛🐜🐝🪲🐞🦗🕷️🦂🦟🪰🪱🦠💐🌷🪷🪻🌺🌻🌼🌱🪴🌲🌳🌴🌵🌾🌿☘️🍀🍁🍂🍃🪹🪺🍄🍇🍈🍉🍊🍋🍋‍🟩🍍🥭🍎🍏🍐🍑🍒🍓🫐🥝🍅🫒🥥🥑🍆🥔🥕🌽🌶️🫑🥒🥬🥦🧄🧅🥜🫘🌰🫚🫛🍄‍🟫🍞🥐🥖🫓🥨🥯🥞🧇🧀🍖🍗🥩🥓🍔🍟🍕🌭🥪🌮🌯🫔🥙🧆🥚🍳🥘🍲🫕🥣🥗🍿🧈🧂🥫🍱🍘🍙🍚🍛🍜🍝🍠🍢🍣🍤🍥🥮🍡🥟🥠🥡🦪🍦🍧🍨🍩🍪🎂🍰🧁🥧🍫🍬🍭🍮🍯🍼🥛☕🫖🍵🍶🍾🍷🍸🍹🍺🍻🥂🥃🫗🥤🧋🧃🧉🧊🥢🍽️🍴🥄🔪🏺"
-    ).map { String($0) }
+    private let categories: [(icon: String, title: String, emojis: [String])] = [
+        ("clock", "最近使用", []),
+        ("face.smiling", "表情符号与人物", Array("😀😁😂🤣😊😍😘😎🤔😴😭😱🥺😤😡🙂🙃😉😌😋😛😜🤪😝🤑🤗🤭🫢🫣🤫🤔🫡🤐🤨😐😑😶🫥😏😒🙄😬🤥🫨🙂‍↔️🙂‍↕️😌😔😪🤤😴😷🤒🤕🤢🤮🤧🥵🥶🥴😵🤯🤠🥳🥸😎🤓🧐😕🫤😟🙁☹️😮😯😲😳🥺🥹😦😧😨😰😥😢😭😱😖😣😞😓😩😫🥱😤😡😠🤬😈👿💀☠️💩🤡👹👺👻👽👾🤖😺😸😹😻😼😽🙀😿😾🙈🙉🙊").map { String($0) }),
+        ("pawprint", "动物与自然", Array("🐶🐱🐭🐹🐰🦊🐻🐼🐨🐯🦁🐮🐷🐸🐵🙈🙉🙊🐒🐔🐧🐦🐤🦆🦅🦉🦇🐺🐗🐴🦄🐝🪱🐛🦋🐌🐞🐜🦟🦗🕷️🦂🐢🐍🦎🦖🦕🐙🦑🦐🦞🦀🐡🐠🐟🐬🐳🐋🦈🐊🐅🐆🦓🦍🦧🐘🦛🦏🐪🐫🦒🦘🦬🐃🐂🐄🐎🐖🐏🐑🦙🐐🦌🐕🐩🦮🐕‍🦺🐈🐈‍⬛🪶🐓🦃🦤🦚🦜🦢🦩🕊️🐇🦝🦨🦡🦦🦥🐁🐀🐿️🦔🌵🎄🌲🌳🌴🪵🌱🌿☘️🍀🎍🪴🎋🍃🍂🍁🍄🐚🪨🌾💐🌷🌹🥀🌺🌸🌼🌻").map { String($0) }),
+        ("fork.knife", "食物与饮料", Array("🍏🍎🍐🍊🍋🍌🍉🍇🍓🫐🍈🍒🍑🥭🍍🥥🥝🍅🍆🥑🥦🥬🥒🌶️🫑🌽🥕🫒🧄🧅🥔🍠🥐🥯🍞🥖🥨🧀🥚🍳🧈🥞🧇🥓🥩🍗🍖🦴🌭🍔🍟🍕🫓🥪🥙🧆🌮🌯🫔🥗🥘🫕🥫🍝🍜🍲🍛🍣🍱🥟🦪🍤🍙🍚🍘🍥🥠🥮🍢🍡🍧🍨🍦🥧🧁🍰🎂🍮🍭🍬🍫🍿🍩🍪🌰🥜🍯🥛🍼🫖☕🍵🧃🥤🧋🍶🍺🍻🥂🍷🥃🍸🍹🧉🍾🧊🥄🍴🍽️🥣🥡🥢🧂").map { String($0) }),
+        ("soccerball", "活动", Array("⚽🏀🏈⚾🥎🎾🏐🏉🥏🎱🪀🏓🏸🏒🏑🥍🏏🪃🥅⛳🪁🏹🎣🤿🥊🥋🎽🛹🛼🛷⛸️🥌🎿⛷️🏂🪂🏋️🤼🤸⛹️🤺🤾🏌️🏇🧘🏄🏊🚣🧗🚵🚴🏆🥇🥈🥉🏅🎖️🏵️🎗️🎫🎟️🎪🤹🎭🩰🎨🎬🎤🎧🎼🎹🥁🪘🎷🎺🪗🎸🪕🎻🎲♟️🎯🎳🎮🎰🧩").map { String($0) }),
+        ("car", "旅行与地点", Array("🚗🚕🚙🚌🚎🏎️🚓🚑🚒🚐🛻🚚🚛🚜🦽🦼🛴🚲🛵🏍️🛺🚨🚔🚍🚘🚖🚡🚠🚟🚃🚋🚞🚝🚄🚅🚈🚂🚆🚇🚊🚉✈️🛫🛬🛩️💺🛰️🚀🛸🚁🛶⛵🚤🛥️🛳️⛴️🚢⚓🪝⛽🚧🚦🚥🗺️🗿🗽🗼🏰🏯🏟️🎡🎢🎠⛲⛱️🏖️🏝️🏜️🌋⛰️🏔️🗻🏕️⛺🏠🏡🏘️🏚️🏗️🏭🏢🏬🏣🏤🏥🏦🏨🏪🏫🏩💒🏛️⛪🕌🕍🛕🕋⛩️").map { String($0) }),
+        ("lightbulb", "物品", Array("⌚📱📲💻⌨️🖥️🖨️🖱️🖲️🕹️🗜️💽💾💿📀📼📷📸📹🎥📽️🎞️📞☎️📟📠📺📻🎙️🎚️🎛️🧭⏱️⏲️⏰🕰️⌛⏳📡🔋🪫🔌💡🔦🕯️🪔🧯🛢️💸💵💴💶💷🪙💰💳💎⚖️🪜🧰🔧🔨⚒️🛠️⛏️🪚🔩⚙️🪤🧱⛓️🧲🔫💣🧨🪓🔪🗡️⚔️🛡️🚬⚰️🪦⚱️🏺🔮📿🧿💈⚗️🔭🔬🕳️🩹🩺💊💉🩸🧬🦠🧫🧪🌡️🧹🪠🧺🧻🚽🚰🚿🛁🛀🧼🪥🪒🧽🧴🛎️🔑🗝️🚪🪑🛋️🛏️🛌🧸🪆🖼️🪞🪟🛍️🛒🎁🎈🎏🎀🪄🪅🎊🎉🎎🏮🎐🧧✉️📩📨📧💌📥📤📦🏷️🪧📪📫📬📭📮📯📜📃📄📑🧾📊📈📉🗒️🗓️📆📅🗑️📇🗃️🗳️🗄️📋📁📂🗂️🗞️📰📓📔📒📕📗📘📙📚📖🔖🧷🔗📎🖇️📐📏🧮📌📍✂️🖊️🖋️✒️🖌️🖍️📝✏️🔍🔎🔏🔐🔒🔓").map { String($0) }),
+        ("flag", "旗帜", Array("🏁🚩🎌🏴🏳️🏳️‍🌈🏳️‍⚧️🏴‍☠️🇨🇳🇭🇰🇲🇴🇹🇼🇯🇵🇰🇷🇺🇸🇬🇧🇫🇷🇩🇪🇮🇹🇪🇸🇵🇹🇷🇺🇨🇦🇦🇺🇳🇿🇮🇳🇧🇷🇲🇽🇦🇷🇨🇱🇵🇪🇨🇴🇻🇪🇿🇦🇪🇬🇳🇬🇰🇪🇲🇦🇹🇷🇸🇦🇦🇪🇮🇱🇮🇷🇮🇶🇵🇰🇧🇩🇹🇭🇻🇳🇮🇩🇲🇾🇸🇬🇵🇭🇲🇲🇰🇭🇱🇦🇳🇵🇱🇰🇦🇫🇰🇿🇺🇿🇲🇳🇨🇭🇦🇹🇧🇪🇳🇱🇱🇺🇮🇪🇩🇰🇳🇴🇸🇪🇫🇮🇮🇸🇵🇱🇨🇿🇸🇰🇭🇺🇷🇴🇧🇬🇬🇷🇭🇷🇷🇸🇺🇦🇧🇾🇱🇹🇱🇻🇪🇪").map { String($0) })
+    ]
 
+    private var selectedCategory = 1
+    private var recents: [String] {
+        get { UserDefaults.standard.stringArray(forKey: "recent_emojis") ?? [] }
+        set { UserDefaults.standard.set(newValue, forKey: "recent_emojis") }
+    }
+    private var currentEmojis: [String] {
+        selectedCategory == 0 ? recents : categories[selectedCategory].emojis
+    }
+
+    private let titleLabel = UILabel()
     private var collectionView: UICollectionView!
+    private var categoryButtons: [UIButton] = []
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+
+        titleLabel.font = .systemFont(ofSize: 15)
+        titleLabel.textColor = .secondaryLabel
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(titleLabel)
+
         let layout = UICollectionViewFlowLayout()
-        layout.itemSize = CGSize(width: 46, height: 46)
         layout.minimumInteritemSpacing = 2
         layout.minimumLineSpacing = 2
-        layout.sectionInset = UIEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
+        layout.sectionInset = UIEdgeInsets(top: 6, left: 8, bottom: 6, right: 8)
         collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
         collectionView.backgroundColor = .clear
         collectionView.dataSource = self
@@ -25,18 +50,83 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
         collectionView.register(UICollectionViewCell.self, forCellWithReuseIdentifier: "emoji")
         collectionView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(collectionView)
+
+        // Bottom category bar, WeChat style: green back, categories, delete.
+        let back = UIButton(type: .system)
+        back.setImage(UIImage(systemName: "arrow.left"), for: .normal)
+        back.tintColor = .white
+        back.backgroundColor = .systemGreen
+        back.layer.cornerRadius = 10
+        back.addAction(UIAction { [weak self] _ in self?.onBack?() },
+                       for: .touchUpInside)
+        back.widthAnchor.constraint(equalToConstant: 52).isActive = true
+
+        let delete = UIButton(type: .system)
+        delete.setImage(UIImage(systemName: "delete.left"), for: .normal)
+        delete.tintColor = .secondaryLabel
+        delete.addAction(UIAction { [weak self] _ in self?.onDelete?() },
+                         for: .touchUpInside)
+        delete.widthAnchor.constraint(equalToConstant: 52).isActive = true
+
+        var barViews: [UIView] = [back]
+        for (index, category) in categories.enumerated() {
+            let button = UIButton(type: .system)
+            button.setImage(UIImage(systemName: category.icon), for: .normal)
+            button.tag = index
+            button.addAction(UIAction { [weak self] _ in
+                self?.selectCategory(index)
+            }, for: .touchUpInside)
+            categoryButtons.append(button)
+            barViews.append(button)
+        }
+        barViews.append(delete)
+        let bar = UIStackView(arrangedSubviews: barViews)
+        bar.axis = .horizontal
+        bar.distribution = .fillEqually
+        bar.spacing = 4
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(bar)
+
         NSLayoutConstraint.activate([
-            collectionView.topAnchor.constraint(equalTo: topAnchor),
-            collectionView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+            titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            titleLabel.heightAnchor.constraint(equalToConstant: 22),
+            collectionView.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
+            collectionView.bottomAnchor.constraint(equalTo: bar.topAnchor, constant: -4),
             collectionView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            collectionView.trailingAnchor.constraint(equalTo: trailingAnchor)
+            collectionView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            bar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            bar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            bar.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
+            bar.heightAnchor.constraint(equalToConstant: 42)
         ])
+        selectCategory(1)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    private func selectCategory(_ index: Int) {
+        selectedCategory = index
+        titleLabel.text = categories[index].title
+        for (i, button) in categoryButtons.enumerated() {
+            button.tintColor = i == index ? .label : .tertiaryLabel
+            button.backgroundColor = i == index
+                ? UIColor(white: 1, alpha: 0.12) : .clear
+            button.layer.cornerRadius = 21
+        }
+        collectionView.reloadData()
+        collectionView.setContentOffset(.zero, animated: false)
+    }
+
     func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int {
-        emojis.count
+        currentEmojis.count
+    }
+
+    func collectionView(_ collectionView: UICollectionView,
+                        layout collectionViewLayout: UICollectionViewLayout,
+                        sizeForItemAt indexPath: IndexPath) -> CGSize {
+        let width = (collectionView.bounds.width - 16 - 16) / 9
+        return CGSize(width: width, height: width)
     }
 
     func collectionView(_ collectionView: UICollectionView,
@@ -44,7 +134,7 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
         let cell = collectionView.dequeueReusableCell(withReuseIdentifier: "emoji", for: indexPath)
         cell.contentView.subviews.forEach { $0.removeFromSuperview() }
         let label = UILabel(frame: cell.contentView.bounds)
-        label.text = emojis[indexPath.item]
+        label.text = currentEmojis[indexPath.item]
         label.font = .systemFont(ofSize: 30)
         label.textAlignment = .center
         cell.contentView.addSubview(label)
@@ -52,7 +142,11 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
     }
 
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
-        onPick?(emojis[indexPath.item])
+        let emoji = currentEmojis[indexPath.item]
+        var list = recents.filter { $0 != emoji }
+        list.insert(emoji, at: 0)
+        recents = Array(list.prefix(36))
+        onPick?(emoji)
     }
 }
 
