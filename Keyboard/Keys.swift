@@ -10,6 +10,8 @@ final class KeyButton: UIControl {
     var onDragBegan: (() -> Void)?
     var onDragChanged: ((CGPoint) -> Void)?
     var onDragEnded: (() -> Void)?
+    /// Fired when the hold-to-slide gate opens (cursor control armed).
+    var onDragArmed: (() -> Void)?
 
     var keyBackground: UIColor = .white {
         didSet { if !isHighlightedKey { backgroundColor = keyBackground } }
@@ -24,6 +26,9 @@ final class KeyButton: UIControl {
     private var alternateFired = false
     private var longPressFired = false
     private var dragging = false
+    private var dragArmed = false
+    private var lastPoint: CGPoint = .zero
+    private var dragArmTimer: Timer?
     private var longPressTimer: Timer?
     private var isHighlightedKey = false
 
@@ -109,9 +114,25 @@ final class KeyButton: UIControl {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let touch = touches.first else { return }
         startPoint = touch.location(in: self)
+        lastPoint = startPoint
         alternateFired = false
         longPressFired = false
         dragging = false
+        dragArmed = false
+        // Cursor sliding only arms after a 400ms hold, so normal typing
+        // swipes do not move the cursor by accident.
+        dragArmTimer?.invalidate()
+        if onDragChanged != nil {
+            dragArmTimer = Timer.scheduledTimer(
+                withTimeInterval: 0.4, repeats: false) { [weak self] _ in
+                guard let self, !self.alternateFired, !self.longPressFired
+                else { return }
+                self.dragArmed = true
+                self.startPoint = self.lastPoint
+                self.hidePopup()
+                self.onDragArmed?()
+            }
+        }
         setHighlighted(true)
         showPopup()
         if onLongPress != nil {
@@ -127,7 +148,8 @@ final class KeyButton: UIControl {
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let touch = touches.first, !alternateFired, !longPressFired else { return }
         let point = touch.location(in: self)
-        if onDragChanged != nil {
+        lastPoint = point
+        if onDragChanged != nil, dragArmed {
             let translation = CGPoint(x: point.x - startPoint.x, y: point.y - startPoint.y)
             if !dragging {
                 // A mostly-upward swipe on a key with an alternate keeps
@@ -157,18 +179,22 @@ final class KeyButton: UIControl {
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         longPressTimer?.invalidate()
+        dragArmTimer?.invalidate()
         setHighlighted(false)
         hidePopup()
         if dragging {
             dragging = false
             onDragEnded?()
-        } else if !alternateFired && !longPressFired {
+        } else if !alternateFired && !longPressFired && !dragArmed {
             onTap?()
         }
+        dragArmed = false
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         longPressTimer?.invalidate()
+        dragArmTimer?.invalidate()
+        dragArmed = false
         setHighlighted(false)
         hidePopup()
         if dragging {
