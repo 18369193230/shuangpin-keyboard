@@ -98,7 +98,7 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
             bar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
             bar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             bar.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
-            bar.heightAnchor.constraint(equalToConstant: 34)
+            bar.heightAnchor.constraint(equalToConstant: 28)
         ])
         selectCategory(1)
     }
@@ -350,7 +350,7 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
     }
 
     func tableView(_ tableView: UITableView, heightForRowAt indexPath: IndexPath) -> CGFloat {
-        62
+        50
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
@@ -444,6 +444,7 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
             let pan = UIPanGestureRecognizer(
                 target: self, action: #selector(cardPanned(_:)))
             pan.delegate = self
+            pan.cancelsTouchesInView = true
             card.addGestureRecognizer(pan)
         }
 
@@ -1266,7 +1267,7 @@ final class SymbolPanelView: UIView {
             back.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
             back.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
             back.widthAnchor.constraint(equalToConstant: 52),
-            back.heightAnchor.constraint(equalToConstant: 34),
+            back.heightAnchor.constraint(equalToConstant: 28),
             gridScroll.bottomAnchor.constraint(equalTo: back.topAnchor, constant: -6),
 
             categoryScroll.leadingAnchor.constraint(equalTo: back.trailingAnchor, constant: 6),
@@ -1282,7 +1283,7 @@ final class SymbolPanelView: UIView {
             delete.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
             delete.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
             delete.widthAnchor.constraint(equalToConstant: 52),
-            delete.heightAnchor.constraint(equalToConstant: 34)
+            delete.heightAnchor.constraint(equalToConstant: 28)
         ])
         reloadGrid()
     }
@@ -1411,5 +1412,5 @@ extension ClipboardPanelView: UIGestureRecognizerDelegate {
     func gestureRecognizer(
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
-    ) -> Bool { true }
+    ) -> Bool { false }
 }
