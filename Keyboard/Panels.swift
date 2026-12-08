@@ -304,9 +304,23 @@ final class SettingsPanelView: UIView {
         llmStatus.textAlignment = .right
         let llmRow = UIStackView(arrangedSubviews: [llmTitle, llmStatus])
         llmRow.axis = .horizontal
+        let importButton = UIButton(type: .system)
+        importButton.setTitle("从剪贴板导入大模型配置", for: .normal)
+        importButton.titleLabel?.font = .systemFont(ofSize: 14)
+        importButton.contentHorizontalAlignment = .left
+        importButton.addAction(UIAction { _ in
+            let text = UIPasteboard.general.string ?? ""
+            if LLMConfig.importJSON(text) {
+                let config = LLMConfig.load()
+                llmStatus.text = config.isReady
+                    ? "已开启 · \(config.model)" : "已导入，未开启"
+            } else {
+                llmStatus.text = "剪贴板里没有配置"
+            }
+        }, for: .touchUpInside)
 
         let stack = UIStackView(arrangedSubviews: [
-            titleRow, slider, llmRow, dictionaryRow, dictionaryScroll
+            titleRow, slider, llmRow, importButton, dictionaryRow, dictionaryScroll
         ])
         stack.axis = .vertical
         stack.spacing = 8
