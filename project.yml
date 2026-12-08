@@ -1,0 +1,44 @@
+name: Shuangpin
+options:
+  bundleIdPrefix: com.bianyuan
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  Shuangpin:
+    type: application
+    platform: iOS
+    sources:
+      - App
+    dependencies:
+      - target: ShuangpinKeyboard
+        embed: true
+    info:
+      path: App/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bianyuan.shuangpin
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+  ShuangpinKeyboard:
+    type: app-extension
+    platform: iOS
+    sources:
+      - Keyboard
+    info:
+      path: Keyboard/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bianyuan.shuangpin.keyboard
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+schemes:
+  Shuangpin:
+    build:
+      targets:
+        Shuangpin: all
+    archive:
+      config: Release
