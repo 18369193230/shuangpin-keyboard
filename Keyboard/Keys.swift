@@ -176,7 +176,9 @@ final class KeyButton: UIControl {
                 return
             }
         }
-        if point.y - startPoint.y < -26, onAlternate != nil {
+        let dy = point.y - startPoint.y
+        let dx = point.x - startPoint.x
+        if dy < -55, abs(dy) > abs(dx) * 2, onAlternate != nil {
             alternateFired = true
             longPressTimer?.invalidate()
             hidePopup()
@@ -193,7 +195,13 @@ final class KeyButton: UIControl {
             dragging = false
             onDragEnded?()
         } else if !alternateFired && !longPressFired && !dragArmed {
-            onTap?()
+            // Less sensitive tap: finger must lift inside the key and not
+            // have wandered, so fast typing does not graze neighbour keys.
+            if let touch = touches.first {
+                let point = touch.location(in: self)
+                let moved = hypot(point.x - startPoint.x, point.y - startPoint.y)
+                if bounds.contains(point), moved <= 12 { onTap?() }
+            }
         }
         dragArmed = false
     }
