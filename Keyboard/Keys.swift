@@ -229,12 +229,12 @@ final class KeyButton: UIControl {
                 self.onDragArmed?()
             }
         }
-        setHighlighted(true)
-        showPopup()
         if firesOnTouchDown {
             touchDownFired = true
             onTap?()
         }
+        setHighlighted(true)
+        showPopup()
         if onLongPress != nil || !longPressOptions.isEmpty {
             longPressTimer = Timer.scheduledTimer(withTimeInterval: 0.38, repeats: false) { [weak self] _ in
                 guard let self, !self.alternateFired, !self.dragging else { return }
