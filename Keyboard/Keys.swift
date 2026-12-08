@@ -385,7 +385,7 @@ final class DeleteKey: UIControl {
     private var repeatCount = 0
     private var isHighlightedKey = false
     private weak var activeTouch: UITouch?
-    private let step: CGFloat = 16
+    private let step: CGFloat = 28
 
     init() {
         super.init(frame: .zero)
