@@ -357,10 +357,14 @@ final class KeyboardViewController: UIInputViewController {
         }
         let sidebarSpacer = UIView()
         expandSidebar.addArrangedSubview(sidebarSpacer)
-        let shown = candidates.enumerated().filter {
-            (!expandSingleOnly || $0.element.text.count == 1)
-                && (expandFilterConsumed == 0
-                    || $0.element.consumed == expandFilterConsumed)
+        // A syllable filter queries that prefix directly, so it always
+        // has words even when the full buffer is odd-length.
+        let baseCandidates = expandFilterConsumed == 0
+            ? candidates
+            : Engine.shared.candidates(
+                for: String(buffer.prefix(expandFilterConsumed)))
+        let shown = baseCandidates.enumerated().filter {
+            !expandSingleOnly || $0.element.text.count == 1
         }
         let columns = 5
         let cellWidth = max(view.bounds.width - 64, 200) / CGFloat(columns)
@@ -379,10 +383,11 @@ final class KeyboardViewController: UIInputViewController {
                         button.titleLabel?.font = .systemFont(
                             ofSize: 20, weight: .semibold)
                     }
-                    button.tag = offset
-                    button.addTarget(self,
-                                     action: #selector(candidateTapped(_:)),
-                                     for: .touchUpInside)
+                    button.addAction(UIAction { [weak self] _ in
+                        guard let self else { return }
+                        self.feedback()
+                        self.selectCandidate(candidate)
+                    }, for: .touchUpInside)
                     button.widthAnchor.constraint(
                         equalToConstant: cellWidth).isActive = true
                     button.heightAnchor.constraint(
@@ -650,7 +655,7 @@ final class KeyboardViewController: UIInputViewController {
         key.keyBackground = keyColor
         key.setTitleColor(.label)
         key.onTap = { [weak self] in self?.letterTapped(letter) }
-        key.firesOnTouchDown = true
+        key.firesOnTouchDown = false
         key.onUndoTouchDown = { [weak self] in
             guard let self else { return }
             if self.chineseMode, !self.shiftOn, !self.capsLock,
