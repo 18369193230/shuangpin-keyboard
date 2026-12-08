@@ -14,6 +14,7 @@ final class KeyButton: UIControl {
 
     private let mainLabel = UILabel()
     private let altLabel = UILabel()
+    private let hintLabel = UILabel()
     private var popup: UILabel?
     private var startPoint: CGPoint = .zero
     private var alternateFired = false
@@ -21,7 +22,7 @@ final class KeyButton: UIControl {
     private var longPressTimer: Timer?
     private var isHighlightedKey = false
 
-    init(title: String, alternate: String? = nil, fontSize: CGFloat = 22, bold: Bool = false) {
+    init(title: String, alternate: String? = nil, hint: String? = nil, fontSize: CGFloat = 22, bold: Bool = false) {
         super.init(frame: .zero)
         isExclusiveTouch = false
         layer.cornerRadius = 6
@@ -44,6 +45,15 @@ final class KeyButton: UIControl {
         altLabel.textAlignment = .center
         altLabel.isUserInteractionEnabled = false
         addSubview(altLabel)
+
+        hintLabel.text = hint
+        hintLabel.font = .systemFont(ofSize: 10)
+        hintLabel.textColor = .secondaryLabel
+        hintLabel.textAlignment = .center
+        hintLabel.adjustsFontSizeToFitWidth = true
+        hintLabel.minimumScaleFactor = 0.7
+        hintLabel.isUserInteractionEnabled = false
+        addSubview(hintLabel)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -54,8 +64,12 @@ final class KeyButton: UIControl {
     override func layoutSubviews() {
         super.layoutSubviews()
         altLabel.frame = CGRect(x: 0, y: 2, width: bounds.width, height: 14)
-        let top: CGFloat = altLabel.text == nil ? 0 : 8
-        mainLabel.frame = CGRect(x: 0, y: top, width: bounds.width, height: bounds.height - top)
+        let hasHint = hintLabel.text != nil
+        let top: CGFloat = altLabel.text == nil ? 0 : 6
+        let bottom: CGFloat = hasHint ? 13 : 0
+        mainLabel.frame = CGRect(x: 0, y: top, width: bounds.width,
+                                 height: bounds.height - top - bottom)
+        hintLabel.frame = CGRect(x: 1, y: bounds.height - 15, width: bounds.width - 2, height: 13)
     }
 
     private func setHighlighted(_ highlighted: Bool) {
