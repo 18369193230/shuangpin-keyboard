@@ -878,11 +878,16 @@ final class SettingsPanelView: UIView {
         dictionaryStack.translatesAutoresizingMaskIntoConstraints = false
         dictionaryScroll.addSubview(dictionaryStack)
         NSLayoutConstraint.activate([
-            dictionaryStack.topAnchor.constraint(equalTo: dictionaryScroll.topAnchor),
-            dictionaryStack.bottomAnchor.constraint(equalTo: dictionaryScroll.bottomAnchor),
-            dictionaryStack.leadingAnchor.constraint(equalTo: dictionaryScroll.leadingAnchor),
-            dictionaryStack.trailingAnchor.constraint(equalTo: dictionaryScroll.trailingAnchor),
-            dictionaryStack.widthAnchor.constraint(equalTo: dictionaryScroll.widthAnchor)
+            dictionaryStack.topAnchor.constraint(
+                equalTo: dictionaryScroll.contentLayoutGuide.topAnchor),
+            dictionaryStack.bottomAnchor.constraint(
+                equalTo: dictionaryScroll.contentLayoutGuide.bottomAnchor),
+            dictionaryStack.leadingAnchor.constraint(
+                equalTo: dictionaryScroll.contentLayoutGuide.leadingAnchor),
+            dictionaryStack.trailingAnchor.constraint(
+                equalTo: dictionaryScroll.contentLayoutGuide.trailingAnchor),
+            dictionaryStack.widthAnchor.constraint(
+                equalTo: dictionaryScroll.frameLayoutGuide.widthAnchor)
         ])
 
         let llmTitle = UILabel()
@@ -1040,6 +1045,13 @@ final class SettingsPanelView: UIView {
                 button.setTitle("一键导入", for: .normal)
             }
             button.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
+            button.setTitleColor(.white, for: .normal)
+            button.setTitleColor(.white, for: .disabled)
+            button.backgroundColor = button.isEnabled
+                ? .systemGreen : .systemGray
+            button.layer.cornerRadius = 14
+            button.contentEdgeInsets = UIEdgeInsets(
+                top: 6, left: 14, bottom: 6, right: 14)
             button.addAction(UIAction { [weak self] _ in
                 self?.importDictionary(dictionary, button: button)
             }, for: .touchUpInside)
