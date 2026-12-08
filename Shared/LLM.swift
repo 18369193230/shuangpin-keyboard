@@ -15,10 +15,60 @@ struct LLMConfig {
             && !model.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
-    private static let groupID = "group.com.bianyuan.shuangpin"
+    /// Sideload re-signing (BariStore) may substitute the App Group id,
+    /// so discover the group actually granted to this process from its
+    /// own entitlements instead of trusting the hardcoded name. The app
+    /// and keyboard get the same substituted id, so they still meet.
+    static let groupID: String = {
+        typealias CreateFromSelf = @convention(c) (CFAllocator?) -> CFTypeRef?
+        typealias CopyEntitlement = @convention(c) (
+            CFTypeRef, CFString, UnsafeMutablePointer<CFError?>?) -> CFTypeRef?
+        let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+        if let createSym = dlsym(rtldDefault, "SecTaskCreateFromSelf"),
+           let copySym = dlsym(rtldDefault, "SecTaskCopyValueForEntitlement") {
+            let create = unsafeBitCast(createSym, to: CreateFromSelf.self)
+            let copy = unsafeBitCast(copySym, to: CopyEntitlement.self)
+            if let task = create(nil),
+               let value = copy(task,
+                                "com.apple.security.application-groups" as CFString,
+                                nil),
+               let groups = value as? [String],
+               let first = groups.first, !first.isEmpty {
+                return first
+            }
+        }
+        return "group.com.bianyuan.shuangpin"
+    }()
 
     private static var shared: UserDefaults {
         UserDefaults(suiteName: groupID) ?? .standard
+    }
+
+    /// Clipboard transfer fallback if the App Group still does not meet:
+    /// app copies this JSON, keyboard imports it from the pasteboard.
+    func exportJSON() -> String {
+        let object: [String: Any] = [
+            "shuangpin_llm_config": 1, "enabled": enabled,
+            "baseURL": baseURL, "apiKey": apiKey, "model": model]
+        guard let data = try? JSONSerialization.data(withJSONObject: object),
+              let text = String(data: data, encoding: .utf8) else { return "" }
+        return text
+    }
+
+    @discardableResult
+    static func importJSON(_ text: String) -> Bool {
+        guard let data = text.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data)
+                as? [String: Any],
+              object["shuangpin_llm_config"] != nil else { return false }
+        var config = LLMConfig()
+        config.enabled = object["enabled"] as? Bool ?? true
+        config.baseURL = object["baseURL"] as? String ?? ""
+        config.apiKey = object["apiKey"] as? String ?? ""
+        config.model = object["model"] as? String ?? ""
+        guard !config.baseURL.isEmpty, !config.model.isEmpty else { return false }
+        config.save()
+        return true
     }
 
     static func load() -> LLMConfig {
@@ -162,7 +212,7 @@ enum LLMClient {
     /// Stable anonymous ID for providers that require safety_identifier:
     /// SHA-256 of a random per-install UUID, no personal information.
     private static func safetyIdentifier() -> String {
-        let defaults = UserDefaults(suiteName: "group.com.bianyuan.shuangpin")
+        let defaults = UserDefaults(suiteName: LLMConfig.groupID)
             ?? .standard
         var seed = defaults.string(forKey: "llm_safety_seed") ?? ""
         if seed.isEmpty {
