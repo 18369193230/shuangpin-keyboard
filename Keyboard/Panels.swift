@@ -459,3 +459,329 @@ final class SettingsPanelView: UIView {
         onIntensityChanged?(Double(slider.value))
     }
 }
+
+// MARK: - Symbol panel (layout follows the reference screenshot)
+
+final class SymbolPanelView: UIView {
+    var onPick: ((String) -> Void)?
+    var onBack: (() -> Void)?
+    var onNumbers: (() -> Void)?
+    var onDelete: (() -> Void)?
+
+    private struct Category {
+        let label: String
+        let symbols: [String]
+    }
+
+    private var categories: [Category] {
+        [
+            Category(label: "🕘", symbols: recentSymbols),
+            Category(label: "中", symbols: [
+                "_", "—", ";", "#", "%", "&", "^", "*", "+", "=",
+                "-", "/", ":", "~", "(", ")", "…", "@", "“", "”",
+                "。", "，", "、", "？", "！", "."
+            ]),
+            Category(label: "英", symbols: [
+                ",", ".", "?", "!", "'", "\"", ":", ";", "(", ")",
+                "[", "]", "{", "}", "<", ">", "/", "\\", "|", "@",
+                "#", "$", "%", "^", "&", "*", "-", "_", "+", "=",
+                "~", "`"
+            ]),
+            Category(label: "《》", symbols: [
+                "（）", "【】", "《》", "〈〉", "「」", "『』", "〔〕", "〖〗",
+                "［］", "｛｝", "()", "[]", "{}", "<>", "\"\"", "''",
+                "“”", "‘’", "(", ")", "[", "]", "{", "}", "<", ">"
+            ]),
+            Category(label: "$¥€", symbols: [
+                "¥", "$", "€", "£", "¢", "₹", "₽", "₩", "₺", "₴",
+                "₸", "₱", "฿", "₫", "₦", "₲", "₡", "₵", "₭", "₮",
+                "₯", "₰", "₠", "₢", "₣", "₤", "₧", "₨", "₪", "¤"
+            ]),
+            Category(label: "±÷", symbols: [
+                "+", "-", "×", "÷", "±", "∓", "=", "≠", "≈", "<",
+                ">", "≤", "≥", "∞", "√", "∛", "∑", "∏", "∫", "∂",
+                "∆", "∇", "π", "°", "‰", "%", "‱", "∝", "∈", "∉",
+                "⊂", "⊃", "∪", "∩", "∧", "∨", "¬", "∀", "∃", "∅",
+                "∴", "∵", "⊥", "∥", "∠", "′", "″", "℃", "℉"
+            ]),
+            Category(label: "①", symbols: [
+                "①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩",
+                "⑪", "⑫", "⑬", "⑭", "⑮", "⑯", "⑰", "⑱", "⑲", "⑳",
+                "⓪", "⑴", "⑵", "⑶", "⑷", "⑸", "⑹", "⑺", "⑻", "⑼",
+                "Ⅰ", "Ⅱ", "Ⅲ", "Ⅳ", "Ⅴ", "Ⅵ", "Ⅶ", "Ⅷ", "Ⅸ", "Ⅹ"
+            ]),
+            Category(label: "ă", symbols: [
+                "ā", "á", "ǎ", "à", "ē", "é", "ě", "è", "ī", "í",
+                "ǐ", "ì", "ō", "ó", "ǒ", "ò", "ū", "ú", "ǔ", "ù",
+                "ǖ", "ǘ", "ǚ", "ǜ", "ü", "ê", "ɑ", "ŋ", "ń", "ň",
+                "ǹ", "ḿ", "ế", "ề", "ể", "ễ", "ệ"
+            ]),
+            Category(label: "あ", symbols: [
+                "あ", "い", "う", "え", "お", "か", "き", "く", "け", "こ",
+                "さ", "し", "す", "せ", "そ", "た", "ち", "つ", "て", "と",
+                "な", "に", "ぬ", "ね", "の", "は", "ひ", "ふ", "へ", "ほ",
+                "ま", "み", "む", "め", "も", "や", "ゆ", "よ", "ら", "り",
+                "る", "れ", "ろ", "わ", "を", "ん", "ア", "イ", "ウ", "エ",
+                "オ", "カ", "キ", "ク", "ケ", "コ", "サ", "シ", "ス", "セ",
+                "ソ", "タ", "チ", "ツ", "テ", "ト", "ナ", "ニ", "ヌ", "ネ",
+                "ノ", "ハ", "ヒ", "フ", "ヘ", "ホ", "マ", "ミ", "ム", "メ",
+                "モ", "ヤ", "ユ", "ヨ", "ラ", "リ", "ル", "レ", "ロ", "ワ",
+                "ヲ", "ン"
+            ]),
+            Category(label: "Ω", symbols: [
+                "α", "β", "γ", "δ", "ε", "ζ", "η", "θ", "ι", "κ",
+                "λ", "μ", "ν", "ξ", "ο", "π", "ρ", "σ", "τ", "υ",
+                "φ", "χ", "ψ", "ω", "Α", "Β", "Γ", "Δ", "Ε", "Ζ",
+                "Η", "Θ", "Ι", "Κ", "Λ", "Μ", "Ν", "Ξ", "Ο", "Π",
+                "Ρ", "Σ", "Τ", "Υ", "Φ", "Χ", "Ψ", "Ω"
+            ]),
+            Category(label: "Ä", symbols: [
+                "à", "á", "â", "ã", "ä", "å", "æ", "ç", "è", "é",
+                "ê", "ë", "ì", "í", "î", "ï", "ñ", "ò", "ó", "ô",
+                "õ", "ö", "ø", "œ", "ù", "ú", "û", "ü", "ý", "ÿ",
+                "ß", "š", "ž", "À", "Á", "Â", "Ã", "Ä", "Å", "Æ",
+                "Ç", "È", "É", "Ê", "Ë", "Ì", "Í", "Î", "Ï", "Ñ",
+                "Ò", "Ó", "Ô", "Õ", "Ö", "Ø", "Œ", "Ù", "Ú", "Û",
+                "Ü", "Ý", "Ÿ", "Š", "Ž"
+            ]),
+            Category(label: "ㄅ", symbols: [
+                "ㄅ", "ㄆ", "ㄇ", "ㄈ", "ㄉ", "ㄊ", "ㄋ", "ㄌ", "ㄍ", "ㄎ",
+                "ㄏ", "ㄐ", "ㄑ", "ㄒ", "ㄓ", "ㄔ", "ㄕ", "ㄖ", "ㄗ", "ㄘ",
+                "ㄙ", "ㄚ", "ㄛ", "ㄜ", "ㄝ", "ㄞ", "ㄟ", "ㄠ", "ㄡ", "ㄢ",
+                "ㄣ", "ㄤ", "ㄥ", "ㄦ"
+            ]),
+            Category(label: "★", symbols: [
+                "★", "☆", "●", "○", "■", "□", "▲", "△", "◆", "◇",
+                "♥", "♡", "♠", "♣", "♦", "♪", "♫", "☀", "☁", "☂",
+                "☃", "⚡", "✓", "✔", "✕", "✖", "→", "←", "↑", "↓",
+                "↔", "↕", "⇒", "⇔", "※", "§", "¶", "†", "‡", "•",
+                "·", "‥", "…", "‾", "¯", "ˉ", "ˇ", "ˋ", "´", "¨"
+            ])
+        ]
+    }
+
+    private var selectedCategory = 1
+    private let gridStack = UIStackView()
+    private let gridScroll = UIScrollView()
+    private var categoryButtons: [UIButton] = []
+
+    private var recentSymbols: [String] {
+        get {
+            UserDefaults.standard.stringArray(forKey: "recent_symbols")
+                ?? ["？", "。", "，", "！", "、", "：", "；", "…", "—", "·"]
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: "recent_symbols")
+        }
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+
+        // Quick strip, as in the screenshot.
+        let quickSymbols = ["?", "“", "”", ":", "。", ".", "(", ")"]
+        let quickRow = UIStackView()
+        quickRow.axis = .horizontal
+        quickRow.spacing = 4
+        quickRow.distribution = .fillEqually
+        for symbol in quickSymbols {
+            let button = makeButton(symbol, boxed: false)
+            button.addAction(UIAction { [weak self] _ in self?.pick(symbol) },
+                             for: .touchUpInside)
+            quickRow.addArrangedSubview(button)
+        }
+        let close = makeButton("×", boxed: false)
+        close.addAction(UIAction { [weak self] _ in self?.onBack?() },
+                        for: .touchUpInside)
+        quickRow.addArrangedSubview(close)
+        quickRow.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(quickRow)
+
+        gridStack.axis = .vertical
+        gridStack.spacing = 7
+        gridStack.translatesAutoresizingMaskIntoConstraints = false
+        gridScroll.addSubview(gridStack)
+        gridScroll.translatesAutoresizingMaskIntoConstraints = false
+        gridScroll.showsVerticalScrollIndicator = false
+        addSubview(gridScroll)
+
+        // Category bar: back, scrollable categories, delete.
+        let back = UIButton(type: .system)
+        back.setTitle("←", for: .normal)
+        back.titleLabel?.font = .systemFont(ofSize: 20, weight: .semibold)
+        back.setTitleColor(.white, for: .normal)
+        back.backgroundColor = .systemGreen
+        back.layer.cornerRadius = 8
+        back.addAction(UIAction { [weak self] _ in self?.onBack?() },
+                       for: .touchUpInside)
+        back.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(back)
+
+        let categoryScroll = UIScrollView()
+        categoryScroll.showsHorizontalScrollIndicator = false
+        categoryScroll.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(categoryScroll)
+        let categoryStack = UIStackView()
+        categoryStack.axis = .horizontal
+        categoryStack.spacing = 4
+        categoryStack.translatesAutoresizingMaskIntoConstraints = false
+        categoryScroll.addSubview(categoryStack)
+        for (index, category) in categories.enumerated() {
+            let button = UIButton(type: .system)
+            button.setTitle(category.label, for: .normal)
+            button.titleLabel?.font = .systemFont(ofSize: 17)
+            button.setTitleColor(.label, for: .normal)
+            button.layer.cornerRadius = 8
+            button.tag = index
+            button.addTarget(self, action: #selector(categoryTapped(_:)),
+                             for: .touchUpInside)
+            button.widthAnchor.constraint(greaterThanOrEqualToConstant: 46).isActive = true
+            categoryButtons.append(button)
+            categoryStack.addArrangedSubview(button)
+        }
+
+        let delete = UIButton(type: .system)
+        delete.setTitle("⌫", for: .normal)
+        delete.titleLabel?.font = .systemFont(ofSize: 20)
+        delete.setTitleColor(.label, for: .normal)
+        delete.addAction(UIAction { [weak self] _ in self?.onDelete?() },
+                         for: .touchUpInside)
+        delete.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(delete)
+
+        NSLayoutConstraint.activate([
+            quickRow.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            quickRow.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            quickRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            quickRow.heightAnchor.constraint(equalToConstant: 36),
+
+            gridScroll.topAnchor.constraint(equalTo: quickRow.bottomAnchor, constant: 6),
+            gridScroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            gridScroll.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            gridStack.topAnchor.constraint(equalTo: gridScroll.topAnchor),
+            gridStack.bottomAnchor.constraint(equalTo: gridScroll.bottomAnchor),
+            gridStack.leadingAnchor.constraint(equalTo: gridScroll.leadingAnchor),
+            gridStack.trailingAnchor.constraint(equalTo: gridScroll.trailingAnchor),
+            gridStack.widthAnchor.constraint(equalTo: gridScroll.widthAnchor),
+
+            back.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            back.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
+            back.widthAnchor.constraint(equalToConstant: 52),
+            back.heightAnchor.constraint(equalToConstant: 42),
+            gridScroll.bottomAnchor.constraint(equalTo: back.topAnchor, constant: -6),
+
+            categoryScroll.leadingAnchor.constraint(equalTo: back.trailingAnchor, constant: 6),
+            categoryScroll.trailingAnchor.constraint(equalTo: delete.leadingAnchor, constant: -6),
+            categoryScroll.topAnchor.constraint(equalTo: back.topAnchor),
+            categoryScroll.bottomAnchor.constraint(equalTo: back.bottomAnchor),
+            categoryStack.topAnchor.constraint(equalTo: categoryScroll.topAnchor),
+            categoryStack.bottomAnchor.constraint(equalTo: categoryScroll.bottomAnchor),
+            categoryStack.leadingAnchor.constraint(equalTo: categoryScroll.leadingAnchor),
+            categoryStack.trailingAnchor.constraint(equalTo: categoryScroll.trailingAnchor),
+            categoryStack.heightAnchor.constraint(equalTo: categoryScroll.heightAnchor),
+
+            delete.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            delete.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
+            delete.widthAnchor.constraint(equalToConstant: 52),
+            delete.heightAnchor.constraint(equalToConstant: 42)
+        ])
+        reloadGrid()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private func makeButton(_ title: String, boxed: Bool = true) -> UIButton {
+        let button = UIButton(type: .system)
+        button.setTitle(title, for: .normal)
+        button.titleLabel?.font = .systemFont(ofSize: 20)
+        button.titleLabel?.adjustsFontSizeToFitWidth = true
+        button.titleLabel?.minimumScaleFactor = 0.6
+        button.setTitleColor(.label, for: .normal)
+        if boxed {
+            button.backgroundColor = UIColor { traits in
+                traits.userInterfaceStyle == .dark ? UIColor.systemGray5 : .white
+            }
+            button.layer.cornerRadius = 6
+            button.layer.shadowColor = UIColor.black.cgColor
+            button.layer.shadowOffset = CGSize(width: 0, height: 1)
+            button.layer.shadowOpacity = 0.15
+            button.layer.shadowRadius = 0
+        }
+        return button
+    }
+
+    private func pick(_ symbol: String) {
+        var recent = recentSymbols.filter { $0 != symbol }
+        recent.insert(symbol, at: 0)
+        recentSymbols = Array(recent.prefix(30))
+        onPick?(symbol)
+        if selectedCategory == 0 { reloadGrid() }
+    }
+
+    @objc private func categoryTapped(_ sender: UIButton) {
+        selectedCategory = sender.tag
+        reloadGrid()
+    }
+
+    private func reloadGrid() {
+        for (index, button) in categoryButtons.enumerated() {
+            button.backgroundColor = index == selectedCategory
+                ? UIColor.systemGreen.withAlphaComponent(0.25) : .clear
+        }
+        gridStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let symbols = categories[selectedCategory].symbols
+        let columns = 10
+        var index = 0
+        while index < symbols.count {
+            let row = UIStackView()
+            row.axis = .horizontal
+            row.spacing = 6
+            row.distribution = .fillEqually
+            row.heightAnchor.constraint(equalToConstant: 48).isActive = true
+            // Chinese category last row matches the screenshot:
+            // 123 key, common punctuation, wide delete.
+            if selectedCategory == 1, index == 20 {
+                let numbers = makeButton("123")
+                numbers.titleLabel?.font = .systemFont(ofSize: 16)
+                numbers.backgroundColor = UIColor { traits in
+                    traits.userInterfaceStyle == .dark
+                        ? UIColor.systemGray4
+                        : UIColor(red: 0.67, green: 0.70, blue: 0.74, alpha: 1)
+                }
+                numbers.addAction(UIAction { [weak self] _ in self?.onNumbers?() },
+                                  for: .touchUpInside)
+                row.addArrangedSubview(numbers)
+                for symbol in symbols[index...] {
+                    let button = makeButton(symbol)
+                    button.addAction(UIAction { [weak self] _ in self?.pick(symbol) },
+                                     for: .touchUpInside)
+                    row.addArrangedSubview(button)
+                }
+                let delete = makeButton("⌫")
+                delete.backgroundColor = UIColor { traits in
+                    traits.userInterfaceStyle == .dark
+                        ? UIColor.systemGray4
+                        : UIColor(red: 0.67, green: 0.70, blue: 0.74, alpha: 1)
+                }
+                delete.addAction(UIAction { [weak self] _ in self?.onDelete?() },
+                                 for: .touchUpInside)
+                row.addArrangedSubview(delete)
+                gridStack.addArrangedSubview(row)
+                break
+            }
+            for symbol in symbols[index..<min(index + columns, symbols.count)] {
+                let button = makeButton(symbol)
+                button.addAction(UIAction { [weak self] _ in self?.pick(symbol) },
+                                 for: .touchUpInside)
+                row.addArrangedSubview(button)
+            }
+            // Pad short rows so key widths stay uniform.
+            while row.arrangedSubviews.count < columns {
+                row.addArrangedSubview(UIView())
+            }
+            gridStack.addArrangedSubview(row)
+            index += columns
+        }
+        gridScroll.setContentOffset(.zero, animated: false)
+    }
+}
