@@ -1,26 +1,170 @@
 {
-  "images" : [
+  "images": [
     {
-      "filename" : "icon-light.png",
-      "idiom" : "iphone",
-      "scale" : "1x",
-      "size" : "1024x1024"
+      "filename": "icon-light-20@2x.png",
+      "idiom": "iphone",
+      "scale": "2x",
+      "size": "20x20"
     },
     {
-      "appearances" : [
+      "filename": "icon-light-20@3x.png",
+      "idiom": "iphone",
+      "scale": "3x",
+      "size": "20x20"
+    },
+    {
+      "filename": "icon-light-29@2x.png",
+      "idiom": "iphone",
+      "scale": "2x",
+      "size": "29x29"
+    },
+    {
+      "filename": "icon-light-29@3x.png",
+      "idiom": "iphone",
+      "scale": "3x",
+      "size": "29x29"
+    },
+    {
+      "filename": "icon-light-40@2x.png",
+      "idiom": "iphone",
+      "scale": "2x",
+      "size": "40x40"
+    },
+    {
+      "filename": "icon-light-40@3x.png",
+      "idiom": "iphone",
+      "scale": "3x",
+      "size": "40x40"
+    },
+    {
+      "filename": "icon-light-60@2x.png",
+      "idiom": "iphone",
+      "scale": "2x",
+      "size": "60x60"
+    },
+    {
+      "filename": "icon-light-60@3x.png",
+      "idiom": "iphone",
+      "scale": "3x",
+      "size": "60x60"
+    },
+    {
+      "filename": "icon-light.png",
+      "idiom": "iphone",
+      "scale": "1x",
+      "size": "1024x1024"
+    },
+    {
+      "filename": "icon-dark-20@2x.png",
+      "idiom": "iphone",
+      "scale": "2x",
+      "size": "20x20",
+      "appearances": [
         {
-          "appearance" : "luminosity",
-          "value" : "dark"
+          "appearance": "luminosity",
+          "value": "dark"
         }
-      ],
-      "filename" : "icon-dark.png",
-      "idiom" : "iphone",
-      "scale" : "1x",
-      "size" : "1024x1024"
+      ]
+    },
+    {
+      "filename": "icon-dark-20@3x.png",
+      "idiom": "iphone",
+      "scale": "3x",
+      "size": "20x20",
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ]
+    },
+    {
+      "filename": "icon-dark-29@2x.png",
+      "idiom": "iphone",
+      "scale": "2x",
+      "size": "29x29",
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ]
+    },
+    {
+      "filename": "icon-dark-29@3x.png",
+      "idiom": "iphone",
+      "scale": "3x",
+      "size": "29x29",
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ]
+    },
+    {
+      "filename": "icon-dark-40@2x.png",
+      "idiom": "iphone",
+      "scale": "2x",
+      "size": "40x40",
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ]
+    },
+    {
+      "filename": "icon-dark-40@3x.png",
+      "idiom": "iphone",
+      "scale": "3x",
+      "size": "40x40",
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ]
+    },
+    {
+      "filename": "icon-dark-60@2x.png",
+      "idiom": "iphone",
+      "scale": "2x",
+      "size": "60x60",
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ]
+    },
+    {
+      "filename": "icon-dark-60@3x.png",
+      "idiom": "iphone",
+      "scale": "3x",
+      "size": "60x60",
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ]
+    },
+    {
+      "filename": "icon-dark.png",
+      "idiom": "iphone",
+      "scale": "1x",
+      "size": "1024x1024",
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ]
     }
   ],
-  "info" : {
-    "author" : "xcode",
-    "version" : 1
+  "info": {
+    "author": "xcode",
+    "version": 1
   }
 }
