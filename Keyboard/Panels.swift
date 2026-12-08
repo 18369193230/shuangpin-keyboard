@@ -60,24 +60,60 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
 
 final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelegate {
     var onPick: ((String) -> Void)?
+    var onBack: (() -> Void)?
 
     private let tableView = UITableView()
     private let emptyLabel = UILabel()
+    private let segmented = UISegmentedControl(items: ["剪贴板", "常用语"])
     var hasFullAccess = false
+    private var phrases: [String] {
+        get { UserDefaults.standard.stringArray(forKey: "common_phrases") ?? [] }
+        set { UserDefaults.standard.set(newValue, forKey: "common_phrases") }
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
 
-        let clearButton = UIButton(type: .system)
-        clearButton.setTitle("清空", for: .normal)
-        clearButton.titleLabel?.font = .systemFont(ofSize: 14)
-        clearButton.setTitleColor(.secondaryLabel, for: .normal)
-        clearButton.addTarget(self, action: #selector(clearTapped),
-                              for: .touchUpInside)
-        clearButton.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(clearButton)
+        let backButton = UIButton(type: .system)
+        backButton.setImage(UIImage(systemName: "chevron.up"), for: .normal)
+        backButton.tintColor = .label
+        backButton.backgroundColor = .systemGray5
+        backButton.layer.cornerRadius = 19
+        backButton.addAction(UIAction { [weak self] _ in self?.onBack?() },
+                             for: .touchUpInside)
+
+        segmented.selectedSegmentIndex = 0
+        segmented.addTarget(self, action: #selector(segmentChanged),
+                            for: .valueChanged)
+
+        let moreButton = UIButton(type: .system)
+        moreButton.setImage(UIImage(systemName: "ellipsis"), for: .normal)
+        moreButton.tintColor = .label
+        moreButton.backgroundColor = .systemGray5
+        moreButton.layer.cornerRadius = 19
+        moreButton.menu = UIMenu(children: [
+            UIAction(title: "清空剪贴板", image: UIImage(systemName: "trash"),
+                     attributes: .destructive) { [weak self] _ in
+                ClipboardStore.shared.clear()
+                self?.reload()
+            }
+        ])
+        moreButton.showsMenuAsPrimaryAction = true
+
+        let header = UIStackView(arrangedSubviews: [backButton, segmented, moreButton])
+        header.axis = .horizontal
+        header.spacing = 12
+        header.alignment = .center
+        backButton.widthAnchor.constraint(equalToConstant: 38).isActive = true
+        backButton.heightAnchor.constraint(equalToConstant: 38).isActive = true
+        moreButton.widthAnchor.constraint(equalToConstant: 38).isActive = true
+        moreButton.heightAnchor.constraint(equalToConstant: 38).isActive = true
+        segmented.widthAnchor.constraint(equalToConstant: 170).isActive = true
+        header.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(header)
 
         tableView.backgroundColor = .clear
+        tableView.separatorStyle = .none
         tableView.dataSource = self
         tableView.delegate = self
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: "clip")
@@ -92,10 +128,11 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
         addSubview(emptyLabel)
 
         NSLayoutConstraint.activate([
-            clearButton.topAnchor.constraint(equalTo: topAnchor, constant: 4),
-            clearButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
-            clearButton.heightAnchor.constraint(equalToConstant: 28),
-            tableView.topAnchor.constraint(equalTo: clearButton.bottomAnchor, constant: 2),
+            header.topAnchor.constraint(equalTo: topAnchor, constant: 6),
+            header.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            header.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            header.heightAnchor.constraint(equalToConstant: 42),
+            tableView.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 4),
             tableView.bottomAnchor.constraint(equalTo: bottomAnchor),
             tableView.leadingAnchor.constraint(equalTo: leadingAnchor),
             tableView.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -108,49 +145,190 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    @objc private func segmentChanged() { reload() }
+    private var showingPhrases: Bool { segmented.selectedSegmentIndex == 1 }
+    private var earlierExpanded = false
+
     func reload() {
         tableView.reloadData()
-        let empty = ClipboardStore.shared.items.isEmpty
+        let empty = showingPhrases ? phrases.isEmpty
+            : ClipboardStore.shared.items.isEmpty
         tableView.isHidden = empty
         emptyLabel.isHidden = !empty
-        emptyLabel.text = hasFullAccess
-            ? "暂无剪贴板历史\n复制内容后打开键盘会自动收进来"
-            : "需要开启「完全访问」才能读取剪贴板\n设置 → 通用 → 键盘 → 键盘 → 自然双拼"
+        emptyLabel.text = showingPhrases
+            ? "暂无常用语\n在剪贴板条目右侧菜单里可存为常用语"
+            : (hasFullAccess
+                ? "暂无剪贴板历史\n复制内容后打开键盘会自动收进来"
+                : "需要开启「完全访问」才能读取剪贴板\n设置 → 通用 → 键盘 → 键盘 → 自然双拼")
     }
 
-    @objc private func clearTapped() {
-        ClipboardStore.shared.clear()
-        reload()
+    // Sections by day, WeChat style.
+    private var sections: [(title: String, items: [ClipboardItem])] {
+        let calendar = Calendar.current
+        var today: [ClipboardItem] = []
+        var yesterday: [ClipboardItem] = []
+        var earlier: [ClipboardItem] = []
+        for item in ClipboardStore.shared.items {
+            if calendar.isDateInToday(item.date) { today.append(item) }
+            else if calendar.isDateInYesterday(item.date) { yesterday.append(item) }
+            else { earlier.append(item) }
+        }
+        var result: [(String, [ClipboardItem])] = []
+        if !today.isEmpty { result.append(("今天", today)) }
+        if !yesterday.isEmpty { result.append(("昨天", yesterday)) }
+        if !earlier.isEmpty {
+            let days = max(1, calendar.dateComponents(
+                [.day], from: earlier[0].date, to: Date()).day ?? 1)
+            result.append(("以下为 \(days) 天前的内容", earlier))
+        }
+        return result
     }
 
-    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        ClipboardStore.shared.items.count
+    func numberOfSections(in tableView: UITableView) -> Int {
+        showingPhrases ? 1 : sections.count
+    }
+
+    func tableView(_ tableView: UITableView,
+                   numberOfRowsInSection section: Int) -> Int {
+        if showingPhrases { return phrases.count }
+        // Older-than-yesterday items stay folded into a stack until tapped.
+        if section == sections.count - 1,
+           sections[section].title.hasPrefix("以下为"),
+           !earlierExpanded {
+            return 1
+        }
+        return sections[section].items.count
+    }
+
+    private func isFoldedStack(_ indexPath: IndexPath) -> Bool {
+        !showingPhrases && !earlierExpanded
+            && indexPath.section == sections.count - 1
+            && sections[indexPath.section].title.hasPrefix("以下为")
+            && sections[indexPath.section].items.count > 1
+    }
+
+    func tableView(_ tableView: UITableView,
+                   viewForHeaderInSection section: Int) -> UIView? {
+        guard !showingPhrases else { return nil }
+        let label = UILabel()
+        label.text = sections[section].title
+        label.font = .systemFont(ofSize: 12)
+        label.textColor = .tertiaryLabel
+        label.textAlignment = .center
+        return label
+    }
+
+    func tableView(_ tableView: UITableView,
+                   heightForHeaderInSection section: Int) -> CGFloat {
+        showingPhrases ? 0 : 26
+    }
+
+    func tableView(_ tableView: UITableView, heightForRowAt indexPath: IndexPath) -> CGFloat {
+        62
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let cell = tableView.dequeueReusableCell(withIdentifier: "clip", for: indexPath)
-        let item = ClipboardStore.shared.items[indexPath.row]
-        var config = cell.defaultContentConfiguration()
-        config.text = item.text
-        config.textProperties.numberOfLines = 2
-        config.textProperties.font = .systemFont(ofSize: 15)
-        cell.contentConfiguration = config
+        cell.contentView.subviews.forEach { $0.removeFromSuperview() }
         cell.backgroundColor = .clear
+        cell.selectionStyle = .none
+
+        let text = showingPhrases ? phrases[indexPath.row]
+            : sections[indexPath.section].items[indexPath.row].text
+
+        if isFoldedStack(indexPath) {
+            for offset in [10, 5] as [CGFloat] {
+                let peek = UIView()
+                peek.backgroundColor = .systemGray5
+                peek.layer.cornerRadius = 14
+                peek.translatesAutoresizingMaskIntoConstraints = false
+                cell.contentView.addSubview(peek)
+                NSLayoutConstraint.activate([
+                    peek.topAnchor.constraint(
+                        equalTo: cell.contentView.topAnchor, constant: 4 + offset),
+                    peek.bottomAnchor.constraint(
+                        equalTo: cell.contentView.bottomAnchor, constant: -4 + offset),
+                    peek.leadingAnchor.constraint(
+                        equalTo: cell.contentView.leadingAnchor, constant: 12 + offset),
+                    peek.trailingAnchor.constraint(
+                        equalTo: cell.contentView.trailingAnchor, constant: -12 - offset)
+                ])
+            }
+        }
+        let card = UIView()
+        card.backgroundColor = .systemGray5
+        card.layer.cornerRadius = 14
+        card.translatesAutoresizingMaskIntoConstraints = false
+        cell.contentView.addSubview(card)
+
+        let label = UILabel()
+        label.text = text.replacingOccurrences(of: "\n", with: " ")
+        label.font = .systemFont(ofSize: 16)
+        label.numberOfLines = 1
+        label.lineBreakMode = .byTruncatingTail
+        label.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(label)
+
+        let more = UIButton(type: .system)
+        more.setImage(UIImage(systemName: "ellipsis"), for: .normal)
+        more.tintColor = .secondaryLabel
+        more.transform = CGAffineTransform(rotationAngle: .pi / 2)
+        more.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(more)
+        if showingPhrases {
+            more.menu = UIMenu(children: [
+                UIAction(title: "删除", image: UIImage(systemName: "trash"),
+                         attributes: .destructive) { [weak self] _ in
+                    guard let self else { return }
+                    var list = self.phrases
+                    list.removeAll { $0 == text }
+                    self.phrases = list
+                    self.reload()
+                }
+            ])
+        } else {
+            more.menu = UIMenu(children: [
+                UIAction(title: "存为常用语", image: UIImage(systemName: "star")) { [weak self] _ in
+                    guard let self, !self.phrases.contains(text) else { return }
+                    self.phrases = [text] + self.phrases
+                },
+                UIAction(title: "删除", image: UIImage(systemName: "trash"),
+                         attributes: .destructive) { [weak self] _ in
+                    if let index = ClipboardStore.shared.items
+                        .firstIndex(where: { $0.text == text }) {
+                        ClipboardStore.shared.remove(at: index)
+                    }
+                    self?.reload()
+                }
+            ])
+        }
+        more.showsMenuAsPrimaryAction = true
+
+        NSLayoutConstraint.activate([
+            card.topAnchor.constraint(equalTo: cell.contentView.topAnchor, constant: 4),
+            card.bottomAnchor.constraint(equalTo: cell.contentView.bottomAnchor, constant: -4),
+            card.leadingAnchor.constraint(equalTo: cell.contentView.leadingAnchor, constant: 12),
+            card.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -12),
+            label.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
+            label.centerYAnchor.constraint(equalTo: card.centerYAnchor),
+            label.trailingAnchor.constraint(equalTo: more.leadingAnchor, constant: -4),
+            more.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -8),
+            more.centerYAnchor.constraint(equalTo: card.centerYAnchor),
+            more.widthAnchor.constraint(equalToConstant: 32),
+            more.heightAnchor.constraint(equalToConstant: 32)
+        ])
         return cell
     }
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
-        tableView.deselectRow(at: indexPath, animated: true)
-        onPick?(ClipboardStore.shared.items[indexPath.row].text)
-    }
-
-    func tableView(_ tableView: UITableView,
-                   commit editingStyle: UITableViewCell.EditingStyle,
-                   forRowAt indexPath: IndexPath) {
-        if editingStyle == .delete {
-            ClipboardStore.shared.remove(at: indexPath.row)
-            reload()
+        if isFoldedStack(indexPath) {
+            earlierExpanded = true
+            tableView.reloadData()
+            return
         }
+        let text = showingPhrases ? phrases[indexPath.row]
+            : sections[indexPath.section].items[indexPath.row].text
+        onPick?(text)
     }
 }
 
@@ -242,6 +420,7 @@ enum Calculator {
 
 final class SettingsPanelView: UIView {
     var onIntensityChanged: ((Double) -> Void)?
+    var onHeightChanged: ((Double) -> Void)?
 
     private let slider = UISlider()
     private let valueLabel = UILabel()
@@ -319,8 +498,23 @@ final class SettingsPanelView: UIView {
             }
         }, for: .touchUpInside)
 
+        let heightTitle = UILabel()
+        heightTitle.text = "键盘高度"
+        heightTitle.font = .systemFont(ofSize: 17, weight: .semibold)
+        let heightSlider = UISlider()
+        heightSlider.minimumValue = 260
+        heightSlider.maximumValue = 360
+        let savedHeight = UserDefaults.standard.double(forKey: "kb_height")
+        heightSlider.value = Float(savedHeight > 0 ? savedHeight : 302)
+        heightSlider.addAction(UIAction { [weak self] action in
+            guard let slider = action.sender as? UISlider else { return }
+            UserDefaults.standard.set(Double(slider.value), forKey: "kb_height")
+            self?.onHeightChanged?(Double(slider.value))
+        }, for: .valueChanged)
+
         let stack = UIStackView(arrangedSubviews: [
-            titleRow, slider, llmRow, importButton, dictionaryRow, dictionaryScroll
+            titleRow, slider, heightTitle, heightSlider,
+            llmRow, importButton, dictionaryRow, dictionaryScroll
         ])
         stack.axis = .vertical
         stack.spacing = 8
