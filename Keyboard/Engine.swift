@@ -483,7 +483,7 @@ final class Engine {
             // Predictive sentence completions: best sentence so far plus
             // likely next words starting with the letter just typed
             // (更准确一 + x -> 更准确一些 / 更准确一下).
-            if evenPart.count >= 4, let sentence = bestSentence(evenPart),
+            if evenPart.count >= 2, let sentence = bestSentence(evenPart),
                let initial = buffer.last {
                 var added = 0
                 for row in boosted(prefix(String(initial), limit: 60)) {
@@ -691,6 +691,19 @@ final class Engine {
         let ageDays = (Date().timeIntervalSince1970 - last) / 86400
         let factor = ageDays < 7 ? 1.0 : (ageDays < 30 ? 0.6 : 0.3)
         return Int(Double(count * 600) * factor)
+    }
+
+    /// Long-press a candidate to forget its personal frequency.
+    func resetFrequency(_ word: String) {
+        userCounts.removeValue(forKey: word)
+        var lastLearned = (UserDefaults.standard.dictionary(
+            forKey: "user_last_learned") as? [String: Double]) ?? [:]
+        lastLearned.removeValue(forKey: word)
+        UserDefaults.standard.set(lastLearned, forKey: "user_last_learned")
+        candidateCache.removeAll()
+        if let data = try? JSONEncoder().encode(userCounts) {
+            try? data.write(to: userCountsURL, options: .atomic)
+        }
     }
 
     func learn(_ word: String) {
