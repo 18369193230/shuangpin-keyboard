@@ -88,7 +88,7 @@ final class KeyboardViewController: UIInputViewController {
     private var functionKeyColor: UIColor {
         UIColor { $0.userInterfaceStyle == .dark
             ? UIColor(white: 1, alpha: 0.09)
-            : UIColor(white: 0.86, alpha: 0.45) }
+            : UIColor(white: 0.72, alpha: 0.85) }
     }
 
     // MARK: - Lifecycle
@@ -508,7 +508,7 @@ final class KeyboardViewController: UIInputViewController {
     private func toolbarButton(systemImage: String, size: CGFloat = 26,
                                action: @escaping () -> Void) -> UIButton {
         let button = UIButton(type: .system)
-        let config = UIImage.SymbolConfiguration(pointSize: 7, weight: .regular)
+        let config = UIImage.SymbolConfiguration(pointSize: 9.3, weight: .regular)
         button.setImage(UIImage(systemName: systemImage, withConfiguration: config),
                         for: .normal)
         button.tintColor = .label
@@ -1182,6 +1182,11 @@ final class KeyboardViewController: UIInputViewController {
             self.commitBuffer()
             self.textDocumentProxy.insertText(text)
             ClipboardStore.shared.add(text)
+        }
+        panelView.onPickWord = { [weak self] text in
+            guard let self else { return }
+            self.commitBuffer()
+            self.textDocumentProxy.insertText(text)
         }
         panelView.onBack = { [weak self] in self?.showPanel(.letters) }
         clipboardPanel = panelView
