@@ -9,14 +9,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build dictionary
-        run: |
-          mkdir -p dict-src
-          curl -fsSL -o dict-src/8105.dict.yaml https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/8105.dict.yaml
-          curl -fsSL -o dict-src/base.dict.yaml https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/base.dict.yaml
-          python3 tools/build_dict.py
-          ls -la Keyboard/dict.db
-
       - name: Install XcodeGen
         run: brew install xcodegen
 
