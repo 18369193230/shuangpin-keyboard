@@ -27,6 +27,7 @@ final class KeyboardViewController: UIInputViewController {
     private var deleteRestoreStack: [DeletedUnit] = []
     private var clipboardTimer: Timer?
     private var punctuationBarVisible = false
+    private var candidateExpanded = false
     private var markedTextActive = false
     private var cursorDragLast: CGPoint = .zero
     private var cursorDragRemainderX: CGFloat = 0
@@ -45,6 +46,10 @@ final class KeyboardViewController: UIInputViewController {
     private let candidateContainer = UIStackView()
     private let candidateScroll = UIScrollView()
     private let candidateStack = UIStackView()
+    private let expandButton = UIButton(type: .system)
+    private let expandOverlay = UIView()
+    private let expandScroll = UIScrollView()
+    private let expandStack = UIStackView()
     private let contentView = UIView()
     private let flashLabel = UILabel()
 
@@ -174,6 +179,18 @@ final class KeyboardViewController: UIInputViewController {
         candidateContainer.alignment = .center
         candidateContainer.translatesAutoresizingMaskIntoConstraints = false
         candidateContainer.addArrangedSubview(candidateScroll)
+        let expandConfig = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        expandButton.setImage(
+            UIImage(systemName: "chevron.down", withConfiguration: expandConfig),
+            for: .normal)
+        expandButton.tintColor = .secondaryLabel
+        expandButton.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        expandButton.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            self.candidateExpanded.toggle()
+            self.refreshTopBar()
+        }, for: .touchUpInside)
+        candidateContainer.addArrangedSubview(expandButton)
         topBar.addSubview(candidateContainer)
         NSLayoutConstraint.activate([
             candidateContainer.topAnchor.constraint(equalTo: topBar.topAnchor),
@@ -181,6 +198,86 @@ final class KeyboardViewController: UIInputViewController {
             candidateContainer.leadingAnchor.constraint(equalTo: topBar.leadingAnchor, constant: 12),
             candidateContainer.trailingAnchor.constraint(equalTo: topBar.trailingAnchor, constant: -8)
         ])
+
+        expandOverlay.backgroundColor = backgroundColor
+        expandOverlay.isHidden = true
+        expandOverlay.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(expandOverlay)
+        NSLayoutConstraint.activate([
+            expandOverlay.topAnchor.constraint(equalTo: topBar.bottomAnchor),
+            expandOverlay.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            expandOverlay.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            expandOverlay.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
+        expandScroll.showsVerticalScrollIndicator = true
+        expandScroll.translatesAutoresizingMaskIntoConstraints = false
+        expandOverlay.addSubview(expandScroll)
+        NSLayoutConstraint.activate([
+            expandScroll.topAnchor.constraint(equalTo: expandOverlay.topAnchor),
+            expandScroll.bottomAnchor.constraint(equalTo: expandOverlay.bottomAnchor),
+            expandScroll.leadingAnchor.constraint(equalTo: expandOverlay.leadingAnchor, constant: 8),
+            expandScroll.trailingAnchor.constraint(equalTo: expandOverlay.trailingAnchor, constant: -8)
+        ])
+        expandStack.axis = .vertical
+        expandStack.spacing = 4
+        expandStack.alignment = .leading
+        expandStack.translatesAutoresizingMaskIntoConstraints = false
+        expandScroll.addSubview(expandStack)
+        NSLayoutConstraint.activate([
+            expandStack.topAnchor.constraint(equalTo: expandScroll.topAnchor, constant: 6),
+            expandStack.bottomAnchor.constraint(equalTo: expandScroll.bottomAnchor, constant: -6),
+            expandStack.leadingAnchor.constraint(equalTo: expandScroll.leadingAnchor),
+            expandStack.trailingAnchor.constraint(equalTo: expandScroll.trailingAnchor),
+            expandStack.widthAnchor.constraint(equalTo: expandScroll.widthAnchor)
+        ])
+    }
+
+    /// Expanded candidate grid (下拉选词): all candidates laid out in
+    /// rows over the keyboard area instead of one long horizontal strip.
+    private func refreshExpandOverlay() {
+        let show = candidateExpanded && !buffer.isEmpty && !candidates.isEmpty
+        expandOverlay.isHidden = !show
+        expandButton.isHidden = buffer.isEmpty || candidates.count <= 6
+        let config = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        expandButton.setImage(
+            UIImage(systemName: candidateExpanded ? "chevron.up" : "chevron.down",
+                    withConfiguration: config),
+            for: .normal)
+        guard show else { return }
+        view.bringSubviewToFront(expandOverlay)
+        expandStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let maxWidth = max(view.bounds.width - 16, 200)
+        var row = UIStackView()
+        row.axis = .horizontal
+        row.spacing = 2
+        row.alignment = .center
+        var rowWidth: CGFloat = 0
+        func flushRow() {
+            if !row.arrangedSubviews.isEmpty { expandStack.addArrangedSubview(row) }
+            row = UIStackView()
+            row.axis = .horizontal
+            row.spacing = 2
+            row.alignment = .center
+            rowWidth = 0
+        }
+        for (offset, candidate) in candidates.enumerated() {
+            let button = candidateButton(title: candidate.text)
+            if offset == 0 {
+                button.setTitleColor(UIColor.systemGreen, for: .normal)
+                button.titleLabel?.font = .systemFont(ofSize: 20, weight: .semibold)
+            }
+            button.tag = offset
+            button.addTarget(self, action: #selector(candidateTapped(_:)),
+                             for: .touchUpInside)
+            let width = CGFloat(candidate.text.count) * 24 + 24
+            if rowWidth + width > maxWidth, !row.arrangedSubviews.isEmpty {
+                flushRow()
+            }
+            row.addArrangedSubview(button)
+            rowWidth += width
+        }
+        flushRow()
+        expandScroll.setContentOffset(.zero, animated: false)
     }
 
     /// Flat monochrome toolbar icon (SF Symbol), no emoji.
@@ -210,6 +307,8 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func refreshTopBar() {
+        if buffer.isEmpty { candidateExpanded = false }
+        refreshExpandOverlay()
         let composing = !buffer.isEmpty || !calcCandidates.isEmpty
             || !assocSuggestions.isEmpty
         toolbarStack.isHidden = composing || punctuationBarVisible
@@ -250,14 +349,22 @@ final class KeyboardViewController: UIInputViewController {
                 button.addAction(UIAction { [weak self] _ in
                     guard let self else { return }
                     self.feedback()
-                    Engine.shared.learnBigram(previous: self.lastCommittedWord, next: title)
-                    self.lastCommittedWord = title
-                    self.textDocumentProxy.insertText(title)
-                    self.showLocalAssociations()
-                    self.scheduleLLMPrediction()
+                    self.selectAssoc(title)
                 }, for: .touchUpInside)
                 candidateStack.addArrangedSubview(button)
             }
+            // Small circled cross at the end: clears the association bar.
+            let clearButton = UIButton(type: .system)
+            let clearConfig = UIImage.SymbolConfiguration(pointSize: 14, weight: .regular)
+            clearButton.setImage(
+                UIImage(systemName: "xmark.circle.fill", withConfiguration: clearConfig),
+                for: .normal)
+            clearButton.tintColor = .tertiaryLabel
+            clearButton.contentEdgeInsets = UIEdgeInsets(top: 6, left: 6, bottom: 6, right: 6)
+            clearButton.addAction(UIAction { [weak self] _ in
+                self?.clearLLMSuggestions()
+            }, for: .touchUpInside)
+            candidateStack.addArrangedSubview(clearButton)
             candidateScroll.setContentOffset(.zero, animated: false)
             return
         }
@@ -624,9 +731,10 @@ final class KeyboardViewController: UIInputViewController {
         toggle.widthAnchor.constraint(equalToConstant: 52).isActive = true
         toggleButton = toggle
 
-        let returnKey = functionKey("换行", fontSize: 17) { [weak self] in
+        let returnKey = functionKey("发送", fontSize: 17) { [weak self] in
             self?.returnTapped()
         }
+        returnKey.onLongPress = { [weak self] in self?.newlineTapped() }
         returnKey.widthAnchor.constraint(equalToConstant: 84).isActive = true
         returnButton = returnKey
 
@@ -759,7 +867,8 @@ final class KeyboardViewController: UIInputViewController {
         let space = makeSpaceKey(title: "空格")
         let deleteKey = makeDeleteKey()
         deleteKey.widthAnchor.constraint(equalToConstant: 72).isActive = true
-        let returnKey = functionKey("换行") { [weak self] in self?.returnTapped() }
+        let returnKey = functionKey("发送") { [weak self] in self?.returnTapped() }
+        returnKey.onLongPress = { [weak self] in self?.newlineTapped() }
         returnKey.widthAnchor.constraint(equalToConstant: 84).isActive = true
         returnButton = returnKey
         let bottom = rowStack([back, space, deleteKey, returnKey])
@@ -918,7 +1027,11 @@ final class KeyboardViewController: UIInputViewController {
 
     private func spaceTapped() {
         feedback()
-        if buffer.isEmpty, let first = calcCandidates.first {
+        if buffer.isEmpty, let first = assocSuggestions.first {
+            // Space commits the first association word; a literal space
+            // only comes after the association bar is cleared (the x).
+            selectAssoc(first)
+        } else if buffer.isEmpty, let first = calcCandidates.first {
             selectCalcCandidate(first)
         } else if !buffer.isEmpty {
             if let first = candidates.first {
@@ -933,14 +1046,23 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
+    /// Tap is send: commit the best candidate, then return. In a
+    /// send/search field the host treats the return as send.
     private func returnTapped() {
-        if !buffer.isEmpty {
-            insertRawBuffer()
-        } else {
-            calcBuffer = ""
-            textDocumentProxy.insertText("\n")
-            refreshTopBar()
-        }
+        commitBuffer()
+        calcBuffer = ""
+        clearLLMSuggestions()
+        textDocumentProxy.insertText("\n")
+        refreshTopBar()
+    }
+
+    /// Long press is newline.
+    private func newlineTapped() {
+        feedback()
+        commitBuffer()
+        calcBuffer = ""
+        textDocumentProxy.insertText("\n")
+        refreshTopBar()
     }
 
     private func refreshCandidates() {
@@ -987,6 +1109,14 @@ final class KeyboardViewController: UIInputViewController {
             showLocalAssociations()
             scheduleLLMPrediction()
         }
+    }
+
+    private func selectAssoc(_ title: String) {
+        Engine.shared.learnBigram(previous: lastCommittedWord, next: title)
+        lastCommittedWord = title
+        textDocumentProxy.insertText(title)
+        showLocalAssociations()
+        scheduleLLMPrediction()
     }
 
     /// Local association is primary and instant; the large model only
@@ -1125,7 +1255,7 @@ final class KeyboardViewController: UIInputViewController {
         case .join: title = "加入"
         case .route: title = "路线"
         case .continue: title = "继续"
-        default: title = "换行"
+        default: title = "发送"
         }
         returnButton?.setTitle(title)
     }
