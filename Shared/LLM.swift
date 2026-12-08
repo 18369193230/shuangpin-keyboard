@@ -118,7 +118,7 @@ enum LLMClient {
     static let systemPrompt = """
     你是一名输入法联想引擎工程师。你的唯一职责：根据用户已经输入的上文，预测紧接着最可能输入的下一个词或短语。
     你不是聊天助手：不回答问题，不解释，不续写整句，不发散联想，不输出标点符号。
-    只输出一个 JSON 字符串数组，例如 ["明天","下午","晚上"]。最多 8 个，每个不超过 8 个汉字，按可能性从高到低排序，不要重复，不要包含上文结尾已有的词。无法预测时输出 []。
+    只输出一个 JSON 字符串数组，例如 ["明天","下午","晚上"]。最多 5 个，每个不超过 6 个汉字，按可能性从高到低排序，不要重复，不要包含上文结尾已有的词。无法预测时输出 []。
     """
 
     /// Fetch the model list from an OpenAI-compatible /models endpoint.
@@ -177,7 +177,7 @@ enum LLMClient {
                     ["role": "user", "content": "上文：\(context)"]
                 ],
                 "temperature": 0.2,
-                "max_tokens": 80,
+                "max_tokens": 40,
                 "stream": false
             ]
             if includeSafetyID {
@@ -207,6 +207,89 @@ enum LLMClient {
         let suggestions = parse(content)
         if suggestions.isEmpty { throw LLMError.empty }
         return suggestions
+    }
+
+    /// Streaming prediction: each word is handed over as soon as its
+    /// closing quote arrives, so the first suggestion is usable long
+    /// before the model finishes. Thinking is disabled where the
+    /// provider supports it; a 400 falls back to plain predict().
+    static func predictStream(context: String, config: LLMConfig,
+                              onWord: @escaping (String) -> Void) async throws -> [String] {
+        var base = config.baseURL.trimmingCharacters(in: .whitespaces)
+        while base.hasSuffix("/") { base.removeLast() }
+        let endpoint = base.hasSuffix("/chat/completions")
+            ? base : base + "/chat/completions"
+        guard let url = URL(string: endpoint),
+              url.scheme == "https" || url.scheme == "http" else {
+            throw LLMError.badURL
+        }
+        var request = URLRequest(url: url, timeoutInterval: 8)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let key = config.apiKey.trimmingCharacters(in: .whitespaces)
+        if !key.isEmpty {
+            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        }
+        var body: [String: Any] = [
+            "model": config.model.trimmingCharacters(in: .whitespaces),
+            "messages": [
+                ["role": "system", "content": systemPrompt],
+                ["role": "user", "content": "上文：\(context)"]
+            ],
+            "temperature": 0.2,
+            "max_tokens": 40,
+            "stream": true,
+            // No thinking: association needs reflexes, not reasoning.
+            "reasoning_effort": "minimal",
+            "enable_thinking": false,
+            "thinking": ["type": "disabled"]
+        ]
+        if url.host?.contains("kado.so") == true {
+            body["safety_identifier"] = safetyIdentifier()
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+            // Provider rejected stream/no-think params: plain fallback.
+            let suggestions = try await predict(context: context, config: config)
+            suggestions.forEach(onWord)
+            return suggestions
+        }
+        var accumulated = ""
+        var emitted: [String] = []
+        for try await line in bytes.lines {
+            guard line.hasPrefix("data:") else { continue }
+            let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+            if payload == "[DONE]" { break }
+            guard let data = payload.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data)
+                    as? [String: Any],
+                  let choices = object["choices"] as? [[String: Any]],
+                  let delta = choices.first?["delta"] as? [String: Any],
+                  let piece = delta["content"] as? String else { continue }
+            accumulated += piece
+            // Emit every completed quoted word in the JSON array so far.
+            let words = accumulated
+                .components(separatedBy: "\"")
+                .enumerated()
+                .filter { $0.offset % 2 == 1 }
+                .map { $0.element }
+            // Last fragment may be an unfinished word; only emit words
+            // whose closing quote has arrived (odd index with a
+            // following separator present in the raw text).
+            let completeCount = accumulated.filter { $0 == "\"" }.count / 2
+            for word in words.prefix(completeCount)
+            where !word.isEmpty && word.count <= 8 && !emitted.contains(word) {
+                emitted.append(word)
+                onWord(word)
+            }
+        }
+        if emitted.isEmpty {
+            let suggestions = parse(accumulated)
+            suggestions.forEach(onWord)
+            return suggestions
+        }
+        return emitted
     }
 
     /// Stable anonymous ID for providers that require safety_identifier:
