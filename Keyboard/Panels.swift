@@ -433,13 +433,19 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
         let card = UIView()
         card.tag = 98
         card.backgroundColor = UIColor { $0.userInterfaceStyle == .dark
-            ? UIColor(white: 1, alpha: 0.14)
-            : UIColor(white: 1, alpha: 0.55) }
+            ? UIColor(white: 0.22, alpha: 1)
+            : UIColor(white: 0.92, alpha: 1) }
         card.layer.cornerRadius = 16
         card.layer.borderWidth = 0.5
         card.layer.borderColor = UIColor(white: 1, alpha: 0.18).cgColor
         card.translatesAutoresizingMaskIntoConstraints = false
         cell.contentView.addSubview(card)
+        if !showingPhrases {
+            let pan = UIPanGestureRecognizer(
+                target: self, action: #selector(cardPanned(_:)))
+            pan.delegate = self
+            card.addGestureRecognizer(pan)
+        }
 
         let label = UILabel()
         label.text = text.replacingOccurrences(of: "\n", with: " ")
@@ -470,6 +476,7 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
             more.addAction(UIAction { [weak card] _ in
                 guard let card else { return }
                 let revealed = card.transform.tx != 0
+                card.tag = revealed ? 98 : 99
                 UIView.animate(withDuration: 0.25) {
                     card.transform = revealed
                         ? .identity
@@ -502,7 +509,8 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
             return
         }
         if let card = tableView.cellForRow(at: indexPath)?
-            .contentView.viewWithTag(98), card.transform.tx != 0 {
+            .contentView.viewWithTag(99), card.transform.tx != 0 {
+            card.tag = 98
             UIView.animate(withDuration: 0.25) { card.transform = .identity }
             return
         }
@@ -514,7 +522,7 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
     func tableView(_ tableView: UITableView,
                    trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath)
         -> UISwipeActionsConfiguration? {
-        if isFoldedStack(indexPath) { return nil }
+        return nil // custom card pan handles swipe-left
         let text = showingPhrases ? phrases[indexPath.row]
             : sections[indexPath.section].items[indexPath.row].text
         let delete = UIContextualAction(style: .destructive, title: nil) {
@@ -1375,4 +1383,41 @@ final class SymbolPanelView: UIView {
         }
         gridScroll.setContentOffset(.zero, animated: false)
     }
+}
+
+extension ClipboardPanelView: UIGestureRecognizerDelegate {
+    @objc func cardPanned(_ gesture: UIPanGestureRecognizer) {
+        guard let card = gesture.view else { return }
+        let t = gesture.translation(in: card)
+        switch gesture.state {
+        case .changed:
+            let base: CGFloat = card.tag == 99 ? -228 : 0
+            let x = min(0, max(-228, base + t.x))
+            card.transform = CGAffineTransform(translationX: x, y: 0)
+        case .ended, .cancelled:
+            let open = card.transform.tx < -80
+            card.tag = open ? 99 : 98
+            UIView.animate(withDuration: 0.25) {
+                card.transform = open
+                    ? CGAffineTransform(translationX: -228, y: 0)
+                    : .identity
+            }
+        default:
+            break
+        }
+    }
+
+    func gestureRecognizerShouldBegin(
+        _ gestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
+              let view = pan.view else { return true }
+        let v = pan.velocity(in: view)
+        return abs(v.x) > abs(v.y)
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+    ) -> Bool { true }
 }
