@@ -23,6 +23,7 @@ final class ViewController: UIViewController {
         · 表情面板
         · 数字计算，算式和结果都能上屏
         · 双/英切换，英文直输
+        · 震动反馈强度可调（键盘工具栏齿轮里），无键盘音效
         """
 
         let field = UITextField()
