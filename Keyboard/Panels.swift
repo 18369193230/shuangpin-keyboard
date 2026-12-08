@@ -108,7 +108,7 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
         backButton.heightAnchor.constraint(equalToConstant: 38).isActive = true
         moreButton.widthAnchor.constraint(equalToConstant: 38).isActive = true
         moreButton.heightAnchor.constraint(equalToConstant: 38).isActive = true
-        segmented.widthAnchor.constraint(equalToConstant: 170).isActive = true
+        segmented.widthAnchor.constraint(equalToConstant: 230).isActive = true
         header.translatesAutoresizingMaskIntoConstraints = false
         addSubview(header)
 
@@ -210,17 +210,46 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
     func tableView(_ tableView: UITableView,
                    viewForHeaderInSection section: Int) -> UIView? {
         guard !showingPhrases else { return nil }
+        if sections[section].title == "今天" { return nil }
+        let container = UIView()
         let label = UILabel()
         label.text = sections[section].title
         label.font = .systemFont(ofSize: 12)
         label.textColor = .tertiaryLabel
         label.textAlignment = .center
-        return label
+        label.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(label)
+        for side in [0, 1] {
+            let line = UIView()
+            line.backgroundColor = UIColor.separator
+            line.translatesAutoresizingMaskIntoConstraints = false
+            container.addSubview(line)
+            NSLayoutConstraint.activate([
+                line.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+                line.heightAnchor.constraint(equalToConstant: 0.5),
+                side == 0
+                    ? line.leadingAnchor.constraint(
+                        equalTo: container.leadingAnchor, constant: 40)
+                    : line.trailingAnchor.constraint(
+                        equalTo: container.trailingAnchor, constant: -40),
+                side == 0
+                    ? line.trailingAnchor.constraint(
+                        equalTo: label.leadingAnchor, constant: -10)
+                    : line.leadingAnchor.constraint(
+                        equalTo: label.trailingAnchor, constant: 10)
+            ])
+        }
+        NSLayoutConstraint.activate([
+            label.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            label.centerYAnchor.constraint(equalTo: container.centerYAnchor)
+        ])
+        return container
     }
 
     func tableView(_ tableView: UITableView,
                    heightForHeaderInSection section: Int) -> CGFloat {
-        showingPhrases ? 0 : 26
+        if showingPhrases { return 0 }
+        return sections[section].title == "今天" ? 6 : 30
     }
 
     func tableView(_ tableView: UITableView, heightForRowAt indexPath: IndexPath) -> CGFloat {
@@ -239,7 +268,9 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
         if isFoldedStack(indexPath) {
             for offset in [10, 5] as [CGFloat] {
                 let peek = UIView()
-                peek.backgroundColor = .systemGray5
+                peek.backgroundColor = UIColor { $0.userInterfaceStyle == .dark
+                    ? UIColor(white: 1, alpha: 0.10)
+                    : UIColor(white: 1, alpha: 0.45) }
                 peek.layer.cornerRadius = 14
                 peek.translatesAutoresizingMaskIntoConstraints = false
                 cell.contentView.addSubview(peek)
@@ -256,8 +287,12 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
             }
         }
         let card = UIView()
-        card.backgroundColor = .systemGray5
-        card.layer.cornerRadius = 14
+        card.backgroundColor = UIColor { $0.userInterfaceStyle == .dark
+            ? UIColor(white: 1, alpha: 0.14)
+            : UIColor(white: 1, alpha: 0.55) }
+        card.layer.cornerRadius = 16
+        card.layer.borderWidth = 0.5
+        card.layer.borderColor = UIColor(white: 1, alpha: 0.18).cgColor
         card.translatesAutoresizingMaskIntoConstraints = false
         cell.contentView.addSubview(card)
 
