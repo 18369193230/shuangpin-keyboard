@@ -1,0 +1,7 @@
+dict-src/
+Keyboard/dict.db
+artifact.zip
+*.ipa
+build/
+Payload/
+*.xcodeproj/
