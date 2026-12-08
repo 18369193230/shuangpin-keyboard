@@ -74,8 +74,8 @@ final class KeyboardViewController: UIInputViewController {
     // Liquid Glass style: translucent material backdrop, glass keys.
     private var backgroundColor: UIColor {
         UIColor { $0.userInterfaceStyle == .dark
-            ? UIColor(white: 0.08, alpha: 0.72)
-            : UIColor(white: 0.92, alpha: 0.72) }
+            ? UIColor(white: 0.04, alpha: 0.38)
+            : UIColor(white: 0.94, alpha: 0.45) }
     }
     private var keyColor: UIColor {
         UIColor { $0.userInterfaceStyle == .dark
@@ -191,12 +191,13 @@ final class KeyboardViewController: UIInputViewController {
             ClipboardStore.shared.captureIfChanged(hasFullAccess: self.hasFullAccess, force: true)
             self.showPanel(.clipboard)
         }
-        let settings = toolbarButton(systemImage: "gearshape") { [weak self] in
+        let settings = toolbarButton(systemImage: "gearshape", size: 28) { [weak self] in
             guard let self else { return }
             self.showPanel(self.panel == .settings ? .letters : .settings)
         }
         // Settings entry is our own logo in a circle, like WeChat's.
         settingsButton = settings
+        settings.layer.cornerRadius = 14
         updateSettingsLogo()
         let spacer = UIView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -459,9 +460,14 @@ final class KeyboardViewController: UIInputViewController {
         guard let settingsButton else { return }
         let dark = traitCollection.userInterfaceStyle == .dark
         if let raw = UIImage(named: dark ? "logo-dark" : "logo-light") {
-            let size = CGSize(width: 38, height: 38)
-            let image = UIGraphicsImageRenderer(size: size).image { _ in
-                raw.draw(in: CGRect(origin: .zero, size: size))
+            let size = CGSize(width: 28, height: 28)
+            let image = UIGraphicsImageRenderer(size: size).image { context in
+                // Logo sits inside the circle with padding, WeChat style,
+                // clipped round so its square background does not show.
+                let rect = CGRect(x: 5, y: 5, width: 18, height: 18)
+                context.cgContext.addEllipse(in: rect)
+                context.cgContext.clip()
+                raw.draw(in: rect)
             }
             settingsButton.setImage(
                 image.withRenderingMode(.alwaysOriginal), for: .normal)
@@ -478,7 +484,7 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    private func toolbarButton(systemImage: String,
+    private func toolbarButton(systemImage: String, size: CGFloat = 38,
                                action: @escaping () -> Void) -> UIButton {
         let button = UIButton(type: .system)
         let config = UIImage.SymbolConfiguration(pointSize: 17, weight: .regular)
@@ -489,11 +495,11 @@ final class KeyboardViewController: UIInputViewController {
         button.backgroundColor = UIColor { $0.userInterfaceStyle == .dark
             ? UIColor(white: 1, alpha: 0.14)
             : UIColor(white: 1, alpha: 0.55) }
-        button.layer.cornerRadius = 19
+        button.layer.cornerRadius = size / 2
         button.layer.borderWidth = 0.5
         button.layer.borderColor = UIColor(white: 1, alpha: 0.18).cgColor
-        button.widthAnchor.constraint(equalToConstant: 38).isActive = true
-        button.heightAnchor.constraint(equalToConstant: 38).isActive = true
+        button.widthAnchor.constraint(equalToConstant: size).isActive = true
+        button.heightAnchor.constraint(equalToConstant: size).isActive = true
         button.addAction(UIAction { _ in action() }, for: .touchUpInside)
         return button
     }
