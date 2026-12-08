@@ -82,13 +82,13 @@ final class KeyboardViewController: UIInputViewController {
     }
     private var keyColor: UIColor {
         UIColor { $0.userInterfaceStyle == .dark
-            ? UIColor(white: 1, alpha: 0.16)
-            : UIColor(white: 1, alpha: 0.62) }
+            ? UIColor(white: 1, alpha: 0.10)
+            : UIColor(white: 1, alpha: 0.96) }
     }
     private var functionKeyColor: UIColor {
         UIColor { $0.userInterfaceStyle == .dark
             ? UIColor(white: 1, alpha: 0.09)
-            : UIColor(white: 0.55, alpha: 0.28) }
+            : UIColor(white: 0.62, alpha: 0.55) }
     }
 
     // MARK: - Lifecycle
@@ -96,16 +96,6 @@ final class KeyboardViewController: UIInputViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .clear
-        let blur = UIVisualEffectView(
-            effect: UIBlurEffect(style: .systemUltraThinMaterial))
-        blur.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(blur)
-        NSLayoutConstraint.activate([
-            blur.topAnchor.constraint(equalTo: view.topAnchor),
-            blur.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            blur.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            blur.trailingAnchor.constraint(equalTo: view.trailingAnchor)
-        ])
         view.isMultipleTouchEnabled = true
         let savedHeight = UserDefaults.standard.double(forKey: "kb_height")
         let height = view.heightAnchor.constraint(
@@ -237,7 +227,7 @@ final class KeyboardViewController: UIInputViewController {
             self.refreshTopBar()
         }, for: .touchUpInside)
         candidateContainer.addArrangedSubview(expandButton)
-        let clearConfig = UIImage.SymbolConfiguration(pointSize: 14, weight: .regular)
+        let clearConfig = UIImage.SymbolConfiguration(pointSize: 9.5, weight: .regular)
         clearAssocButton.setImage(
             UIImage(systemName: "xmark.circle.fill", withConfiguration: clearConfig),
             for: .normal)
@@ -283,6 +273,23 @@ final class KeyboardViewController: UIInputViewController {
             self.refreshTopBar()
         }, for: .valueChanged)
         expandOverlay.addSubview(expandSegment)
+        let collapse = UIButton(type: .system)
+        collapse.setImage(UIImage(systemName: "chevron.up"), for: .normal)
+        collapse.tintColor = .secondaryLabel
+        collapse.translatesAutoresizingMaskIntoConstraints = false
+        collapse.addAction(UIAction { [weak self] _ in
+            self?.candidateExpanded = false
+            self?.refreshTopBar()
+        }, for: .touchUpInside)
+        expandOverlay.addSubview(collapse)
+        NSLayoutConstraint.activate([
+            collapse.trailingAnchor.constraint(
+                equalTo: expandOverlay.trailingAnchor, constant: -8),
+            collapse.topAnchor.constraint(
+                equalTo: expandOverlay.topAnchor, constant: 2),
+            collapse.widthAnchor.constraint(equalToConstant: 40),
+            collapse.heightAnchor.constraint(equalToConstant: 38)
+        ])
         let expandDelete = UIButton(type: .system)
         expandDelete.setTitle("⌫", for: .normal)
         expandDelete.titleLabel?.font = .systemFont(ofSize: 22)
@@ -325,11 +332,7 @@ final class KeyboardViewController: UIInputViewController {
                 equalTo: expandOverlay.bottomAnchor),
             expandSidebar.widthAnchor.constraint(equalToConstant: 64)
         ])
-        let pan = UIPanGestureRecognizer(
-            target: self, action: #selector(expandPanned(_:)))
-        pan.delegate = self
-        expandPan = pan
-        expandScroll.addGestureRecognizer(pan)
+        expandScroll.delegate = self
         expandScroll.showsVerticalScrollIndicator = true
         expandScroll.canCancelContentTouches = true
         expandScroll.delaysContentTouches = false
@@ -358,15 +361,6 @@ final class KeyboardViewController: UIInputViewController {
         ])
     }
 
-    @objc private func expandPanned(_ gesture: UIPanGestureRecognizer) {
-        let t = gesture.translation(in: expandScroll)
-        expandDragDistance = max(abs(t.x), abs(t.y))
-        if gesture.state == .ended || gesture.state == .cancelled {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                [weak self] in self?.expandDragDistance = 0
-            }
-        }
-    }
 
     /// Expanded candidate grid (下拉选词): all candidates laid out in
     /// rows over the keyboard area instead of one long horizontal strip.
@@ -385,9 +379,9 @@ final class KeyboardViewController: UIInputViewController {
             UIImage(systemName: candidateExpanded ? "chevron.up" : "chevron.down",
                     withConfiguration: config),
             for: .normal)
+        topBar.isHidden = show
         guard show else { return }
         view.bringSubviewToFront(expandOverlay)
-        view.bringSubviewToFront(topBar)
         // Header like WeChat: code on the left (ni'hk), 词频/单字 tabs.
         var pairs: [String] = []
         var rest = buffer
@@ -1681,5 +1675,21 @@ extension KeyboardViewController: UIGestureRecognizerDelegate {
         let hit = view.hitTest(point, with: nil)
         return !(hit is KeyButton) && !(hit is DeleteKey)
             && !(hit is UIButton)
+    }
+}
+
+
+extension KeyboardViewController: UIScrollViewDelegate {
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        if scrollView === expandScroll, scrollView.isDragging {
+            expandDragDistance = 20
+        }
+    }
+    func scrollViewDidEndDragging(
+        _ scrollView: UIScrollView, willDecelerate decelerate: Bool
+    ) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            [weak self] in self?.expandDragDistance = 0
+        }
     }
 }
