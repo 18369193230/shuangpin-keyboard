@@ -293,6 +293,9 @@ final class KeyboardViewController: UIInputViewController {
     private func refreshExpandOverlay() {
         let show = candidateExpanded && !buffer.isEmpty && !candidates.isEmpty
         expandOverlay.isHidden = !show
+        // Expanded grid replaces the candidate strip; otherwise its
+        // first row duplicates the strip above it.
+        candidateScroll.isHidden = show
         expandButton.isHidden = buffer.isEmpty || candidates.count <= 6
         clearAssocButton.isHidden = !(buffer.isEmpty && calcCandidates.isEmpty
                                       && !assocSuggestions.isEmpty)
