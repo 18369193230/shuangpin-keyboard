@@ -1391,6 +1391,7 @@ extension ClipboardPanelView: UIGestureRecognizerDelegate {
         let t = gesture.translation(in: card)
         switch gesture.state {
         case .changed:
+            if abs(t.y) > abs(t.x) + 10 { return }
             let base: CGFloat = card.tag == 99 ? -228 : 0
             let x = min(0, max(-228, base + t.x))
             card.transform = CGAffineTransform(translationX: x, y: 0)
@@ -1405,15 +1406,6 @@ extension ClipboardPanelView: UIGestureRecognizerDelegate {
         default:
             break
         }
-    }
-
-    func gestureRecognizerShouldBegin(
-        _ gestureRecognizer: UIGestureRecognizer
-    ) -> Bool {
-        guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
-              let view = pan.view else { return true }
-        let v = pan.velocity(in: view)
-        return abs(v.x) > abs(v.y)
     }
 
     func gestureRecognizer(
