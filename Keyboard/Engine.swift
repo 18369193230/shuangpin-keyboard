@@ -356,11 +356,22 @@ final class Engine {
 
     // MARK: - Dictionary queries
 
+    private var stmtCache: [String: OpaquePointer] = [:]
+
     private func query(sql: String, bind: String, limit: Int) -> [(String, Int)] {
         guard let db else { return [] }
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
-        defer { sqlite3_finalize(stmt) }
+        let stmt: OpaquePointer?
+        if let cached = stmtCache[sql] {
+            stmt = cached
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+        } else {
+            var prepared: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &prepared, nil) == SQLITE_OK
+            else { return [] }
+            stmt = prepared
+            stmtCache[sql] = prepared
+        }
         sqlite3_bind_text(stmt, 1, bind, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
         sqlite3_bind_int(stmt, 2, Int32(limit))
         var rows: [(String, Int)] = []
@@ -404,7 +415,17 @@ final class Engine {
 
     // MARK: - Candidates
 
+    private var candidateCache: [String: [Candidate]] = [:]
+
     func candidates(for buffer: String) -> [Candidate] {
+        if let cached = candidateCache[buffer] { return cached }
+        let result = computeCandidates(for: buffer)
+        if candidateCache.count > 500 { candidateCache.removeAll() }
+        candidateCache[buffer] = result
+        return result
+    }
+
+    private func computeCandidates(for buffer: String) -> [Candidate] {
         guard !buffer.isEmpty else { return [] }
         var result: [Candidate] = []
         var seen = Set<String>()
@@ -620,6 +641,7 @@ final class Engine {
 
     func learn(_ word: String) {
         userCounts[word, default: 0] += 1
+        candidateCache.removeAll()
         if let data = try? JSONEncoder().encode(userCounts) {
             try? data.write(to: userCountsURL, options: .atomic)
         }
