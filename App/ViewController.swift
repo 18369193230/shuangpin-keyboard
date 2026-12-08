@@ -110,6 +110,13 @@ private struct HomeView: View {
                         }
                     }
                     .disabled(testing)
+                    Button {
+                        save()
+                        UIPasteboard.general.string = config.exportJSON()
+                        testStatus = "配置已复制，去键盘齿轮里点「从剪贴板导入大模型配置」"
+                    } label: {
+                        Text("复制配置到键盘（App Group 不通时用）")
+                    }
                     if !testStatus.isEmpty {
                         Text(testStatus)
                             .font(.footnote)
