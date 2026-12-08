@@ -21,6 +21,24 @@ struct CloudDictionary: Codable {
     let bytes: Int
     let entries: Int
     let description: String?
+    /// Incremental updates: small JSON patches chained from an older
+    /// version to this one, so updating never re-downloads the full DB.
+    let patches: [DictionaryPatch]?
+}
+
+struct DictionaryPatch: Codable {
+    let from: String
+    let to: String
+    let url: String
+    let sha256: String
+    let bytes: Int
+}
+
+private struct PatchPayload: Codable {
+    let from: String
+    let to: String
+    let upserts: [[String]]   // [code, word, score]
+    let deletes: [[String]]   // [code, word]
 }
 
 private struct DictionaryCatalog: Codable {
@@ -116,6 +134,21 @@ final class Engine {
             }
             return
         }
+        // Incremental path: chain patches from the local version.
+        if let local = importedVersion(id: dictionary.id),
+           let patches = dictionary.patches, !patches.isEmpty {
+            var chain: [DictionaryPatch] = []
+            var cursor = local
+            while cursor != dictionary.version,
+                  let next = patches.first(where: { $0.from == cursor }) {
+                chain.append(next)
+                cursor = next.to
+            }
+            if cursor == dictionary.version, !chain.isEmpty {
+                applyPatches(chain, dictionary: dictionary, completion: completion)
+                return
+            }
+        }
         guard let url = URL(string: dictionary.url) else {
             completion(.failure(EngineError.badCatalog))
             return
@@ -160,6 +193,124 @@ final class Engine {
                 completion(ok ? .success(()) : .failure(EngineError.badDictionary))
             }
         }.resume()
+    }
+
+    /// Download each patch in order and apply it to a copy of the local
+    /// DB; only swap the copy in after the whole chain verifies.
+    private func applyPatches(_ chain: [DictionaryPatch],
+                              dictionary: CloudDictionary,
+                              completion: @escaping (Result<Void, Error>) -> Void) {
+        let finish: (Result<Void, Error>) -> Void = { result in
+            DispatchQueue.main.async { completion(result) }
+        }
+        let workURL = dictsURL.appendingPathComponent("\(dictionary.id).patching.db")
+        do {
+            try FileManager.default.createDirectory(
+                at: dictsURL, withIntermediateDirectories: true)
+            if FileManager.default.fileExists(atPath: workURL.path) {
+                try FileManager.default.removeItem(at: workURL)
+            }
+            try FileManager.default.copyItem(
+                at: dictionaryURL(id: dictionary.id), to: workURL)
+        } catch {
+            finish(.failure(error))
+            return
+        }
+        func step(_ index: Int) {
+            if index == chain.count {
+                guard Self.isValidDictionary(at: workURL) else {
+                    finish(.failure(EngineError.badDictionary))
+                    return
+                }
+                do {
+                    let destination = dictionaryURL(id: dictionary.id)
+                    if let db { sqlite3_close(db) }
+                    self.db = nil
+                    if FileManager.default.fileExists(atPath: destination.path) {
+                        try FileManager.default.removeItem(at: destination)
+                    }
+                    try FileManager.default.moveItem(at: workURL, to: destination)
+                } catch {
+                    finish(.failure(error))
+                    return
+                }
+                var versions = UserDefaults.standard
+                    .dictionary(forKey: "dict_versions") as? [String: String] ?? [:]
+                versions[dictionary.id] = dictionary.version
+                UserDefaults.standard.set(versions, forKey: "dict_versions")
+                DispatchQueue.main.async {
+                    let ok = self.openDictionary(id: dictionary.id)
+                    completion(ok ? .success(()) : .failure(EngineError.badDictionary))
+                }
+                return
+            }
+            let patch = chain[index]
+            guard let url = URL(string: patch.url) else {
+                finish(.failure(EngineError.badCatalog))
+                return
+            }
+            var request = URLRequest(url: url)
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.timeoutInterval = 60
+            URLSession.shared.dataTask(with: request) { data, _, error in
+                if let error {
+                    finish(.failure(error))
+                    return
+                }
+                guard let data,
+                      Self.sha256(of: data) == patch.sha256.lowercased(),
+                      let payload = try? JSONDecoder()
+                          .decode(PatchPayload.self, from: data),
+                      payload.from == patch.from, payload.to == patch.to,
+                      Self.apply(payload, to: workURL)
+                else {
+                    finish(.failure(EngineError.badDictionary))
+                    return
+                }
+                step(index + 1)
+            }.resume()
+        }
+        step(0)
+    }
+
+    private static func apply(_ payload: PatchPayload, to dbURL: URL) -> Bool {
+        var handle: OpaquePointer?
+        guard sqlite3_open_v2(dbURL.path, &handle, SQLITE_OPEN_READWRITE, nil)
+                == SQLITE_OK, let handle else { return false }
+        defer { sqlite3_close(handle) }
+        sqlite3_exec(handle, "BEGIN", nil, nil, nil)
+        var deleteStmt: OpaquePointer?
+        var insertStmt: OpaquePointer?
+        sqlite3_prepare_v2(handle,
+            "DELETE FROM entries WHERE code=? AND word=?", -1, &deleteStmt, nil)
+        sqlite3_prepare_v2(handle,
+            "INSERT INTO entries (code, word, score) VALUES (?,?,?)",
+            -1, &insertStmt, nil)
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        func bindDelete(_ code: String, _ word: String) {
+            sqlite3_reset(deleteStmt)
+            sqlite3_bind_text(deleteStmt, 1, code, -1, transient)
+            sqlite3_bind_text(deleteStmt, 2, word, -1, transient)
+            sqlite3_step(deleteStmt)
+        }
+        for row in payload.deletes where row.count == 2 {
+            bindDelete(row[0], row[1])
+        }
+        for row in payload.upserts where row.count == 3 {
+            bindDelete(row[0], row[1])
+            sqlite3_reset(insertStmt)
+            sqlite3_bind_text(insertStmt, 1, row[0], -1, transient)
+            sqlite3_bind_text(insertStmt, 2, row[1], -1, transient)
+            sqlite3_bind_int(insertStmt, 3, Int32(row[2]) ?? 0)
+            sqlite3_step(insertStmt)
+        }
+        sqlite3_finalize(deleteStmt)
+        sqlite3_finalize(insertStmt)
+        return sqlite3_exec(handle, "COMMIT", nil, nil, nil) == SQLITE_OK
+    }
+
+    private static func sha256(of data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     private static func sha256(of fileURL: URL) -> String? {
