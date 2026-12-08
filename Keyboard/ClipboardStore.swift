@@ -17,7 +17,7 @@ final class ClipboardStore {
     private var lastChangeCount: Int
     private let fileURL: URL
     private let defaults = UserDefaults.standard
-    private let maxItems = 100
+    private let maxItems = 5000
 
     private init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
