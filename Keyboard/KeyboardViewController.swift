@@ -88,7 +88,7 @@ final class KeyboardViewController: UIInputViewController {
     private var functionKeyColor: UIColor {
         UIColor { $0.userInterfaceStyle == .dark
             ? UIColor(white: 1, alpha: 0.09)
-            : UIColor(white: 0.78, alpha: 0.50) }
+            : UIColor(white: 0.86, alpha: 0.45) }
     }
 
     // MARK: - Lifecycle
@@ -200,20 +200,14 @@ final class KeyboardViewController: UIInputViewController {
         candidateStack.spacing = 2
         candidateStack.alignment = .center
         candidateScroll.showsHorizontalScrollIndicator = false
-        candidateScroll.delaysContentTouches = false
         candidateScroll.addSubview(candidateStack)
         candidateStack.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            candidateStack.topAnchor.constraint(
-                equalTo: candidateScroll.contentLayoutGuide.topAnchor),
-            candidateStack.bottomAnchor.constraint(
-                equalTo: candidateScroll.contentLayoutGuide.bottomAnchor),
-            candidateStack.leadingAnchor.constraint(
-                equalTo: candidateScroll.contentLayoutGuide.leadingAnchor),
-            candidateStack.trailingAnchor.constraint(
-                equalTo: candidateScroll.contentLayoutGuide.trailingAnchor),
-            candidateStack.heightAnchor.constraint(
-                equalTo: candidateScroll.frameLayoutGuide.heightAnchor)
+            candidateStack.topAnchor.constraint(equalTo: candidateScroll.topAnchor),
+            candidateStack.bottomAnchor.constraint(equalTo: candidateScroll.bottomAnchor),
+            candidateStack.leadingAnchor.constraint(equalTo: candidateScroll.leadingAnchor),
+            candidateStack.trailingAnchor.constraint(equalTo: candidateScroll.trailingAnchor),
+            candidateStack.heightAnchor.constraint(equalTo: candidateScroll.heightAnchor)
         ])
         candidateContainer.axis = .horizontal
         candidateContainer.spacing = 8
@@ -225,7 +219,7 @@ final class KeyboardViewController: UIInputViewController {
             UIImage(systemName: "chevron.down", withConfiguration: expandConfig),
             for: .normal)
         expandButton.tintColor = .secondaryLabel
-        expandButton.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        expandButton.widthAnchor.constraint(equalToConstant: 52).isActive = true
         expandButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
             self.candidateExpanded.toggle()
@@ -233,12 +227,12 @@ final class KeyboardViewController: UIInputViewController {
             self.refreshTopBar()
         }, for: .touchUpInside)
         candidateContainer.addArrangedSubview(expandButton)
-        let clearConfig = UIImage.SymbolConfiguration(pointSize: 4.75, weight: .regular)
+        let clearConfig = UIImage.SymbolConfiguration(pointSize: 12, weight: .regular)
         clearAssocButton.setImage(
             UIImage(systemName: "xmark.circle.fill", withConfiguration: clearConfig),
             for: .normal)
         clearAssocButton.tintColor = .tertiaryLabel
-        clearAssocButton.widthAnchor.constraint(equalToConstant: 30).isActive = true
+        clearAssocButton.widthAnchor.constraint(equalToConstant: 48).isActive = true
         clearAssocButton.isHidden = true
         clearAssocButton.addAction(UIAction { [weak self] _ in
             self?.clearLLMSuggestions()
@@ -341,7 +335,7 @@ final class KeyboardViewController: UIInputViewController {
         expandScroll.delegate = self
         expandScroll.showsVerticalScrollIndicator = true
         expandScroll.canCancelContentTouches = true
-        expandScroll.delaysContentTouches = false
+        expandScroll.delaysContentTouches = true
         expandScroll.translatesAutoresizingMaskIntoConstraints = false
         expandOverlay.addSubview(expandScroll)
         NSLayoutConstraint.activate([
@@ -514,7 +508,7 @@ final class KeyboardViewController: UIInputViewController {
     private func toolbarButton(systemImage: String, size: CGFloat = 26,
                                action: @escaping () -> Void) -> UIButton {
         let button = UIButton(type: .system)
-        let config = UIImage.SymbolConfiguration(pointSize: 14, weight: .regular)
+        let config = UIImage.SymbolConfiguration(pointSize: 7, weight: .regular)
         button.setImage(UIImage(systemName: systemImage, withConfiguration: config),
                         for: .normal)
         button.tintColor = .label
@@ -640,6 +634,9 @@ final class KeyboardViewController: UIInputViewController {
         button.titleLabel?.adjustsFontSizeToFitWidth = true
         button.titleLabel?.minimumScaleFactor = 0.55
         button.titleLabel?.lineBreakMode = .byClipping
+        let longPress = UILongPressGestureRecognizer(
+            target: self, action: #selector(candidateLongPressed(_:)))
+        button.addGestureRecognizer(longPress)
         return button
     }
 
@@ -1185,7 +1182,6 @@ final class KeyboardViewController: UIInputViewController {
             self.commitBuffer()
             self.textDocumentProxy.insertText(text)
             ClipboardStore.shared.add(text)
-            self.showPanel(.letters)
         }
         panelView.onBack = { [weak self] in self?.showPanel(.letters) }
         clipboardPanel = panelView
@@ -1703,5 +1699,17 @@ extension KeyboardViewController: UIScrollViewDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
             [weak self] in self?.expandDragDistance = 0
         }
+    }
+}
+
+
+extension KeyboardViewController {
+    @objc func candidateLongPressed(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began,
+              let button = gesture.view as? UIButton,
+              let title = button.title(for: .normal) else { return }
+        Engine.shared.resetFrequency(title)
+        feedback(scale: 1.5)
+        refreshCandidates()
     }
 }
