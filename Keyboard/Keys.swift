@@ -22,7 +22,7 @@ final class KeyButton: UIControl {
     var keyBackground: UIColor = .white {
         didSet { if !isHighlightedKey { backgroundColor = keyBackground } }
     }
-    var highlightedBackground: UIColor = UIColor.systemGray3
+    var highlightedBackground: UIColor = UIColor.systemGray2
 
     private let mainLabel = UILabel()
     private let altLabel = UILabel()
@@ -46,9 +46,9 @@ final class KeyButton: UIControl {
         isMultipleTouchEnabled = true
         layer.cornerRadius = 6
         layer.shadowColor = UIColor.black.cgColor
-        layer.shadowOffset = CGSize(width: 0, height: 1)
-        layer.shadowOpacity = 0.18
-        layer.shadowRadius = 0
+        layer.shadowOffset = CGSize(width: 0, height: 1.5)
+        layer.shadowOpacity = 0.28
+        layer.shadowRadius = 0.5
         backgroundColor = keyBackground
 
         mainLabel.text = title
@@ -101,6 +101,11 @@ final class KeyButton: UIControl {
     private func setHighlighted(_ highlighted: Bool) {
         isHighlightedKey = highlighted
         backgroundColor = highlighted ? highlightedBackground : keyBackground
+        // Physical key travel: sink slightly and lose the drop shadow.
+        transform = highlighted
+            ? CGAffineTransform(scaleX: 0.96, y: 0.94) : .identity
+        layer.shadowOpacity = highlighted ? 0.05 : 0.28
+        layer.shadowOffset = CGSize(width: 0, height: highlighted ? 0.5 : 1.5)
     }
 
     private func showPopup() {
@@ -285,9 +290,9 @@ final class DeleteKey: UIControl {
         isExclusiveTouch = false
         layer.cornerRadius = 6
         layer.shadowColor = UIColor.black.cgColor
-        layer.shadowOffset = CGSize(width: 0, height: 1)
-        layer.shadowOpacity = 0.18
-        layer.shadowRadius = 0
+        layer.shadowOffset = CGSize(width: 0, height: 1.5)
+        layer.shadowOpacity = 0.28
+        layer.shadowRadius = 0.5
         backgroundColor = keyBackground
         isMultipleTouchEnabled = true
         label.text = "⌫"
@@ -306,7 +311,11 @@ final class DeleteKey: UIControl {
 
     private func setHighlighted(_ highlighted: Bool) {
         isHighlightedKey = highlighted
-        backgroundColor = highlighted ? UIColor.systemGray3 : keyBackground
+        backgroundColor = highlighted ? UIColor.systemGray2 : keyBackground
+        transform = highlighted
+            ? CGAffineTransform(scaleX: 0.96, y: 0.94) : .identity
+        layer.shadowOpacity = highlighted ? 0.05 : 0.28
+        layer.shadowOffset = CGSize(width: 0, height: highlighted ? 0.5 : 1.5)
     }
 
     @discardableResult
