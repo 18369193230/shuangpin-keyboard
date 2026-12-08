@@ -1,7 +1,7 @@
 import UIKit
 
 final class KeyboardViewController: UIInputViewController {
-    private enum Panel { case letters, numbers, emoji, clipboard, calculator }
+    private enum Panel { case letters, numbers, emoji, clipboard, calculator, settings }
     private enum DeletedUnit {
         case bufferLetter(Character)
         case text(String)
@@ -17,6 +17,11 @@ final class KeyboardViewController: UIInputViewController {
     private var deleteRestoreStack: [DeletedUnit] = []
     private var clipboardTimer: Timer?
     private var punctuationBarVisible = false
+    private var hapticIntensity: Double = {
+        let defaults = UserDefaults.standard
+        return defaults.object(forKey: "haptic_intensity") == nil
+            ? 0.6 : defaults.double(forKey: "haptic_intensity")
+    }()
 
     private let topBar = UIView()
     private let toolbarStack = UIStackView()
@@ -118,10 +123,11 @@ final class KeyboardViewController: UIInputViewController {
             self.showPanel(.clipboard)
         }
         let calculator = toolbarButton("🧮") { [weak self] in self?.showPanel(.calculator) }
+        let settings = toolbarButton("⚙️") { [weak self] in self?.showPanel(.settings) }
         let spacer = UIView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let dismiss = toolbarButton("⌄") { [weak self] in self?.dismissKeyboard() }
-        [globe, emoji, clipboard, calculator, spacer, dismiss].forEach {
+        [globe, emoji, clipboard, calculator, settings, spacer, dismiss].forEach {
             toolbarStack.addArrangedSubview($0)
         }
 
@@ -279,6 +285,7 @@ final class KeyboardViewController: UIInputViewController {
         case .emoji: built = buildPanelWithBottomBar(panelView: makeEmojiPanel())
         case .clipboard: built = buildPanelWithBottomBar(panelView: makeClipboardPanel())
         case .calculator: built = buildPanelWithBottomBar(panelView: makeCalculatorPanel())
+        case .settings: built = buildPanelWithBottomBar(panelView: makeSettingsPanel())
         }
         built.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(built)
@@ -601,13 +608,28 @@ final class KeyboardViewController: UIInputViewController {
         return panelView
     }
 
+    private func makeSettingsPanel() -> UIView {
+        let panelView = SettingsPanelView(intensity: hapticIntensity, hasFullAccess: hasFullAccess)
+        panelView.onIntensityChanged = { [weak self] value in
+            guard let self else { return }
+            self.hapticIntensity = value
+            UserDefaults.standard.set(value, forKey: "haptic_intensity")
+            self.feedback()
+        }
+        return panelView
+    }
+
     // MARK: - Input actions
 
-    private func feedback() {
-        UIDevice.current.playInputClick()
-        if hasFullAccess {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        }
+    /// Haptic feedback only, no keyboard sound. Intensity is adjustable
+    /// in the settings panel; 0 turns it off. Needs Full Access on iOS.
+    private func feedback(scale: Double = 1) {
+        guard hasFullAccess, hapticIntensity > 0.01 else { return }
+        let style: UIImpactFeedbackGenerator.FeedbackStyle =
+            hapticIntensity < 0.34 ? .light : (hapticIntensity < 0.67 ? .medium : .heavy)
+        let generator = UIImpactFeedbackGenerator(style: style)
+        generator.prepare()
+        generator.impactOccurred(intensity: CGFloat(min(1, hapticIntensity * scale)))
     }
 
     private func letterTapped(_ letter: String) {
@@ -721,6 +743,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func restoreStep() {
         guard let unit = deleteRestoreStack.popLast() else { return }
+        feedback(scale: 0.7)
         switch unit {
         case .bufferLetter(let letter):
             buffer.append(letter)
@@ -754,6 +777,3 @@ final class KeyboardViewController: UIInputViewController {
     }
 }
 
-extension KeyboardViewController: UIInputViewAudioFeedback {
-    var enableInputClicksWhenVisible: Bool { true }
-}
