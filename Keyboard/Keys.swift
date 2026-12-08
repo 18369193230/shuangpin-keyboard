@@ -12,6 +12,12 @@ final class KeyButton: UIControl {
     var onDragEnded: (() -> Void)?
     /// Fired when the hold-to-slide gate opens (cursor control armed).
     var onDragArmed: (() -> Void)?
+    /// Letter keys fire on touch-down like system keyboards, so fast
+    /// rollover typing cannot lose letters waiting for touchesEnded.
+    var firesOnTouchDown = false
+    /// Undo a touch-down firing when the gesture turns into an
+    /// alternate swipe, long press, or cursor drag instead.
+    var onUndoTouchDown: (() -> Void)?
 
     var keyBackground: UIColor = .white {
         didSet { if !isHighlightedKey { backgroundColor = keyBackground } }
@@ -24,6 +30,7 @@ final class KeyButton: UIControl {
     private var popup: UILabel?
     private var startPoint: CGPoint = .zero
     private var alternateFired = false
+    private var touchDownFired = false
     private var longPressFired = false
     private var dragging = false
     private var dragArmed = false
@@ -129,6 +136,7 @@ final class KeyButton: UIControl {
         startPoint = touch.location(in: self)
         lastPoint = startPoint
         alternateFired = false
+        touchDownFired = false
         longPressFired = false
         dragging = false
         dragArmed = false
@@ -143,16 +151,28 @@ final class KeyButton: UIControl {
                 self.dragArmed = true
                 self.startPoint = self.lastPoint
                 self.hidePopup()
+                if self.touchDownFired {
+                    self.touchDownFired = false
+                    self.onUndoTouchDown?()
+                }
                 self.onDragArmed?()
             }
         }
         setHighlighted(true)
         showPopup()
+        if firesOnTouchDown {
+            touchDownFired = true
+            onTap?()
+        }
         if onLongPress != nil {
             longPressTimer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: false) { [weak self] _ in
                 guard let self, !self.alternateFired else { return }
                 self.longPressFired = true
                 self.hidePopup()
+                if self.touchDownFired {
+                    self.touchDownFired = false
+                    self.onUndoTouchDown?()
+                }
                 self.onLongPress?()
             }
         }
@@ -190,6 +210,10 @@ final class KeyButton: UIControl {
             alternateFired = true
             longPressTimer?.invalidate()
             hidePopup()
+            if touchDownFired {
+                touchDownFired = false
+                onUndoTouchDown?()
+            }
             onAlternate?()
         }
     }
@@ -207,13 +231,13 @@ final class KeyButton: UIControl {
         if dragging {
             dragging = false
             onDragEnded?()
-        } else if !alternateFired && !longPressFired && !dragArmed {
+        } else if !alternateFired && !longPressFired && !dragArmed && !touchDownFired {
             // Less sensitive tap: finger must lift inside the key and not
             // have wandered, so fast typing does not graze neighbour keys.
             do {
                 let point = activeTouch.location(in: self)
                 let moved = hypot(point.x - startPoint.x, point.y - startPoint.y)
-                if bounds.contains(point), moved <= 12 { onTap?() }
+                if bounds.insetBy(dx: -8, dy: -8).contains(point), moved <= 20 { onTap?() }
             }
         }
         dragArmed = false
