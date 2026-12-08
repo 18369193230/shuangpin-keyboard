@@ -592,7 +592,7 @@ final class Engine {
         var seen = Set<String>()
         return dp[syllables].sorted { $0.0 > $1.0 }.filter {
             !$0.1.isEmpty && seen.insert($0.1).inserted
-        }.prefix(5).map { $0 }
+        }.prefix(5).map { ($0.1, $0.0) }
     }
 
     private func bestSentence(_ buffer: String) -> (String, Int)? {
