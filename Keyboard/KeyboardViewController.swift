@@ -47,6 +47,7 @@ final class KeyboardViewController: UIInputViewController {
     private let candidateScroll = UIScrollView()
     private let candidateStack = UIStackView()
     private let expandButton = UIButton(type: .system)
+    private let clearAssocButton = UIButton(type: .system)
     private let expandOverlay = UIView()
     private let expandScroll = UIScrollView()
     private let expandStack = UIStackView()
@@ -191,6 +192,17 @@ final class KeyboardViewController: UIInputViewController {
             self.refreshTopBar()
         }, for: .touchUpInside)
         candidateContainer.addArrangedSubview(expandButton)
+        let clearConfig = UIImage.SymbolConfiguration(pointSize: 14, weight: .regular)
+        clearAssocButton.setImage(
+            UIImage(systemName: "xmark.circle.fill", withConfiguration: clearConfig),
+            for: .normal)
+        clearAssocButton.tintColor = .tertiaryLabel
+        clearAssocButton.widthAnchor.constraint(equalToConstant: 30).isActive = true
+        clearAssocButton.isHidden = true
+        clearAssocButton.addAction(UIAction { [weak self] _ in
+            self?.clearLLMSuggestions()
+        }, for: .touchUpInside)
+        candidateContainer.addArrangedSubview(clearAssocButton)
         topBar.addSubview(candidateContainer)
         NSLayoutConstraint.activate([
             candidateContainer.topAnchor.constraint(equalTo: topBar.topAnchor),
@@ -238,6 +250,8 @@ final class KeyboardViewController: UIInputViewController {
         let show = candidateExpanded && !buffer.isEmpty && !candidates.isEmpty
         expandOverlay.isHidden = !show
         expandButton.isHidden = buffer.isEmpty || candidates.count <= 6
+        clearAssocButton.isHidden = !(buffer.isEmpty && calcCandidates.isEmpty
+                                      && !assocSuggestions.isEmpty)
         let config = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
         expandButton.setImage(
             UIImage(systemName: candidateExpanded ? "chevron.up" : "chevron.down",
@@ -353,18 +367,6 @@ final class KeyboardViewController: UIInputViewController {
                 }, for: .touchUpInside)
                 candidateStack.addArrangedSubview(button)
             }
-            // Small circled cross at the end: clears the association bar.
-            let clearButton = UIButton(type: .system)
-            let clearConfig = UIImage.SymbolConfiguration(pointSize: 14, weight: .regular)
-            clearButton.setImage(
-                UIImage(systemName: "xmark.circle.fill", withConfiguration: clearConfig),
-                for: .normal)
-            clearButton.tintColor = .tertiaryLabel
-            clearButton.contentEdgeInsets = UIEdgeInsets(top: 6, left: 6, bottom: 6, right: 6)
-            clearButton.addAction(UIAction { [weak self] _ in
-                self?.clearLLMSuggestions()
-            }, for: .touchUpInside)
-            candidateStack.addArrangedSubview(clearButton)
             candidateScroll.setContentOffset(.zero, animated: false)
             return
         }
@@ -1187,7 +1189,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func deleteStep() -> String? {
-        feedback()
+        // No haptic on delete (user request 2026-12-08).
         if !buffer.isEmpty {
             let letter = buffer.removeLast()
             deleteRestoreStack.append(.bufferLetter(letter))
