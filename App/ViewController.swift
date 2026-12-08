@@ -4,34 +4,50 @@ final class ViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
+        title = "自然双拼"
 
         let label = UILabel()
         label.numberOfLines = 0
-        label.font = .systemFont(ofSize: 17)
+        label.font = .systemFont(ofSize: 16)
         label.text = """
-        侧载验证包
+        只支持自然码双拼的自用输入法。
 
-        1. 设置 → 通用 → 键盘 → 键盘 → 添加新键盘，选「双拼验证」
-        2. 回到这里，点下面输入框
-        3. 长按地球键切换到「双拼验证」
-        4. 点大按键，能上屏「测」字即验证通过
+        启用：设置 → 通用 → 键盘 → 键盘 → 添加新键盘，选「自然双拼」。
+        剪贴板历史需要开启「完全访问」，在同一页点「自然双拼」打开开关。
+
+        功能：
+        · 自然码双拼连打选词，空格上屏
+        · 键位上滑输入数字和符号，长按逗号出标点栏
+        · 删除键：长按连删，左滑逐字删，不松手右滑恢复
+        · 剪贴板历史、复制选中、粘贴
+        · 表情面板
+        · 数字计算，算式和结果都能上屏
+        · 双/英切换，英文直输
         """
 
         let field = UITextField()
         field.borderStyle = .roundedRect
-        field.placeholder = "点这里测试上屏"
+        field.placeholder = "点这里测试输入"
         field.font = .systemFont(ofSize: 20)
 
-        let stack = UIStackView(arrangedSubviews: [label, field])
+        let textView = UITextView()
+        textView.font = .systemFont(ofSize: 17)
+        textView.layer.borderColor = UIColor.systemGray4.cgColor
+        textView.layer.borderWidth = 0.5
+        textView.layer.cornerRadius = 8
+        textView.text = "多行测试区。\n试试连打一整句，再按住删除键左滑删、右滑恢复。"
+
+        let stack = UIStackView(arrangedSubviews: [label, field, textView])
         stack.axis = .vertical
-        stack.spacing = 24
+        stack.spacing = 20
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 24),
             stack.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -24),
-            stack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 40),
-            field.heightAnchor.constraint(equalToConstant: 52)
+            stack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 24),
+            field.heightAnchor.constraint(equalToConstant: 52),
+            textView.heightAnchor.constraint(equalToConstant: 140)
         ])
     }
 }
