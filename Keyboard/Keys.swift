@@ -313,7 +313,7 @@ final class DeleteKey: UIControl {
         isHighlightedKey = highlighted
         backgroundColor = highlighted ? UIColor.systemGray2 : keyBackground
         transform = highlighted
-            ? CGAffineTransform(scaleX: 0.96, y: 0.94) : .identity
+            ? CGAffineTransform(scaleX: 0.93, y: 0.90) : .identity
         layer.shadowOpacity = highlighted ? 0.05 : 0.28
         layer.shadowOffset = CGSize(width: 0, height: highlighted ? 0.5 : 1.5)
     }
