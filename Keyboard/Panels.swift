@@ -60,8 +60,6 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
 
 final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelegate {
     var onPick: ((String) -> Void)?
-    var onPasteCurrent: (() -> Void)?
-    var onCopySelected: (() -> Void)?
 
     private let tableView = UITableView()
     private let emptyLabel = UILabel()
@@ -70,19 +68,14 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
     override init(frame: CGRect) {
         super.init(frame: frame)
 
-        let pasteButton = makeHeaderButton("粘贴当前")
-        pasteButton.addTarget(self, action: #selector(pasteCurrentTapped), for: .touchUpInside)
-        let copyButton = makeHeaderButton("复制选中")
-        copyButton.addTarget(self, action: #selector(copySelectedTapped), for: .touchUpInside)
-        let clearButton = makeHeaderButton("清空历史")
-        clearButton.addTarget(self, action: #selector(clearTapped), for: .touchUpInside)
-
-        let header = UIStackView(arrangedSubviews: [pasteButton, copyButton, clearButton])
-        header.axis = .horizontal
-        header.spacing = 10
-        header.distribution = .fillEqually
-        header.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(header)
+        let clearButton = UIButton(type: .system)
+        clearButton.setTitle("清空", for: .normal)
+        clearButton.titleLabel?.font = .systemFont(ofSize: 14)
+        clearButton.setTitleColor(.secondaryLabel, for: .normal)
+        clearButton.addTarget(self, action: #selector(clearTapped),
+                              for: .touchUpInside)
+        clearButton.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(clearButton)
 
         tableView.backgroundColor = .clear
         tableView.dataSource = self
@@ -99,33 +92,21 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
         addSubview(emptyLabel)
 
         NSLayoutConstraint.activate([
-            header.topAnchor.constraint(equalTo: topAnchor, constant: 8),
-            header.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            header.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            header.heightAnchor.constraint(equalToConstant: 36),
-            tableView.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 6),
+            clearButton.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+            clearButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            clearButton.heightAnchor.constraint(equalToConstant: 28),
+            tableView.topAnchor.constraint(equalTo: clearButton.bottomAnchor, constant: 2),
             tableView.bottomAnchor.constraint(equalTo: bottomAnchor),
             tableView.leadingAnchor.constraint(equalTo: leadingAnchor),
             tableView.trailingAnchor.constraint(equalTo: trailingAnchor),
             emptyLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
-            emptyLabel.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 20),
+            emptyLabel.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 16),
             emptyLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 24),
             emptyLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -24)
         ])
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
-    private func makeHeaderButton(_ title: String) -> UIButton {
-        let button = UIButton(type: .system)
-        button.setTitle(title, for: .normal)
-        button.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
-        button.backgroundColor = UIColor { traits in
-            traits.userInterfaceStyle == .dark ? UIColor.systemGray5 : .white
-        }
-        button.layer.cornerRadius = 8
-        return button
-    }
 
     func reload() {
         tableView.reloadData()
@@ -137,8 +118,6 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
             : "需要开启「完全访问」才能读取剪贴板\n设置 → 通用 → 键盘 → 键盘 → 自然双拼"
     }
 
-    @objc private func pasteCurrentTapped() { onPasteCurrent?() }
-    @objc private func copySelectedTapped() { onCopySelected?() }
     @objc private func clearTapped() {
         ClipboardStore.shared.clear()
         reload()
@@ -175,137 +154,7 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
     }
 }
 
-// MARK: - Calculator panel
-
-final class CalculatorPanelView: UIView {
-    var onInsert: ((String) -> Void)?
-
-    private let displayLabel = UILabel()
-    private var expression = ""
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-
-        displayLabel.font = .systemFont(ofSize: 26, weight: .medium)
-        displayLabel.textAlignment = .right
-        displayLabel.adjustsFontSizeToFitWidth = true
-        displayLabel.minimumScaleFactor = 0.5
-        displayLabel.text = "0"
-        displayLabel.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(displayLabel)
-
-        let rows: [[String]] = [
-            ["AC", "(", ")", "÷"],
-            ["7", "8", "9", "×"],
-            ["4", "5", "6", "-"],
-            ["1", "2", "3", "+"],
-            ["0", ".", "⌫", "="]
-        ]
-        let grid = UIStackView()
-        grid.axis = .vertical
-        grid.spacing = 6
-        grid.distribution = .fillEqually
-        grid.translatesAutoresizingMaskIntoConstraints = false
-        for row in rows {
-            let rowStack = UIStackView()
-            rowStack.axis = .horizontal
-            rowStack.spacing = 6
-            rowStack.distribution = .fillEqually
-            for title in row {
-                let button = makeButton(title)
-                button.addTarget(self, action: #selector(keyTapped(_:)), for: .touchUpInside)
-                rowStack.addArrangedSubview(button)
-            }
-            grid.addArrangedSubview(rowStack)
-        }
-        addSubview(grid)
-
-        let insertResult = makeButton("上屏结果")
-        insertResult.addTarget(self, action: #selector(insertResultTapped), for: .touchUpInside)
-        let insertExpression = makeButton("上屏算式")
-        insertExpression.addTarget(self, action: #selector(insertExpressionTapped), for: .touchUpInside)
-        let side = UIStackView(arrangedSubviews: [insertResult, insertExpression])
-        side.axis = .vertical
-        side.spacing = 6
-        side.distribution = .fillEqually
-        side.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(side)
-
-        NSLayoutConstraint.activate([
-            displayLabel.topAnchor.constraint(equalTo: topAnchor, constant: 4),
-            displayLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            displayLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            displayLabel.heightAnchor.constraint(equalToConstant: 40),
-            grid.topAnchor.constraint(equalTo: displayLabel.bottomAnchor, constant: 6),
-            grid.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
-            grid.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            side.topAnchor.constraint(equalTo: grid.topAnchor),
-            side.bottomAnchor.constraint(equalTo: grid.bottomAnchor),
-            side.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-            side.leadingAnchor.constraint(equalTo: grid.trailingAnchor, constant: 6),
-            side.widthAnchor.constraint(equalToConstant: 84)
-        ])
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
-    private func makeButton(_ title: String) -> UIButton {
-        let button = UIButton(type: .system)
-        button.setTitle(title, for: .normal)
-        button.titleLabel?.font = .systemFont(ofSize: 19, weight: .medium)
-        button.setTitleColor(.label, for: .normal)
-        button.backgroundColor = UIColor { traits in
-            traits.userInterfaceStyle == .dark ? UIColor.systemGray5 : .white
-        }
-        button.layer.cornerRadius = 8
-        button.layer.shadowColor = UIColor.black.cgColor
-        button.layer.shadowOffset = CGSize(width: 0, height: 1)
-        button.layer.shadowOpacity = 0.15
-        button.layer.shadowRadius = 0
-        return button
-    }
-
-    private func refreshDisplay() {
-        if expression.isEmpty {
-            displayLabel.text = "0"
-        } else if let value = Calculator.evaluate(expression) {
-            displayLabel.text = "\(expression) = \(Calculator.format(value))"
-        } else {
-            displayLabel.text = expression
-        }
-    }
-
-    @objc private func keyTapped(_ sender: UIButton) {
-        guard let title = sender.currentTitle else { return }
-        switch title {
-        case "AC":
-            expression = ""
-        case "⌫":
-            if !expression.isEmpty { expression.removeLast() }
-        case "=":
-            if let value = Calculator.evaluate(expression) {
-                expression = Calculator.format(value)
-            }
-        default:
-            expression += title
-        }
-        refreshDisplay()
-    }
-
-    @objc private func insertResultTapped() {
-        guard let value = Calculator.evaluate(expression) else { return }
-        onInsert?(Calculator.format(value))
-    }
-
-    @objc private func insertExpressionTapped() {
-        guard !expression.isEmpty else { return }
-        if let value = Calculator.evaluate(expression) {
-            onInsert?("\(expression)=\(Calculator.format(value))")
-        } else {
-            onInsert?(expression)
-        }
-    }
-}
+// MARK: - Calculator (candidate-bar expressions)
 
 enum Calculator {
     static func format(_ value: Double) -> String {
@@ -396,18 +245,21 @@ final class SettingsPanelView: UIView {
 
     private let slider = UISlider()
     private let valueLabel = UILabel()
+    private let dictionaryStatusLabel = UILabel()
+    private let dictionaryStack = UIStackView()
+    private let hasFullAccess: Bool
+    private var catalog: [CloudDictionary] = []
 
     init(intensity: Double, hasFullAccess: Bool) {
+        self.hasFullAccess = hasFullAccess
         super.init(frame: .zero)
 
         let title = UILabel()
         title.text = "震动强度"
-        title.font = .systemFont(ofSize: 18, weight: .semibold)
-
-        valueLabel.font = .systemFont(ofSize: 16)
+        title.font = .systemFont(ofSize: 17, weight: .semibold)
+        valueLabel.font = .systemFont(ofSize: 15)
         valueLabel.textColor = .secondaryLabel
         valueLabel.textAlignment = .right
-
         let titleRow = UIStackView(arrangedSubviews: [title, valueLabel])
         titleRow.axis = .horizontal
 
@@ -416,36 +268,58 @@ final class SettingsPanelView: UIView {
         slider.value = Float(intensity)
         slider.addTarget(self, action: #selector(sliderChanged), for: .valueChanged)
 
-        let scaleRow = UIStackView(arrangedSubviews: ["关", "轻", "中", "重"].map { text in
-            let label = UILabel()
-            label.text = text
-            label.font = .systemFont(ofSize: 13)
-            label.textColor = .secondaryLabel
-            label.textAlignment = .center
-            return label
-        })
-        scaleRow.axis = .horizontal
-        scaleRow.distribution = .fillEqually
+        let dictionaryTitle = UILabel()
+        dictionaryTitle.text = "词库"
+        dictionaryTitle.font = .systemFont(ofSize: 17, weight: .semibold)
+        dictionaryStatusLabel.font = .systemFont(ofSize: 14)
+        dictionaryStatusLabel.textColor = .secondaryLabel
+        dictionaryStatusLabel.textAlignment = .right
+        let dictionaryRow = UIStackView(
+            arrangedSubviews: [dictionaryTitle, dictionaryStatusLabel])
+        dictionaryRow.axis = .horizontal
 
-        let hint = UILabel()
-        hint.numberOfLines = 0
-        hint.font = .systemFont(ofSize: 14)
-        hint.textColor = .secondaryLabel
-        hint.text = hasFullAccess
-            ? "拖动滑杆即时试震，拉到最左关闭。无键盘音效。"
-            : "震动需要开启「完全访问」才生效：设置 → 通用 → 键盘 → 键盘 → 自然双拼。无键盘音效。"
+        dictionaryStack.axis = .vertical
+        dictionaryStack.spacing = 6
+        let dictionaryScroll = UIScrollView()
+        dictionaryScroll.showsVerticalScrollIndicator = false
+        dictionaryStack.translatesAutoresizingMaskIntoConstraints = false
+        dictionaryScroll.addSubview(dictionaryStack)
+        NSLayoutConstraint.activate([
+            dictionaryStack.topAnchor.constraint(equalTo: dictionaryScroll.topAnchor),
+            dictionaryStack.bottomAnchor.constraint(equalTo: dictionaryScroll.bottomAnchor),
+            dictionaryStack.leadingAnchor.constraint(equalTo: dictionaryScroll.leadingAnchor),
+            dictionaryStack.trailingAnchor.constraint(equalTo: dictionaryScroll.trailingAnchor),
+            dictionaryStack.widthAnchor.constraint(equalTo: dictionaryScroll.widthAnchor)
+        ])
 
-        let stack = UIStackView(arrangedSubviews: [titleRow, slider, scaleRow, hint])
+        let llmTitle = UILabel()
+        llmTitle.text = "大模型联想"
+        llmTitle.font = .systemFont(ofSize: 17, weight: .semibold)
+        let llmStatus = UILabel()
+        let llmConfig = LLMConfig.load()
+        llmStatus.text = llmConfig.isReady
+            ? "已开启 · \(llmConfig.model)" : "未开启，在 App 里配置"
+        llmStatus.font = .systemFont(ofSize: 14)
+        llmStatus.textColor = .secondaryLabel
+        llmStatus.textAlignment = .right
+        let llmRow = UIStackView(arrangedSubviews: [llmTitle, llmStatus])
+        llmRow.axis = .horizontal
+
+        let stack = UIStackView(arrangedSubviews: [
+            titleRow, slider, llmRow, dictionaryRow, dictionaryScroll
+        ])
         stack.axis = .vertical
-        stack.spacing = 14
+        stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: topAnchor, constant: 24),
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 24),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -24)
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: 10),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6)
         ])
         updateValueLabel()
+        loadCatalog()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -457,6 +331,95 @@ final class SettingsPanelView: UIView {
     @objc private func sliderChanged() {
         updateValueLabel()
         onIntensityChanged?(Double(slider.value))
+    }
+
+    // MARK: Dictionary import
+
+    private func loadCatalog() {
+        dictionaryStatusLabel.text = Engine.shared.hasDictionary ? "已导入" : "未导入"
+        dictionaryStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let message = UILabel()
+        message.font = .systemFont(ofSize: 14)
+        message.textColor = .secondaryLabel
+        message.numberOfLines = 0
+        guard hasFullAccess else {
+            message.text = "导入词库需要开启「完全访问」：设置 → 通用 → 键盘 → 键盘 → 自然双拼"
+            dictionaryStack.addArrangedSubview(message)
+            return
+        }
+        message.text = "正在读取云端词库目录…"
+        dictionaryStack.addArrangedSubview(message)
+        Engine.shared.fetchCatalog { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let dictionaries):
+                self.catalog = dictionaries
+                self.reloadDictionaryRows()
+            case .failure(let error):
+                message.text = "读取失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func reloadDictionaryRows() {
+        dictionaryStatusLabel.text = Engine.shared.hasDictionary ? "已导入" : "未导入"
+        dictionaryStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        for dictionary in catalog {
+            let nameLabel = UILabel()
+            nameLabel.text = dictionary.name
+            nameLabel.font = .systemFont(ofSize: 15)
+            let detailLabel = UILabel()
+            let sizeMB = Double(dictionary.bytes) / 1_048_576
+            detailLabel.text = String(
+                format: "%@ · %.0fMB · %d 条",
+                dictionary.version, sizeMB, dictionary.entries)
+            detailLabel.font = .systemFont(ofSize: 12)
+            detailLabel.textColor = .secondaryLabel
+            let labels = UIStackView(arrangedSubviews: [nameLabel, detailLabel])
+            labels.axis = .vertical
+            labels.spacing = 1
+
+            let button = UIButton(type: .system)
+            let imported = Engine.shared.importedVersion(id: dictionary.id)
+            let isActive = Engine.shared.activeDictionaryID == dictionary.id
+                && Engine.shared.hasDictionary
+            if isActive && imported == dictionary.version {
+                button.setTitle("使用中", for: .normal)
+                button.isEnabled = false
+            } else if imported == dictionary.version {
+                button.setTitle("使用", for: .normal)
+            } else if imported != nil {
+                button.setTitle("更新", for: .normal)
+            } else {
+                button.setTitle("一键导入", for: .normal)
+            }
+            button.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
+            button.addAction(UIAction { [weak self] _ in
+                self?.importDictionary(dictionary, button: button)
+            }, for: .touchUpInside)
+
+            let row = UIStackView(arrangedSubviews: [labels, button])
+            row.axis = .horizontal
+            row.alignment = .center
+            row.spacing = 10
+            dictionaryStack.addArrangedSubview(row)
+        }
+    }
+
+    private func importDictionary(_ dictionary: CloudDictionary, button: UIButton) {
+        button.isEnabled = false
+        button.setTitle("导入中…", for: .normal)
+        Engine.shared.importDictionary(dictionary) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success:
+                self.reloadDictionaryRows()
+            case .failure(let error):
+                button.isEnabled = true
+                button.setTitle("重试", for: .normal)
+                self.dictionaryStatusLabel.text = error.localizedDescription
+            }
+        }
     }
 }
 
