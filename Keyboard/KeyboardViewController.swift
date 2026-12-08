@@ -78,6 +78,8 @@ final class KeyboardViewController: UIInputViewController {
         let gapPan = UIPanGestureRecognizer(
             target: self, action: #selector(gapPanned(_:)))
         gapPan.cancelsTouchesInView = false
+        gapPan.delaysTouchesBegan = false
+        gapPan.delaysTouchesEnded = false
         gapPan.delegate = self
         view.addGestureRecognizer(gapPan)
         setupOverlays()
@@ -1103,4 +1105,17 @@ extension KeyboardViewController: UIGestureRecognizerDelegate {
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
     ) -> Bool { true }
+
+    /// The gap pan must never see touches that land on keys: a pan
+    /// recognizer on an ancestor can delay or cancel the keys'
+    /// touchesEnded, which froze key highlights and dropped letters
+    /// during fast typing.
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldReceive touch: UITouch
+    ) -> Bool {
+        let point = touch.location(in: view)
+        let hit = view.hitTest(point, with: nil)
+        return !(hit is KeyButton) && !(hit is DeleteKey)
+    }
 }
