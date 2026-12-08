@@ -251,6 +251,49 @@ enum LLMClient {
         return content.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Most likely sentence for a full-pinyin string, used when the
+    /// local dictionary segmentation cannot know phrases like
+    /// 白日依山尽.
+    static func sentence(pinyin: String, config: LLMConfig) async throws -> String {
+        var base = config.baseURL.trimmingCharacters(in: .whitespaces)
+        while base.hasSuffix("/") { base.removeLast() }
+        let endpoint = base.hasSuffix("/chat/completions")
+            ? base : base + "/chat/completions"
+        guard let url = URL(string: endpoint) else { throw LLMError.badURL }
+        var request = URLRequest(url: url, timeoutInterval: 10)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let key = config.apiKey.trimmingCharacters(in: .whitespaces)
+        if !key.isEmpty {
+            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        }
+        var body: [String: Any] = [
+            "model": config.model.trimmingCharacters(in: .whitespaces),
+            "messages": [
+                ["role": "system", "content": "你是输入法整句引擎。根据拼音给出最可能的一句中文，优先常用语、成语、诗句。只输出这句中文，不要标点，不要解释。"],
+                ["role": "user", "content": pinyin]
+            ],
+            "temperature": 0.1,
+            "max_tokens": 60,
+            "stream": false
+        ]
+        if url.host?.contains("kado.so") == true {
+            body["safety_identifier"] = safetyIdentifier()
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+            throw LLMError.http(http.statusCode, "")
+        }
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let choices = object["choices"] as? [[String: Any]],
+              let message = choices.first?["message"] as? [String: Any],
+              let content = message["content"] as? String else {
+            throw LLMError.empty
+        }
+        return content.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// Streaming prediction: each word is handed over as soon as its
     /// closing quote arrives, so the first suggestion is usable long
     /// before the model finishes. Thinking is disabled where the
