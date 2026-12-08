@@ -23,6 +23,7 @@ final class KeyboardViewController: UIInputViewController {
     private var lastCommittedWord = ""
     private var llmMarkedWords: Set<String> = []
     private var llmTask: Task<Void, Never>?
+    private var sentenceTask: Task<Void, Never>?
     private var llmGeneration = 0
     private var llmCache: [String: [String]] = [:]
     private var deleteRestoreStack: [DeletedUnit] = []
@@ -1357,6 +1358,35 @@ final class KeyboardViewController: UIInputViewController {
         candidates = Engine.shared.candidates(for: buffer)
         updateMarkedText()
         refreshTopBar()
+        requestLLMSentence()
+    }
+
+    /// Long buffers: ask the model for the most likely sentence and
+    /// put it first when it returns (dictionary alone cannot know
+    /// phrases like 白日依山尽).
+    private func requestLLMSentence() {
+        sentenceTask?.cancel()
+        let snapshot = buffer
+        guard snapshot.count >= 8, snapshot.count % 2 == 0 else { return }
+        let config = LLMConfig.load()
+        guard config.enabled else { return }
+        sentenceTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
+            let pinyin = PinyinDisplay.fullPinyin(for: snapshot)
+            guard let sentence = try? await LLMClient.sentence(
+                pinyin: pinyin, config: config),
+                  !sentence.isEmpty else { return }
+            await MainActor.run {
+                guard let self, self.buffer == snapshot,
+                      !self.candidates.contains(where: { $0.text == sentence })
+                else { return }
+                self.candidates.insert(
+                    Candidate(text: sentence, consumed: snapshot.count,
+                              score: Int.max / 2), at: 0)
+                self.refreshTopBar()
+            }
+        }
     }
 
     /// Show the composing pinyin in the host text field as full pinyin
