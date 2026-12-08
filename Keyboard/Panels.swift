@@ -388,3 +388,74 @@ enum Calculator {
         }
     }
 }
+
+// MARK: - Settings panel
+
+final class SettingsPanelView: UIView {
+    var onIntensityChanged: ((Double) -> Void)?
+
+    private let slider = UISlider()
+    private let valueLabel = UILabel()
+
+    init(intensity: Double, hasFullAccess: Bool) {
+        super.init(frame: .zero)
+
+        let title = UILabel()
+        title.text = "震动强度"
+        title.font = .systemFont(ofSize: 18, weight: .semibold)
+
+        valueLabel.font = .systemFont(ofSize: 16)
+        valueLabel.textColor = .secondaryLabel
+        valueLabel.textAlignment = .right
+
+        let titleRow = UIStackView(arrangedSubviews: [title, valueLabel])
+        titleRow.axis = .horizontal
+
+        slider.minimumValue = 0
+        slider.maximumValue = 1
+        slider.value = Float(intensity)
+        slider.addTarget(self, action: #selector(sliderChanged), for: .valueChanged)
+
+        let scaleRow = UIStackView(arrangedSubviews: ["关", "轻", "中", "重"].map { text in
+            let label = UILabel()
+            label.text = text
+            label.font = .systemFont(ofSize: 13)
+            label.textColor = .secondaryLabel
+            label.textAlignment = .center
+            return label
+        })
+        scaleRow.axis = .horizontal
+        scaleRow.distribution = .fillEqually
+
+        let hint = UILabel()
+        hint.numberOfLines = 0
+        hint.font = .systemFont(ofSize: 14)
+        hint.textColor = .secondaryLabel
+        hint.text = hasFullAccess
+            ? "拖动滑杆即时试震，拉到最左关闭。无键盘音效。"
+            : "震动需要开启「完全访问」才生效：设置 → 通用 → 键盘 → 键盘 → 自然双拼。无键盘音效。"
+
+        let stack = UIStackView(arrangedSubviews: [titleRow, slider, scaleRow, hint])
+        stack.axis = .vertical
+        stack.spacing = 14
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: 24),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 24),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -24)
+        ])
+        updateValueLabel()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private func updateValueLabel() {
+        valueLabel.text = slider.value <= 0.01 ? "关闭" : "\(Int(slider.value * 100))%"
+    }
+
+    @objc private func sliderChanged() {
+        updateValueLabel()
+        onIntensityChanged?(Double(slider.value))
+    }
+}
