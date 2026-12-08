@@ -194,7 +194,10 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
         ])
         moreButton.showsMenuAsPrimaryAction = true
 
-        let header = UIStackView(arrangedSubviews: [backButton, segmented, moreButton])
+        let headerSpacer1 = UIView()
+        let headerSpacer2 = UIView()
+        let header = UIStackView(arrangedSubviews: [
+            backButton, headerSpacer1, segmented, headerSpacer2, moreButton])
         header.axis = .horizontal
         header.spacing = 12
         header.alignment = .center
@@ -380,7 +383,55 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
                 ])
             }
         }
+        // Action buttons behind the card; tapping ⋮ slides the card
+        // left to reveal them, same look as swiping left.
+        if !showingPhrases, !isFoldedStack(indexPath) {
+            let actions = UIStackView()
+            actions.axis = .horizontal
+            actions.spacing = 8
+            actions.translatesAutoresizingMaskIntoConstraints = false
+            let specs: [(String, UIColor, () -> Void)] = [
+                ("+ 常用语", .systemGray4, { [weak self] in
+                    guard let self, !self.phrases.contains(text) else { return }
+                    self.phrases = [text] + self.phrases
+                    self.reload()
+                }),
+                ("选词", .systemGray4, { [weak self] in
+                    self?.showWordPicker(text)
+                }),
+                ("删除", .systemRed, { [weak self] in
+                    if let index = ClipboardStore.shared.items
+                        .firstIndex(where: { $0.text == text }) {
+                        ClipboardStore.shared.remove(at: index)
+                    }
+                    self?.reload()
+                })
+            ]
+            for (title, color, handler) in specs {
+                let button = UIButton(type: .system)
+                button.setTitle(title, for: .normal)
+                button.setTitleColor(title == "删除" ? .white : .label,
+                                     for: .normal)
+                button.titleLabel?.font = .systemFont(ofSize: 15)
+                button.backgroundColor = color
+                button.layer.cornerRadius = 14
+                button.widthAnchor.constraint(equalToConstant: 68).isActive = true
+                button.addAction(UIAction { _ in handler() },
+                                 for: .touchUpInside)
+                actions.addArrangedSubview(button)
+            }
+            cell.contentView.addSubview(actions)
+            NSLayoutConstraint.activate([
+                actions.topAnchor.constraint(
+                    equalTo: cell.contentView.topAnchor, constant: 4),
+                actions.bottomAnchor.constraint(
+                    equalTo: cell.contentView.bottomAnchor, constant: -4),
+                actions.trailingAnchor.constraint(
+                    equalTo: cell.contentView.trailingAnchor, constant: -12)
+            ])
+        }
         let card = UIView()
+        card.tag = 98
         card.backgroundColor = UIColor { $0.userInterfaceStyle == .dark
             ? UIColor(white: 1, alpha: 0.14)
             : UIColor(white: 1, alpha: 0.55) }
@@ -416,22 +467,17 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
                 }
             ])
         } else {
-            more.menu = UIMenu(children: [
-                UIAction(title: "存为常用语", image: UIImage(systemName: "star")) { [weak self] _ in
-                    guard let self, !self.phrases.contains(text) else { return }
-                    self.phrases = [text] + self.phrases
-                },
-                UIAction(title: "删除", image: UIImage(systemName: "trash"),
-                         attributes: .destructive) { [weak self] _ in
-                    if let index = ClipboardStore.shared.items
-                        .firstIndex(where: { $0.text == text }) {
-                        ClipboardStore.shared.remove(at: index)
-                    }
-                    self?.reload()
+            more.addAction(UIAction { [weak card] _ in
+                guard let card else { return }
+                let revealed = card.transform.tx != 0
+                UIView.animate(withDuration: 0.25) {
+                    card.transform = revealed
+                        ? .identity
+                        : CGAffineTransform(translationX: -228, y: 0)
                 }
-            ])
+            }, for: .touchUpInside)
         }
-        more.showsMenuAsPrimaryAction = true
+        more.showsMenuAsPrimaryAction = showingPhrases
 
         NSLayoutConstraint.activate([
             card.topAnchor.constraint(equalTo: cell.contentView.topAnchor, constant: 4),
@@ -453,6 +499,11 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
         if isFoldedStack(indexPath) {
             earlierExpanded = true
             tableView.reloadData()
+            return
+        }
+        if let card = tableView.cellForRow(at: indexPath)?
+            .contentView.viewWithTag(98), card.transform.tx != 0 {
+            UIView.animate(withDuration: 0.25) { card.transform = .identity }
             return
         }
         let text = showingPhrases ? phrases[indexPath.row]
