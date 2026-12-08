@@ -5,3 +5,4 @@ artifact.zip
 build/
 Payload/
 *.xcodeproj/
+cloud-dict/
