@@ -459,7 +459,223 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
             : sections[indexPath.section].items[indexPath.row].text
         onPick?(text)
     }
+    // Swipe-left on a card: +常用语 / 选词 / 删除, WeChat style.
+    func tableView(_ tableView: UITableView,
+                   trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath)
+        -> UISwipeActionsConfiguration? {
+        if isFoldedStack(indexPath) { return nil }
+        let text = showingPhrases ? phrases[indexPath.row]
+            : sections[indexPath.section].items[indexPath.row].text
+        let delete = UIContextualAction(style: .destructive, title: nil) {
+            [weak self] _, _, done in
+            guard let self else { done(false); return }
+            if self.showingPhrases {
+                var list = self.phrases
+                list.removeAll { $0 == text }
+                self.phrases = list
+            } else if let index = ClipboardStore.shared.items
+                .firstIndex(where: { $0.text == text }) {
+                ClipboardStore.shared.remove(at: index)
+            }
+            self.reload()
+            done(true)
+        }
+        delete.image = UIImage(systemName: "trash")
+        let pickWords = UIContextualAction(style: .normal, title: "选词") {
+            [weak self] _, _, done in
+            self?.showWordPicker(text)
+            done(true)
+        }
+        pickWords.backgroundColor = .systemGray4
+        var actions = [delete, pickWords]
+        if !showingPhrases {
+            let phrase = UIContextualAction(style: .normal, title: "+ 常用语") {
+                [weak self] _, _, done in
+                guard let self else { done(false); return }
+                if !self.phrases.contains(text) {
+                    self.phrases = [text] + self.phrases
+                }
+                done(true)
+            }
+            phrase.backgroundColor = .systemGray4
+            actions.append(phrase)
+        }
+        let config = UISwipeActionsConfiguration(actions: actions)
+        config.performsFirstActionWithFullSwipe = false
+        return config
+    }
+
+    // 滑动选词: tokens as chips; drag across them, release to insert.
+    private func showWordPicker(_ text: String) {
+        let tokens = Self.tokenize(text)
+        guard !tokens.isEmpty else { return }
+        let overlay = UIView()
+        overlay.backgroundColor = UIColor { $0.userInterfaceStyle == .dark
+            ? UIColor(white: 0.08, alpha: 1) : UIColor(white: 0.96, alpha: 1) }
+        overlay.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(overlay)
+
+        let back = UIButton(type: .system)
+        back.setImage(UIImage(systemName: "chevron.up"), for: .normal)
+        back.tintColor = .label
+        back.backgroundColor = .systemGray5
+        back.layer.cornerRadius = 19
+        back.translatesAutoresizingMaskIntoConstraints = false
+        back.addAction(UIAction { _ in overlay.removeFromSuperview() },
+                       for: .touchUpInside)
+        overlay.addSubview(back)
+
+        let title = UILabel()
+        title.text = "滑动选词"
+        title.font = .systemFont(ofSize: 17, weight: .semibold)
+        title.translatesAutoresizingMaskIntoConstraints = false
+        overlay.addSubview(title)
+
+        let card = UIView()
+        card.backgroundColor = UIColor { $0.userInterfaceStyle == .dark
+            ? UIColor(white: 1, alpha: 0.10) : UIColor(white: 1, alpha: 0.7) }
+        card.layer.cornerRadius = 16
+        card.translatesAutoresizingMaskIntoConstraints = false
+        overlay.addSubview(card)
+
+        let scroll = UIScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(scroll)
+        let chipHost = UIView()
+        scroll.addSubview(chipHost)
+
+        var chips: [UILabel] = []
+        for token in tokens {
+            let chip = UILabel()
+            chip.text = token
+            chip.font = .systemFont(ofSize: 17)
+            chip.textAlignment = .center
+            chip.layer.cornerRadius = 6
+            chip.clipsToBounds = true
+            chipHost.addSubview(chip)
+            chips.append(chip)
+        }
+
+        NSLayoutConstraint.activate([
+            overlay.topAnchor.constraint(equalTo: topAnchor),
+            overlay.bottomAnchor.constraint(equalTo: bottomAnchor),
+            overlay.leadingAnchor.constraint(equalTo: leadingAnchor),
+            overlay.trailingAnchor.constraint(equalTo: trailingAnchor),
+            back.topAnchor.constraint(equalTo: overlay.topAnchor, constant: 6),
+            back.leadingAnchor.constraint(equalTo: overlay.leadingAnchor, constant: 14),
+            back.widthAnchor.constraint(equalToConstant: 38),
+            back.heightAnchor.constraint(equalToConstant: 38),
+            title.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
+            title.centerYAnchor.constraint(equalTo: back.centerYAnchor),
+            card.topAnchor.constraint(equalTo: back.bottomAnchor, constant: 12),
+            card.leadingAnchor.constraint(equalTo: overlay.leadingAnchor, constant: 12),
+            card.trailingAnchor.constraint(equalTo: overlay.trailingAnchor, constant: -12),
+            card.bottomAnchor.constraint(equalTo: overlay.bottomAnchor, constant: -12),
+            scroll.topAnchor.constraint(equalTo: card.topAnchor, constant: 10),
+            scroll.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -10),
+            scroll.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 10),
+            scroll.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -10)
+        ])
+
+        overlay.layoutIfNeeded()
+        // Flow chips left to right, wrapping by measured width.
+        let maxWidth = scroll.bounds.width
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        let chipHeight: CGFloat = 34
+        for chip in chips {
+            let width = ceil((chip.text! as NSString).size(
+                withAttributes: [.font: chip.font!]).width) + 10
+            if x + width > maxWidth, x > 0 {
+                x = 0
+                y += chipHeight + 6
+            }
+            chip.frame = CGRect(x: x, y: y, width: width, height: chipHeight)
+            x += width + 4
+        }
+        chipHost.frame = CGRect(x: 0, y: 0, width: maxWidth,
+                                height: y + chipHeight)
+        scroll.contentSize = chipHost.frame.size
+
+        pickerOverlay = overlay
+        pickerChips = chips
+        pickerTokens = tokens
+        pickerStart = nil
+        pickerEnd = nil
+        let pan = UIPanGestureRecognizer(
+            target: self, action: #selector(wordPickerPan(_:)))
+        overlay.addGestureRecognizer(pan)
+    }
+
+    private var pickerOverlay: UIView?
+    private var pickerChips: [UILabel] = []
+    private var pickerTokens: [String] = []
+    private var pickerStart: Int?
+    private var pickerEnd: Int?
+
+    @objc private func wordPickerPan(_ pan: UIPanGestureRecognizer) {
+        guard let overlay = pickerOverlay else { return }
+        let point = pan.location(in: overlay)
+        func indexAt() -> Int? {
+            pickerChips.firstIndex {
+                $0.convert($0.bounds, to: overlay)
+                    .insetBy(dx: -2, dy: -3).contains(point)
+            }
+        }
+        func highlight() {
+            guard let s = pickerStart, let e = pickerEnd else { return }
+            let range = min(s, e)...max(s, e)
+            for (i, chip) in pickerChips.enumerated() {
+                chip.backgroundColor = range.contains(i)
+                    ? UIColor.systemGreen.withAlphaComponent(0.35) : .clear
+            }
+        }
+        switch pan.state {
+        case .began:
+            pickerStart = indexAt()
+            pickerEnd = pickerStart
+            highlight()
+        case .changed:
+            if let i = indexAt() { pickerEnd = i }
+            highlight()
+        case .ended, .cancelled:
+            if let s = pickerStart, let e = pickerEnd {
+                let picked = pickerTokens[min(s, e)...max(s, e)].joined()
+                overlay.removeFromSuperview()
+                pickerOverlay = nil
+                onPick?(picked)
+            }
+        default:
+            break
+        }
+    }
+
+    private static func tokenize(_ text: String) -> [String] {
+        // Word-boundary tokens that reassemble into the original text.
+        let ns = text as NSString
+        let tokenizer = CFStringTokenizerCreate(
+            nil, text as CFString, CFRange(location: 0, length: ns.length),
+            kCFStringTokenizerUnitWordBoundary, nil)
+        var tokens: [String] = []
+        var last = 0
+        while CFStringTokenizerAdvanceToNextToken(tokenizer) != [] {
+            let range = CFStringTokenizerGetCurrentTokenRange(tokenizer)
+            if range.location > last {
+                tokens.append(ns.substring(
+                    with: NSRange(location: last,
+                                  length: range.location - last)))
+            }
+            tokens.append(ns.substring(
+                with: NSRange(location: range.location, length: range.length)))
+            last = range.location + range.length
+        }
+        if last < ns.length {
+            tokens.append(ns.substring(from: last))
+        }
+        return tokens.filter { !$0.isEmpty }
+    }
 }
+
 
 // MARK: - Calculator (candidate-bar expressions)
 
@@ -641,9 +857,33 @@ final class SettingsPanelView: UIView {
             self?.onHeightChanged?(Double(slider.value))
         }, for: .valueChanged)
 
+        // Bulk import: paste text with one item per line (or separated
+        // by a line of ---), each line becomes a clipboard entry.
+        // Built for migrating a big clipboard from another keyboard:
+        // tap each item into a note there, copy all, import here.
+        let bulkButton = UIButton(type: .system)
+        bulkButton.setTitle("从剪贴板批量导入（每行一条）", for: .normal)
+        bulkButton.titleLabel?.font = .systemFont(ofSize: 14)
+        bulkButton.contentHorizontalAlignment = .left
+        bulkButton.addAction(UIAction { _ in
+            let text = UIPasteboard.general.string ?? ""
+            let separator = text.contains("\n---\n") ? "\n---\n" : "\n"
+            let lines = text.components(separatedBy: separator)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            guard !lines.isEmpty else {
+                bulkButton.setTitle("剪贴板是空的", for: .normal)
+                return
+            }
+            for line in lines.reversed() {
+                ClipboardStore.shared.add(line)
+            }
+            bulkButton.setTitle("已导入 \(lines.count) 条", for: .normal)
+        }, for: .touchUpInside)
+
         let stack = UIStackView(arrangedSubviews: [
             titleRow, slider, heightTitle, heightSlider,
-            llmRow, importButton, dictionaryRow, dictionaryScroll
+            llmRow, importButton, bulkButton, dictionaryRow, dictionaryScroll
         ])
         stack.axis = .vertical
         stack.spacing = 8
