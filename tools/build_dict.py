@@ -71,9 +71,18 @@ def load(name, min_weight):
 
 
 def main():
+    # Default: bundled dictionary. --cloud OUT: larger dictionary hosted
+    # for in-keyboard cloud import (8105 + base>=100 + ext).
+    cloud_out = None
+    if len(sys.argv) > 2 and sys.argv[1] == "--cloud":
+        cloud_out = sys.argv[2]
     entries = {}
-    # 8105 single chars: keep everything; base words: weight >= 1000.
-    for word, syllables, weight in load("8105", 0) + load("base", 1000):
+    if cloud_out:
+        sources = load("8105", 0) + load("base", 100) + load("ext", 0)
+    else:
+        # 8105 single chars: keep everything; base words: weight >= 1000.
+        sources = load("8105", 0) + load("base", 1000)
+    for word, syllables, weight in sources:
         code_sets = [convert(s) for s in syllables]
         if any(not cs for cs in code_sets):
             continue
@@ -87,9 +96,11 @@ def main():
             key = (code, word)
             if key not in entries or entries[key] < score:
                 entries[key] = score
-    if os.path.exists(OUT):
-        os.remove(OUT)
-    db = sqlite3.connect(OUT)
+    out = cloud_out or OUT
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    if os.path.exists(out):
+        os.remove(out)
+    db = sqlite3.connect(out)
     db.execute("CREATE TABLE entries (code TEXT NOT NULL, word TEXT NOT NULL, score INTEGER NOT NULL)")
     db.executemany(
         "INSERT INTO entries VALUES (?, ?, ?)",
@@ -99,7 +110,7 @@ def main():
     db.commit()
     db.execute("VACUUM")
     db.close()
-    print(f"entries={len(entries)} db_bytes={os.path.getsize(OUT)}")
+    print(f"entries={len(entries)} db_bytes={os.path.getsize(out)}")
 
 
 if __name__ == "__main__":
