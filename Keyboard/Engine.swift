@@ -436,7 +436,7 @@ final class Engine {
             result.append(Candidate(text: text, consumed: consumed, score: score))
         }
         func boosted(_ rows: [(String, Int)]) -> [(String, Int)] {
-            rows.map { ($0.0, $0.1 + min(userCounts[$0.0] ?? 0, 50) * 120) }
+            rows.map { ($0.0, $0.1 + min(userCounts[$0.0] ?? 0, 30) * 600) }
                 .sorted { $0.1 > $1.1 }
         }
 
