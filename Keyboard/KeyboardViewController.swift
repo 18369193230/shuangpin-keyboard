@@ -34,6 +34,8 @@ final class KeyboardViewController: UIInputViewController {
     private var markedTextActive = false
     private var pendingTouchDown = false
     private var heightConstraint: NSLayoutConstraint?
+    private var contentTopConstraint: NSLayoutConstraint?
+    private var settingsButton: UIButton?
     private var lastSpaceTapAt: Date?
     private var cursorDragLast: CGPoint = .zero
     private var cursorDragRemainderX: CGFloat = 0
@@ -189,7 +191,13 @@ final class KeyboardViewController: UIInputViewController {
             ClipboardStore.shared.captureIfChanged(hasFullAccess: self.hasFullAccess, force: true)
             self.showPanel(.clipboard)
         }
-        let settings = toolbarButton(systemImage: "gearshape") { [weak self] in self?.showPanel(.settings) }
+        let settings = toolbarButton(systemImage: "gearshape") { [weak self] in
+            guard let self else { return }
+            self.showPanel(self.panel == .settings ? .letters : .settings)
+        }
+        // Settings entry is our own logo in a circle, like WeChat's.
+        settingsButton = settings
+        updateSettingsLogo()
         let spacer = UIView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let dismiss = toolbarButton(systemImage: "chevron.down") { [weak self] in
@@ -447,6 +455,29 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     /// Flat monochrome toolbar icon (SF Symbol), no emoji.
+    private func updateSettingsLogo() {
+        guard let settingsButton else { return }
+        let dark = traitCollection.userInterfaceStyle == .dark
+        if let raw = UIImage(named: dark ? "logo-dark" : "logo-light") {
+            let size = CGSize(width: 38, height: 38)
+            let image = UIGraphicsImageRenderer(size: size).image { _ in
+                raw.draw(in: CGRect(origin: .zero, size: size))
+            }
+            settingsButton.setImage(
+                image.withRenderingMode(.alwaysOriginal), for: .normal)
+            settingsButton.imageView?.contentMode = .scaleAspectFill
+            settingsButton.clipsToBounds = true
+            settingsButton.imageEdgeInsets = .zero
+        }
+    }
+
+    override func traitCollectionDidChange(_ previous: UITraitCollection?) {
+        super.traitCollectionDidChange(previous)
+        if previous?.userInterfaceStyle != traitCollection.userInterfaceStyle {
+            updateSettingsLogo()
+        }
+    }
+
     private func toolbarButton(systemImage: String,
                                action: @escaping () -> Void) -> UIButton {
         let button = UIButton(type: .system)
@@ -454,8 +485,15 @@ final class KeyboardViewController: UIInputViewController {
         button.setImage(UIImage(systemName: systemImage, withConfiguration: config),
                         for: .normal)
         button.tintColor = .label
-        button.widthAnchor.constraint(equalToConstant: 34).isActive = true
-        button.heightAnchor.constraint(equalToConstant: 34).isActive = true
+        // Circular glass buttons, WeChat toolbar style.
+        button.backgroundColor = UIColor { $0.userInterfaceStyle == .dark
+            ? UIColor(white: 1, alpha: 0.14)
+            : UIColor(white: 1, alpha: 0.55) }
+        button.layer.cornerRadius = 19
+        button.layer.borderWidth = 0.5
+        button.layer.borderColor = UIColor(white: 1, alpha: 0.18).cgColor
+        button.widthAnchor.constraint(equalToConstant: 38).isActive = true
+        button.heightAnchor.constraint(equalToConstant: 38).isActive = true
         button.addAction(UIAction { _ in action() }, for: .touchUpInside)
         return button
     }
@@ -594,8 +632,10 @@ final class KeyboardViewController: UIInputViewController {
     private func setupContent() {
         contentView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(contentView)
+        contentTopConstraint = contentView.topAnchor.constraint(
+            equalTo: topBar.bottomAnchor)
         NSLayoutConstraint.activate([
-            contentView.topAnchor.constraint(equalTo: topBar.bottomAnchor),
+            contentTopConstraint!,
             contentView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             contentView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             contentView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
@@ -635,16 +675,20 @@ final class KeyboardViewController: UIInputViewController {
         panel = newPanel
         // Clipboard replaces the whole keyboard, WeChat style: no
         // toolbar above it and no bottom bar below.
-        topBar.isHidden = newPanel == .clipboard
+        let fullPage = newPanel == .clipboard || newPanel == .emoji
+        topBar.isHidden = fullPage
+        // Full-page panels sit at the very top, giving the content the
+        // 46pt the toolbar used to take.
+        contentTopConstraint?.constant = fullPage ? -46 : 0
         contentView.subviews.forEach { $0.removeFromSuperview() }
         let built: UIView
         switch newPanel {
         case .letters: built = buildLetters()
         case .numbers: built = buildNumbers()
         case .symbols: built = makeSymbolPanel()
-        case .emoji: built = buildPanelWithBottomBar(panelView: makeEmojiPanel())
+        case .emoji: built = makeEmojiPanel()
         case .clipboard: built = makeClipboardPanel()
-        case .settings: built = buildPanelWithBottomBar(panelView: makeSettingsPanel())
+        case .settings: built = makeSettingsPanel()
         }
         built.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(built)
@@ -848,8 +892,8 @@ final class KeyboardViewController: UIInputViewController {
         let dx = translation.x - cursorDragLast.x + cursorDragRemainderX
         let dy = translation.y - cursorDragLast.y + cursorDragRemainderY
         cursorDragLast = translation
-        let stepsX = Int(dx / 7)
-        cursorDragRemainderX = dx - CGFloat(stepsX) * 7
+        let stepsX = Int(dx / 14)
+        cursorDragRemainderX = dx - CGFloat(stepsX) * 14
         if stepsX != 0 {
             // Clamp to the text actually around the cursor: overshooting
             // the start can wrap the cursor back to the end in some hosts.
@@ -860,8 +904,8 @@ final class KeyboardViewController: UIInputViewController {
                 textDocumentProxy.adjustTextPosition(byCharacterOffset: clamped)
             }
         }
-        let stepsY = Int(dy / 30)
-        cursorDragRemainderY = dy - CGFloat(stepsY) * 30
+        let stepsY = Int(dy / 45)
+        cursorDragRemainderY = dy - CGFloat(stepsY) * 45
         if stepsY != 0 {
             for _ in 0..<abs(stepsY) {
                 moveCursorOneLine(down: stepsY > 0)
@@ -1086,6 +1130,8 @@ final class KeyboardViewController: UIInputViewController {
 
     private func makeEmojiPanel() -> UIView {
         let panelView = EmojiPanelView()
+        panelView.onBack = { [weak self] in self?.showPanel(.letters) }
+        panelView.onDelete = { [weak self] in _ = self?.deleteStep() }
         panelView.onPick = { [weak self] emoji in
             guard let self else { return }
             self.feedback()
