@@ -196,7 +196,10 @@ final class KeyboardViewController: UIInputViewController {
             self.commitBuffer()
             self.dismissKeyboard()
         }
-        [settings, spacer, emoji, clipboard, dismiss].forEach {
+        let correct = toolbarButton(systemImage: "wand.and.sparkles") {
+            [weak self] in self?.correctTypedText()
+        }
+        [settings, spacer, correct, emoji, clipboard, dismiss].forEach {
             toolbarStack.addArrangedSubview($0)
         }
 
@@ -1554,6 +1557,30 @@ final class KeyboardViewController: UIInputViewController {
         toggleButton?.setTitle(chineseMode ? "双" : "英")
         if panel == .letters || panel == .numbers {
             spaceButton?.setTitle(chineseMode ? "双拼" : "English")
+        }
+    }
+
+    /// AI one-tap correction: send the text before the cursor to
+    /// the configured model and replace it with the fixed version.
+    private func correctTypedText() {
+        feedback()
+        commitBuffer()
+        let config = LLMConfig.load()
+        guard config.enabled,
+              let before = textDocumentProxy.documentContextBeforeInput,
+              !before.isEmpty else { return }
+        let original = String(before.suffix(300))
+        Task { [weak self] in
+            guard let fixed = try? await LLMClient.correct(
+                text: original, config: config),
+                  fixed != original else { return }
+            await MainActor.run {
+                guard let self,
+                      self.textDocumentProxy.documentContextBeforeInput?
+                        .hasSuffix(original) == true else { return }
+                for _ in original { self.textDocumentProxy.deleteBackward() }
+                self.textDocumentProxy.insertText(fixed)
+            }
         }
     }
 
