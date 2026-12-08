@@ -436,7 +436,7 @@ final class Engine {
             result.append(Candidate(text: text, consumed: consumed, score: score))
         }
         func boosted(_ rows: [(String, Int)]) -> [(String, Int)] {
-            rows.map { ($0.0, $0.1 + min(userCounts[$0.0] ?? 0, 30) * 600) }
+            rows.map { ($0.0, $0.1 + userBoost($0.0)) }
                 .sorted { $0.1 > $1.1 }
         }
 
@@ -551,7 +551,7 @@ final class Engine {
         var best: [String: Int] = [:]
         for variant in variants {
             for row in exact(variant, limit: 3) {
-                let score = row.1 - 900
+                let score = row.1 - 2600
                 if best[row.0] == nil || score > best[row.0]! {
                     best[row.0] = score
                 }
@@ -573,7 +573,9 @@ final class Engine {
                 let j = i + length
                 if j > syllables { break }
                 let code = String(chars[(i * 2)..<(j * 2)])
-                guard let best = exact(code, limit: 1).first else { continue }
+                guard let best = exact(code, limit: 8)
+                    .map({ ($0.0, $0.1 + userBoost($0.0)) })
+                    .max(by: { $0.1 < $1.1 }) else { continue }
                 let value = current.0 + best.1 - 9500
                 if dp[j] == nil || value > dp[j]!.0 {
                     dp[j] = (value, current.1 + best.0)
@@ -658,8 +660,24 @@ final class Engine {
         return Array(result.prefix(14))
     }
 
+    /// Personal frequency on top of the imported dictionary:
+    /// recently used words count full, older habits fade.
+    private func userBoost(_ word: String) -> Int {
+        let count = min(userCounts[word] ?? 0, 30)
+        guard count > 0 else { return 0 }
+        let last = (UserDefaults.standard.dictionary(
+            forKey: "user_last_learned") as? [String: Double])?[word] ?? 0
+        let ageDays = (Date().timeIntervalSince1970 - last) / 86400
+        let factor = ageDays < 7 ? 1.0 : (ageDays < 30 ? 0.6 : 0.3)
+        return Int(Double(count * 600) * factor)
+    }
+
     func learn(_ word: String) {
         userCounts[word, default: 0] += 1
+        var lastLearned = (UserDefaults.standard.dictionary(
+            forKey: "user_last_learned") as? [String: Double]) ?? [:]
+        lastLearned[word] = Date().timeIntervalSince1970
+        UserDefaults.standard.set(lastLearned, forKey: "user_last_learned")
         candidateCache.removeAll()
         if let data = try? JSONEncoder().encode(userCounts) {
             try? data.write(to: userCountsURL, options: .atomic)
