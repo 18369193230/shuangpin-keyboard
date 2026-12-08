@@ -427,6 +427,17 @@ final class KeyboardViewController: UIInputViewController {
         key.keyBackground = keyColor
         key.setTitleColor(.label)
         key.onTap = { [weak self] in self?.letterTapped(letter) }
+        key.firesOnTouchDown = true
+        key.onUndoTouchDown = { [weak self] in
+            guard let self else { return }
+            if self.chineseMode, !self.shiftOn, !self.capsLock,
+               self.buffer.last == letter.lowercased().first {
+                self.buffer.removeLast()
+                self.refreshCandidates()
+            } else {
+                self.textDocumentProxy.deleteBackward()
+            }
+        }
         attachCursorDrag(to: key)
         if let alternate {
             key.onAlternate = { [weak self] in
