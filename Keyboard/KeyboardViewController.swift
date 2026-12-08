@@ -21,6 +21,7 @@ final class KeyboardViewController: UIInputViewController {
     /// Large-model next-word suggestions shown after a word is committed.
     private var assocSuggestions: [String] = []
     private var lastCommittedWord = ""
+    private var llmMarkedWords: Set<String> = []
     private var llmTask: Task<Void, Never>?
     private var llmGeneration = 0
     private var deleteRestoreStack: [DeletedUnit] = []
@@ -230,6 +231,19 @@ final class KeyboardViewController: UIInputViewController {
         if buffer.isEmpty, calcCandidates.isEmpty, !assocSuggestions.isEmpty {
             for title in assocSuggestions {
                 let button = candidateButton(title: title)
+                if llmMarkedWords.contains(title) {
+                    // Small sparkle marker for large-model suggestions.
+                    let text = NSMutableAttributedString(
+                        string: title,
+                        attributes: [.font: UIFont.systemFont(ofSize: 20),
+                                     .foregroundColor: UIColor.label])
+                    text.append(NSAttributedString(
+                        string: "✦",
+                        attributes: [.font: UIFont.systemFont(ofSize: 10),
+                                     .foregroundColor: UIColor.systemGreen,
+                                     .baselineOffset: 8]))
+                    button.setAttributedTitle(text, for: .normal)
+                }
                 button.addAction(UIAction { [weak self] _ in
                     guard let self else { return }
                     self.feedback()
@@ -947,6 +961,7 @@ final class KeyboardViewController: UIInputViewController {
     private func showLocalAssociations() {
         guard panel == .letters, chineseMode, buffer.isEmpty,
               !lastCommittedWord.isEmpty else { return }
+        llmMarkedWords = []
         assocSuggestions = Engine.shared.associations(after: lastCommittedWord)
         refreshTopBar()
     }
@@ -955,6 +970,7 @@ final class KeyboardViewController: UIInputViewController {
         llmGeneration += 1
         llmTask?.cancel()
         llmTask = nil
+        llmMarkedWords = []
         if !assocSuggestions.isEmpty {
             assocSuggestions = []
             refreshTopBar()
@@ -983,9 +999,11 @@ final class KeyboardViewController: UIInputViewController {
                       self.buffer.isEmpty, self.panel == .letters,
                       self.textDocumentProxy.documentContextBeforeInput?
                         .hasSuffix(context) == true else { return }
-                for suggestion in suggestions
-                where !self.assocSuggestions.contains(suggestion) {
-                    self.assocSuggestions.append(suggestion)
+                for suggestion in suggestions {
+                    self.llmMarkedWords.insert(suggestion)
+                    if !self.assocSuggestions.contains(suggestion) {
+                        self.assocSuggestions.append(suggestion)
+                    }
                 }
                 self.assocSuggestions = Array(self.assocSuggestions.prefix(16))
                 self.refreshTopBar()
