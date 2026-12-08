@@ -68,6 +68,7 @@ final class KeyboardViewController: UIInputViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = backgroundColor
+        view.isMultipleTouchEnabled = true
         let height = view.heightAnchor.constraint(equalToConstant: 302)
         height.priority = UILayoutPriority(999)
         height.isActive = true
