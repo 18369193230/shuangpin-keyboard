@@ -1,7 +1,7 @@
 import UIKit
 
 final class KeyboardViewController: UIInputViewController {
-    private enum Panel { case letters, numbers, emoji, clipboard, calculator, settings }
+    private enum Panel { case letters, numbers, symbols, emoji, clipboard, calculator, settings }
     private enum DeletedUnit {
         case bufferLetter(Character)
         case text(String)
@@ -17,6 +17,10 @@ final class KeyboardViewController: UIInputViewController {
     private var deleteRestoreStack: [DeletedUnit] = []
     private var clipboardTimer: Timer?
     private var punctuationBarVisible = false
+    private var markedTextActive = false
+    private var cursorDragLast: CGPoint = .zero
+    private var cursorDragRemainderX: CGFloat = 0
+    private var cursorDragRemainderY: CGFloat = 0
     private var hapticIntensity: Double = {
         let defaults = UserDefaults.standard
         return defaults.object(forKey: "haptic_intensity") == nil
@@ -26,7 +30,6 @@ final class KeyboardViewController: UIInputViewController {
     private let topBar = UIView()
     private let toolbarStack = UIStackView()
     private let candidateContainer = UIStackView()
-    private let bufferLabel = UILabel()
     private let candidateScroll = UIScrollView()
     private let candidateStack = UIStackView()
     private let contentView = UIView()
@@ -115,7 +118,11 @@ final class KeyboardViewController: UIInputViewController {
             toolbarStack.trailingAnchor.constraint(equalTo: topBar.trailingAnchor, constant: -16)
         ])
 
-        let globe = toolbarButton("🌐") { [weak self] in self?.advanceToNextInputMode() }
+        let globe = toolbarButton("🌐") { [weak self] in
+            guard let self else { return }
+            self.commitBuffer()
+            self.advanceToNextInputMode()
+        }
         let emoji = toolbarButton("😀") { [weak self] in self?.showPanel(.emoji) }
         let clipboard = toolbarButton("📋") { [weak self] in
             guard let self else { return }
@@ -126,14 +133,15 @@ final class KeyboardViewController: UIInputViewController {
         let settings = toolbarButton("⚙️") { [weak self] in self?.showPanel(.settings) }
         let spacer = UIView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let dismiss = toolbarButton("⌄") { [weak self] in self?.dismissKeyboard() }
+        let dismiss = toolbarButton("⌄") { [weak self] in
+            guard let self else { return }
+            self.commitBuffer()
+            self.dismissKeyboard()
+        }
         [globe, emoji, clipboard, calculator, settings, spacer, dismiss].forEach {
             toolbarStack.addArrangedSubview($0)
         }
 
-        bufferLabel.font = .systemFont(ofSize: 15, weight: .medium)
-        bufferLabel.textColor = .secondaryLabel
-        bufferLabel.setContentHuggingPriority(.required, for: .horizontal)
         candidateStack.axis = .horizontal
         candidateStack.spacing = 2
         candidateStack.alignment = .center
@@ -151,7 +159,6 @@ final class KeyboardViewController: UIInputViewController {
         candidateContainer.spacing = 8
         candidateContainer.alignment = .center
         candidateContainer.translatesAutoresizingMaskIntoConstraints = false
-        candidateContainer.addArrangedSubview(bufferLabel)
         candidateContainer.addArrangedSubview(candidateScroll)
         topBar.addSubview(candidateContainer)
         NSLayoutConstraint.activate([
@@ -176,7 +183,6 @@ final class KeyboardViewController: UIInputViewController {
         candidateContainer.isHidden = !composing && !punctuationBarVisible
         candidateStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         if punctuationBarVisible {
-            bufferLabel.text = nil
             for mark in ["。", "？", "！", "、", "；", "：", "…", "—", "《", "》", "「", "」", "（", "）"] {
                 let button = candidateButton(title: mark)
                 button.addAction(UIAction { [weak self] _ in
@@ -192,14 +198,6 @@ final class KeyboardViewController: UIInputViewController {
             return
         }
         guard composing else { return }
-        var pairs: [String] = []
-        var index = buffer.startIndex
-        while index < buffer.endIndex {
-            let next = buffer.index(index, offsetBy: 2, limitedBy: buffer.endIndex) ?? buffer.endIndex
-            pairs.append(String(buffer[index..<next]))
-            index = next
-        }
-        bufferLabel.text = pairs.joined(separator: "'")
         for (offset, candidate) in candidates.enumerated() {
             let button = candidateButton(title: candidate.text)
             if offset == 0 {
@@ -276,12 +274,14 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func showPanel(_ newPanel: Panel) {
+        if newPanel != .letters { commitBuffer() }
         panel = newPanel
         contentView.subviews.forEach { $0.removeFromSuperview() }
         let built: UIView
         switch newPanel {
         case .letters: built = buildLetters()
         case .numbers: built = buildNumbers()
+        case .symbols: built = makeSymbolPanel()
         case .emoji: built = buildPanelWithBottomBar(panelView: makeEmojiPanel())
         case .clipboard: built = buildPanelWithBottomBar(panelView: makeClipboardPanel())
         case .calculator: built = buildPanelWithBottomBar(panelView: makeCalculatorPanel())
@@ -307,10 +307,10 @@ final class KeyboardViewController: UIInputViewController {
         return stack
     }
 
-    private func verticalStack(_ rows: [UIView]) -> UIStackView {
+    private func verticalStack(_ rows: [UIView], spacing: CGFloat = 10) -> UIStackView {
         let stack = UIStackView(arrangedSubviews: rows)
         stack.axis = .vertical
-        stack.spacing = 10
+        stack.spacing = spacing
         stack.distribution = .fillEqually
         stack.isLayoutMarginsRelativeArrangement = true
         stack.layoutMargins = UIEdgeInsets(top: 4, left: 6, bottom: 6, right: 6)
@@ -383,6 +383,83 @@ final class KeyboardViewController: UIInputViewController {
         return key
     }
 
+    /// Space key: tap selects / inserts space, slide moves the cursor.
+    private func makeSpaceKey(title: String) -> KeyButton {
+        let space = KeyButton(title: title, fontSize: 15)
+        space.keyBackground = keyColor
+        space.setTitleColor(.secondaryLabel)
+        space.onTap = { [weak self] in self?.spaceTapped() }
+        space.onDragBegan = { [weak self] in
+            guard let self else { return }
+            self.commitBuffer()
+            self.cursorDragLast = .zero
+            self.cursorDragRemainderX = 0
+            self.cursorDragRemainderY = 0
+            self.spaceButton?.setTitle("◀ 光标 ▶")
+            self.feedback(scale: 0.6)
+        }
+        space.onDragChanged = { [weak self] translation in
+            self?.cursorDragged(translation)
+        }
+        space.onDragEnded = { [weak self] in
+            guard let self else { return }
+            if self.panel == .letters || self.panel == .numbers {
+                self.updateToggleTitles()
+            } else {
+                self.spaceButton?.setTitle("空格")
+            }
+        }
+        spaceButton = space
+        return space
+    }
+
+    private func cursorDragged(_ translation: CGPoint) {
+        let dx = translation.x - cursorDragLast.x + cursorDragRemainderX
+        let dy = translation.y - cursorDragLast.y + cursorDragRemainderY
+        cursorDragLast = translation
+        let stepsX = Int(dx / 10)
+        cursorDragRemainderX = dx - CGFloat(stepsX) * 10
+        if stepsX != 0 {
+            textDocumentProxy.adjustTextPosition(byCharacterOffset: stepsX)
+            feedback(scale: 0.45)
+        }
+        let stepsY = Int(dy / 30)
+        cursorDragRemainderY = dy - CGFloat(stepsY) * 30
+        if stepsY != 0 {
+            for _ in 0..<abs(stepsY) {
+                moveCursorOneLine(down: stepsY > 0)
+            }
+            feedback(scale: 0.45)
+        }
+    }
+
+    /// Approximate line movement from the visible document context.
+    private func moveCursorOneLine(down: Bool) {
+        let before = textDocumentProxy.documentContextBeforeInput ?? ""
+        let column = before.split(separator: "\n", omittingEmptySubsequences: false)
+            .last?.count ?? 0
+        if down {
+            let after = textDocumentProxy.documentContextAfterInput ?? ""
+            let lines = after.split(separator: "\n", omittingEmptySubsequences: false)
+            guard lines.count > 1 else {
+                textDocumentProxy.adjustTextPosition(byCharacterOffset: after.count)
+                return
+            }
+            let target = min(column, lines[1].count)
+            textDocumentProxy.adjustTextPosition(
+                byCharacterOffset: lines[0].count + 1 + target)
+        } else {
+            let lines = before.split(separator: "\n", omittingEmptySubsequences: false)
+            guard lines.count > 1 else {
+                textDocumentProxy.adjustTextPosition(byCharacterOffset: -column)
+                return
+            }
+            let previousLength = lines[lines.count - 2].count
+            let back = column + 1 + max(0, previousLength - min(column, previousLength))
+            textDocumentProxy.adjustTextPosition(byCharacterOffset: -back)
+        }
+    }
+
     private func buildBottomRow(leftTitle: String, leftAction: @escaping () -> Void) -> UIStackView {
         let left = functionKey(leftTitle) { leftAction() }
         left.widthAnchor.constraint(equalToConstant: 72).isActive = true
@@ -408,11 +485,7 @@ final class KeyboardViewController: UIInputViewController {
             self?.refreshTopBar()
         }
 
-        let space = KeyButton(title: chineseMode ? "双拼" : "English", fontSize: 15)
-        space.keyBackground = keyColor
-        space.setTitleColor(.secondaryLabel)
-        space.onTap = { [weak self] in self?.spaceTapped() }
-        spaceButton = space
+        let space = makeSpaceKey(title: chineseMode ? "双拼" : "English")
 
         let toggle = functionKey(chineseMode ? "双" : "英", fontSize: 16) { [weak self] in
             guard let self else { return }
@@ -482,60 +555,64 @@ final class KeyboardViewController: UIInputViewController {
         return verticalStack([row1, row2, row3, bottom])
     }
 
+    /// Number pad in a nine-grid layout, with a symbol-page key.
     private func buildNumbers() -> UIView {
-        func symbolRow(_ symbols: [String]) -> UIStackView {
-            let row = rowStack(symbols.map { symbol in
-                let key = KeyButton(title: symbol, fontSize: 20)
-                key.keyBackground = keyColor
-                key.setTitleColor(.label)
-                key.onTap = { [weak self] in
-                    guard let self else { return }
-                    self.feedback()
-                    self.commitBuffer()
-                    self.textDocumentProxy.insertText(symbol)
-                }
-                return key
-            })
-            row.distribution = .fillEqually
-            return row
-        }
-        let row1 = symbolRow(Array("1234567890").map { String($0) })
-        let row2 = symbolRow(["-", "/", ":", ";", "(", ")", "¥", "&", "@", "\""])
-        let symbols = ["。", "，", "？", "！", "'", "…", "、", "·"]
-        let row3Keys: [UIView] = symbols.map { symbol in
-            let key = KeyButton(title: symbol, fontSize: 20)
-            key.keyBackground = keyColor
+        func padKey(_ title: String, function: Bool = false,
+                    action: @escaping () -> Void) -> KeyButton {
+            let key = KeyButton(title: title, fontSize: function ? 17 : 24)
+            key.keyBackground = function ? functionKeyColor : keyColor
             key.setTitleColor(.label)
             key.onTap = { [weak self] in
-                guard let self else { return }
-                self.feedback()
-                self.commitBuffer()
-                self.textDocumentProxy.insertText(symbol)
+                self?.feedback()
+                action()
             }
             return key
         }
+        func insertKey(_ text: String) -> KeyButton {
+            padKey(text) { [weak self] in
+                guard let self else { return }
+                self.commitBuffer()
+                self.textDocumentProxy.insertText(text)
+            }
+        }
+        func gridRow(_ digits: [String], right: UIView) -> UIStackView {
+            let keys = digits.map { insertKey($0) }
+            let row = rowStack(keys + [right])
+            if let first = keys.first {
+                keys.dropFirst().forEach {
+                    $0.widthAnchor.constraint(equalTo: first.widthAnchor).isActive = true
+                }
+            }
+            right.widthAnchor.constraint(equalToConstant: 76).isActive = true
+            return row
+        }
         let deleteKey = makeDeleteKey()
-        deleteKey.widthAnchor.constraint(equalToConstant: 52).isActive = true
-        let row3 = rowStack(row3Keys + [deleteKey])
-        if let first = row3Keys.first {
-            row3Keys.dropFirst().forEach {
+        let row1 = gridRow(["1", "2", "3"], right: deleteKey)
+        let row2 = gridRow(["4", "5", "6"], right: insertKey("-"))
+        let row3 = gridRow(["7", "8", "9"], right: insertKey("+"))
+        let symbolKey = padKey("符", function: true) { [weak self] in
+            self?.showPanel(.symbols)
+        }
+        let row4 = rowStack([symbolKey, insertKey("0"), insertKey("."),
+                             insertKey("=")])
+        let row4Keys = Array(row4.arrangedSubviews.dropLast())
+        if let first = row4Keys.first {
+            row4Keys.dropFirst().forEach {
                 $0.widthAnchor.constraint(equalTo: first.widthAnchor).isActive = true
             }
         }
+        row4.arrangedSubviews.last?.widthAnchor
+            .constraint(equalToConstant: 76).isActive = true
         let bottom = buildBottomRow(leftTitle: "双拼") { [weak self] in
             self?.showPanel(.letters)
         }
-        return verticalStack([row1, row2, row3, bottom])
+        return verticalStack([row1, row2, row3, row4, bottom], spacing: 7)
     }
 
     private func buildPanelWithBottomBar(panelView: UIView) -> UIView {
         let back = functionKey("返回") { [weak self] in self?.showPanel(.letters) }
         back.widthAnchor.constraint(equalToConstant: 72).isActive = true
-        let space = KeyButton(title: "空格", fontSize: 15)
-        space.keyBackground = keyColor
-        space.setTitleColor(.secondaryLabel)
-        space.onTap = { [weak self] in self?.spaceTapped() }
-        spaceButton = space
+        let space = makeSpaceKey(title: "空格")
         let deleteKey = makeDeleteKey()
         deleteKey.widthAnchor.constraint(equalToConstant: 72).isActive = true
         let returnKey = functionKey("换行") { [weak self] in self?.returnTapped() }
@@ -619,6 +696,27 @@ final class KeyboardViewController: UIInputViewController {
         return panelView
     }
 
+    private func makeSymbolPanel() -> UIView {
+        let panelView = SymbolPanelView()
+        panelView.onPick = { [weak self] symbol in
+            guard let self else { return }
+            self.feedback()
+            self.commitBuffer()
+            self.textDocumentProxy.insertText(symbol)
+            // Paired brackets: leave the cursor between the pair.
+            let pairs = ["（）", "【】", "《》", "〈〉", "「」", "『』",
+                         "〔〕", "〖〗", "［］", "｛｝", "()", "[]", "{}",
+                         "<>", "\"\"", "''", "“”", "‘’"]
+            if pairs.contains(symbol) {
+                self.textDocumentProxy.adjustTextPosition(byCharacterOffset: -1)
+            }
+        }
+        panelView.onBack = { [weak self] in self?.showPanel(.letters) }
+        panelView.onNumbers = { [weak self] in self?.showPanel(.numbers) }
+        panelView.onDelete = { [weak self] in _ = self?.deleteStep() }
+        return panelView
+    }
+
     private func makeSettingsPanel() -> UIView {
         let panelView = SettingsPanelView(intensity: hapticIntensity, hasFullAccess: hasFullAccess)
         panelView.onIntensityChanged = { [weak self] value in
@@ -683,9 +781,7 @@ final class KeyboardViewController: UIInputViewController {
             if let first = candidates.first {
                 selectCandidate(first)
             } else {
-                textDocumentProxy.insertText(buffer)
-                buffer = ""
-                refreshCandidates()
+                insertRawBuffer()
             }
         } else {
             textDocumentProxy.insertText(" ")
@@ -694,9 +790,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func returnTapped() {
         if !buffer.isEmpty {
-            textDocumentProxy.insertText(buffer)
-            buffer = ""
-            refreshCandidates()
+            insertRawBuffer()
         } else {
             textDocumentProxy.insertText("\n")
         }
@@ -704,11 +798,39 @@ final class KeyboardViewController: UIInputViewController {
 
     private func refreshCandidates() {
         candidates = Engine.shared.candidates(for: buffer)
+        updateMarkedText()
         refreshTopBar()
+    }
+
+    /// Show the composing pinyin in the host text field as full pinyin
+    /// (marked text), e.g. typing nihk displays nihao in the input box.
+    private func updateMarkedText() {
+        if buffer.isEmpty {
+            if markedTextActive {
+                textDocumentProxy.setMarkedText(
+                    "", selectedRange: NSRange(location: 0, length: 0))
+                markedTextActive = false
+            }
+        } else {
+            let display = PinyinDisplay.fullPinyin(for: buffer)
+            textDocumentProxy.setMarkedText(
+                display,
+                selectedRange: NSRange(location: display.utf16.count, length: 0))
+            markedTextActive = true
+        }
+    }
+
+    /// Commit the buffer as displayed full pinyin, replacing marked text.
+    private func insertRawBuffer() {
+        textDocumentProxy.insertText(PinyinDisplay.fullPinyin(for: buffer))
+        markedTextActive = false
+        buffer = ""
+        refreshCandidates()
     }
 
     private func selectCandidate(_ candidate: Candidate) {
         textDocumentProxy.insertText(candidate.text)
+        markedTextActive = false
         Engine.shared.learn(candidate.text)
         buffer = String(buffer.dropFirst(candidate.consumed))
         refreshCandidates()
@@ -720,9 +842,7 @@ final class KeyboardViewController: UIInputViewController {
             if let first = candidates.first {
                 selectCandidate(first)
             } else {
-                textDocumentProxy.insertText(buffer)
-                buffer = ""
-                refreshCandidates()
+                insertRawBuffer()
             }
         }
     }
