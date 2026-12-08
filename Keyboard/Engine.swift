@@ -254,7 +254,7 @@ final class Engine {
     // MARK: - Candidates
 
     func candidates(for buffer: String) -> [Candidate] {
-        guard buffer.count >= 2 else { return [] }
+        guard !buffer.isEmpty else { return [] }
         var result: [Candidate] = []
         var seen = Set<String>()
         func add(_ text: String, _ consumed: Int, _ score: Int) {
@@ -366,6 +366,78 @@ final class Engine {
     }
 
     // MARK: - Learning
+
+
+    // MARK: - Local association (primary; LLM only supplements)
+
+    private var bigrams: [String: [String: Int]] {
+        get {
+            (UserDefaults.standard.dictionary(forKey: "bigram_counts")
+                as? [String: [String: Int]]) ?? [:]
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "bigram_counts") }
+    }
+
+    func learnBigram(previous: String, next: String) {
+        guard !previous.isEmpty, !next.isEmpty, previous != next else { return }
+        var all = bigrams
+        var row = all[previous] ?? [:]
+        row[next, default: 0] += 1
+        if row.count > 40 {
+            row = Dictionary(uniqueKeysWithValues:
+                row.sorted { $0.value > $1.value }.prefix(40).map { ($0.key, $0.value) })
+        }
+        all[previous] = row
+        if all.count > 2000 {
+            all = Dictionary(uniqueKeysWithValues:
+                all.sorted { ($0.value.values.max() ?? 0) > ($1.value.values.max() ?? 0) }
+                    .prefix(2000).map { ($0.key, $0.value) })
+        }
+        bigrams = all
+    }
+
+    /// Instant next-word suggestions after `word` is committed:
+    /// learned user bigrams first, then dictionary collocations
+    /// (entries starting with the word, remainder suggested),
+    /// then common function words as filler.
+    func associations(after word: String) -> [String] {
+        var result: [String] = []
+        func add(_ text: String) {
+            let t = text.trimmingCharacters(in: .whitespaces)
+            if !t.isEmpty, t != word, !result.contains(t) { result.append(t) }
+        }
+        if let row = bigrams[word] {
+            for (next, _) in row.sorted(by: { $0.value > $1.value }) { add(next) }
+        }
+        if !word.isEmpty, let db {
+            var stmt: OpaquePointer?
+            let sql = """
+                SELECT word, score FROM entries
+                WHERE word >= ? AND word < ? AND word != ?
+                ORDER BY score DESC LIMIT 60
+                """
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                defer { sqlite3_finalize(stmt) }
+                let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+                sqlite3_bind_text(stmt, 1, word, -1, transient)
+                sqlite3_bind_text(stmt, 2, word + "\u{10FFFF}", -1, transient)
+                sqlite3_bind_text(stmt, 3, word, -1, transient)
+                while sqlite3_step(stmt) == SQLITE_ROW, result.count < 14 {
+                    if let cText = sqlite3_column_text(stmt, 0) {
+                        let entry = String(cString: cText)
+                        if entry.hasPrefix(word) {
+                            add(String(entry.dropFirst(word.count)))
+                        }
+                    }
+                }
+            }
+        }
+        for filler in ["的", "了", "是", "在", "和", "就", "也", "都", "不", "有"] {
+            if result.count >= 10 { break }
+            add(filler)
+        }
+        return Array(result.prefix(14))
+    }
 
     func learn(_ word: String) {
         userCounts[word, default: 0] += 1
