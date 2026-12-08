@@ -260,7 +260,7 @@ final class KeyboardViewController: UIInputViewController {
         expandOverlay.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(expandOverlay)
         NSLayoutConstraint.activate([
-            expandOverlay.topAnchor.constraint(equalTo: topBar.bottomAnchor),
+            expandOverlay.topAnchor.constraint(equalTo: topBar.topAnchor),
             expandOverlay.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             expandOverlay.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             expandOverlay.trailingAnchor.constraint(equalTo: view.trailingAnchor)
@@ -293,7 +293,7 @@ final class KeyboardViewController: UIInputViewController {
             expandCodeLabel.topAnchor.constraint(
                 equalTo: expandOverlay.topAnchor, constant: 10),
             expandSegment.centerXAnchor.constraint(
-                equalTo: expandOverlay.centerXAnchor),
+                equalTo: expandOverlay.centerXAnchor, constant: -46),
             expandSegment.topAnchor.constraint(
                 equalTo: expandOverlay.topAnchor, constant: 6),
             expandSegment.widthAnchor.constraint(equalToConstant: 180),
@@ -365,6 +365,7 @@ final class KeyboardViewController: UIInputViewController {
             for: .normal)
         guard show else { return }
         view.bringSubviewToFront(expandOverlay)
+        view.bringSubviewToFront(topBar)
         // Header like WeChat: code on the left (ni'hk), 词频/单字 tabs.
         var pairs: [String] = []
         var rest = buffer
