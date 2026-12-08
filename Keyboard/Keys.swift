@@ -18,6 +18,7 @@ final class KeyButton: UIControl {
     /// Undo a touch-down firing when the gesture turns into an
     /// alternate swipe, long press, or cursor drag instead.
     var onUndoTouchDown: (() -> Void)?
+    var onTouchUp: (() -> Void)?
 
     var keyBackground: UIColor = .white {
         didSet { if !isHighlightedKey { backgroundColor = keyBackground } }
@@ -246,6 +247,7 @@ final class KeyButton: UIControl {
             }
         }
         dragArmed = false
+        onTouchUp?()
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
