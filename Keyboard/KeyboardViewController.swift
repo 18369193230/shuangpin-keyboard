@@ -1087,14 +1087,10 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func checkPendingPaste() {
-        // Without Full Access nothing is read and the count is left
-        // alone, so enabling access later still offers what was copied.
-        guard hasFullAccess else { return }
         let count = UIPasteboard.general.changeCount
         guard count != lastPasteboardCount else { return }
         lastPasteboardCount = count
-        // hasStrings does not read the content; only then read it.
-        guard UIPasteboard.general.hasStrings,
+        guard hasFullAccess,
               let text = UIPasteboard.general.string,
               !text.isEmpty else { return }
         pendingPaste = text

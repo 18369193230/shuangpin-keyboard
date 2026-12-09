@@ -204,4 +204,3 @@ private struct HomeView: View {
         }
     }
 }
-

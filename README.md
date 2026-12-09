@@ -19,8 +19,7 @@
 
 安装包不带词库。词库放在云端（https://jtcdm.xyz/shuangpin/manifest.json
 目录 + SQLite 文件），键盘设置（齿轮）里一键导入，可维护多个词库、
-服务端更新后重新导入即可，不用更新 App。
-App Group 可用时词库存在共享容器，否则（侧载重签常见）存在键盘自己的沙盒。词库来自雾凇拼音 rime-ice
+服务端更新后重新导入即可，不用更新 App。词库来自雾凇拼音 rime-ice
 （GPL-3.0），由 tools/build_dict.py --cloud 转成自然码双拼编码。
 
 工程由 XcodeGen 生成（project.yml），版本号只在 project.yml 顶层 settings

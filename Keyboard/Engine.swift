@@ -67,10 +67,8 @@ final class Engine {
     private var userPhrases: [String: [String: Int]] = [:]
     private let userCountsURL: URL
     private let userPhrasesURL: URL
-    /// This process's own Documents/dicts (legacy / no App Group).
+    /// The keyboard's own Documents/dicts.
     private let dictsURL: URL
-    /// App Group dicts folder when the group is really usable.
-    private let groupDictsURL: URL?
     private var openedDictionaryStamp: String?
     private var indexBuildAttempted = Set<String>()
     private static let indexQueue =
@@ -81,7 +79,7 @@ final class Engine {
     var hasDictionary: Bool { db != nil }
 
     var activeDictionaryID: String? {
-        SharedStore.object(forKey: "active_dict_id") as? String
+        UserDefaults.standard.string(forKey: "active_dict_id")
     }
 
     private init() {
@@ -89,8 +87,6 @@ final class Engine {
         userCountsURL = docs.appendingPathComponent("user_counts.json")
         userPhrasesURL = docs.appendingPathComponent("user_phrases.json")
         dictsURL = docs.appendingPathComponent("dicts", isDirectory: true)
-        groupDictsURL = SharedStore.groupContainerURL?
-            .appendingPathComponent("dicts", isDirectory: true)
         if let data = try? Data(contentsOf: userCountsURL),
            let decoded = try? JSONDecoder().decode([String: Int].self, from: data) {
             userCounts = decoded
@@ -111,31 +107,18 @@ final class Engine {
 
     // MARK: - Cloud dictionary import
 
-    /// Where an imported dictionary lives: found in the App Group
-    /// container (imported by the app or a group-enabled keyboard) or
-    /// in this process's Documents; new imports go to the group when
-    /// it is usable so the container app can import for the keyboard.
     private func dictionaryURL(id: String) -> URL {
-        let name = "\(id).db"
-        if let group = groupDictsURL {
-            let url = group.appendingPathComponent(name)
-            if FileManager.default.fileExists(atPath: url.path) { return url }
-        }
-        let local = dictsURL.appendingPathComponent(name)
-        if FileManager.default.fileExists(atPath: local.path) { return local }
-        return writableDictsURL.appendingPathComponent(name)
+        dictsURL.appendingPathComponent("\(id).db")
     }
 
-    private var writableDictsURL: URL { groupDictsURL ?? dictsURL }
-
     private static var importedVersions: [String: String]? {
-        SharedStore.object(forKey: "dict_versions") as? [String: String]
+        UserDefaults.standard.dictionary(forKey: "dict_versions") as? [String: String]
     }
 
     private static func setImportedVersion(_ version: String, for id: String) {
         var versions = importedVersions ?? [:]
         versions[id] = version
-        SharedStore.set(versions, forKey: "dict_versions")
+        UserDefaults.standard.set(versions, forKey: "dict_versions")
     }
 
     func importedVersion(id: String) -> String? {
@@ -172,7 +155,7 @@ final class Engine {
         }
         db = handle
         openedDictionaryStamp = Self.stamp(id: id, path: path)
-        SharedStore.set(id, forKey: "active_dict_id")
+        UserDefaults.standard.set(id, forKey: "active_dict_id")
         if !Self.hasWordIndexes(handle), !indexBuildAttempted.contains(path) {
             indexBuildAttempted.insert(path)
             Self.indexQueue.async { [weak self] in
@@ -352,21 +335,13 @@ final class Engine {
             }
             do {
                 try FileManager.default.createDirectory(
-                    at: self.writableDictsURL, withIntermediateDirectories: true)
-                let destination = self.writableDictsURL
+                    at: self.dictsURL, withIntermediateDirectories: true)
+                let destination = self.dictsURL
                     .appendingPathComponent("\(dictionary.id).db")
                 if FileManager.default.fileExists(atPath: destination.path) {
                     try FileManager.default.removeItem(at: destination)
                 }
                 try FileManager.default.moveItem(at: tempURL, to: destination)
-                // Imported into the group: drop the old private copy so
-                // lookups do not keep finding a stale duplicate.
-                let legacy = self.dictsURL
-                    .appendingPathComponent("\(dictionary.id).db")
-                if legacy != destination,
-                   FileManager.default.fileExists(atPath: legacy.path) {
-                    try? FileManager.default.removeItem(at: legacy)
-                }
                 // Indexes now, on this background thread.
                 Self.ensureWordIndex(atPath: destination.path)
             } catch {
