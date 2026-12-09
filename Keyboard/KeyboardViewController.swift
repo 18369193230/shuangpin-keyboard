@@ -84,54 +84,16 @@ private final class CandidateButton: UIButton {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
-/// Expand-candidates zone: the chevron image is small (15pt), but
-/// the whole 96pt x full-top-bar-height area around it must be
-/// tappable. Do NOT rely on UIButton's .touchDown action plus a
-/// point(inside:) extension for this: on device only taps landing
-/// on the chevron itself expanded, and the 48pt leftward hit-test
-/// extension overlapped candidateScroll, which won those touches.
-/// Instead the zone handles touches explicitly: hit testing is
-/// exactly its bounds (no leftward extension) and touchesBegan
-/// fires the handler for any touch inside those bounds, so the
-/// entire area -- not just the chevron image -- expands.
-private final class ExpandButton: UIButton {
-    var onTouchDown: (() -> Void)?
-    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-        bounds.contains(point)
-    }
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        // Fire once per touch-down anywhere in the zone; do not call
-        // super, so UIButton's own tracking/highlight cannot swallow
-        // or narrow the touch to the image.
-        onTouchDown?()
-    }
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {}
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {}
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {}
-}
-
-/// Expand zone marker: transparent 56x46 block at the keyboard's
-/// top-right (WeChat width, user-set). It no longer handles touches
-/// itself: relying on this view winning hit-testing kept failing on
-/// device (any covering view / stale layering stole the tap, only
-/// the chevron itself seemed tappable). Instead a gesture
-/// recognizer on the ROOT view fires for any touch-down inside
-/// this frame (delegate filters by rect + visibility), so hit-test
-/// order cannot defeat the zone. Hidden whenever candidates <= 6.
-private final class ExpandTouchOverlay: UIView {}
-
-/// The real touch target of the expand zone. It is a child of
-/// TopBarView and TopBarView.hitTest hands it every touch inside
-/// its frame, so z-order, the candidate scroll view, the chevron
-/// button and constraint state cannot steal the tap. It reacts on
-/// touch-down and deliberately does not call super, so the touch
-/// is consumed here (no responder-chain forwarding).
+/// The single touch target of the expand-candidates zone (right
+/// 56pt of the top bar, full bar height). TopBarView.hitTest routes
+/// every touch inside that rect here, so z-order, the candidate
+/// strip, the chevron image and constraint state cannot steal it.
+/// Fires on touch-down and consumes the touch (no super calls).
 private final class ExpandZoneView: UIView {
     var onTouchDown: (() -> Void)?
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .clear
-        isUserInteractionEnabled = true
         isExclusiveTouch = false
         isMultipleTouchEnabled = true
     }
@@ -144,30 +106,24 @@ private final class ExpandZoneView: UIView {
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {}
 }
 
-/// Top bar that routes any touch inside the visible expand zone to
-/// the zone view BEFORE normal subview hit-testing runs. Pure
-/// geometry: deterministic regardless of subview order.
+/// Top bar that routes any touch inside the visible expand rect to
+/// the zone view BEFORE normal subview hit-testing. The rect comes
+/// from the bar's own bounds, never from the zone's frame (which is
+/// .zero until Auto Layout runs, e.g. right after a panel switch).
 private final class TopBarView: UIView {
-    weak var expandZone: UIView?
+    static let expandZoneWidth: CGFloat = 56
+    weak var expandZone: ExpandZoneView?
+    var expandZoneRect: CGRect {
+        CGRect(x: bounds.maxX - Self.expandZoneWidth, y: bounds.minY,
+               width: Self.expandZoneWidth, height: bounds.height)
+    }
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         if !isHidden, alpha > 0.01, isUserInteractionEnabled,
            let zone = expandZone, !zone.isHidden,
-           zone.frame.contains(point) {
+           expandZoneRect.contains(point) {
             return zone
         }
         return super.hitTest(point, with: event)
-    }
-}
-
-/// Fires on touch-down, not touch-up: expand must feel instant.
-private final class TouchDownGestureRecognizer: UIGestureRecognizer {
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-        state = .recognized
-    }
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {}
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {}
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
-        state = .cancelled
     }
 }
 
@@ -203,9 +159,6 @@ final class KeyboardViewController: UIInputViewController {
     private var llmMarkedWords: Set<String> = []
     private var llmTask: Task<Void, Never>?
     private var sentenceTask: Task<Void, Never>?
-    private var expandDragDistance: CGFloat = 0
-    private var expandPan: UIPanGestureRecognizer?
-    private var expandTapRecognizer: TouchDownGestureRecognizer?
     private var llmGeneration = 0
     private var llmCache: [String: [String]] = [:]
     private var llmSentenceCache: [String: String] = [:]
@@ -243,14 +196,12 @@ final class KeyboardViewController: UIInputViewController {
 
     private let topBar = TopBarView()
     private let expandZone = ExpandZoneView()
-    private var lastExpandZoneTapAt: TimeInterval = 0
     private let toolbarStack = UIStackView()
     private let candidateContainer = UIView()
     private let numberPunctuationStack = UIStackView()
     private var emojiReturnPanel: Panel = .letters
     private let candidateScroll = UIScrollView()
-    private let expandButton = ExpandButton(type: .system)
-    private let expandTouchOverlay = ExpandTouchOverlay()
+    private let expandButton = UIButton(type: .system)
     private let clearAssocButton = UIButton(type: .system)
     private let expandOverlay = UIView()
     private let expandScroll = UIScrollView()
@@ -397,8 +348,10 @@ final class KeyboardViewController: UIInputViewController {
         view.addSubview(topBar)
         NSLayoutConstraint.activate([
             topBar.topAnchor.constraint(equalTo: view.topAnchor),
-            topBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            topBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            topBar.leadingAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.leadingAnchor),
+            topBar.trailingAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.trailingAnchor),
             topBar.heightAnchor.constraint(equalToConstant: 46)
         ])
 
@@ -468,7 +421,7 @@ final class KeyboardViewController: UIInputViewController {
         // Manual constraints, no UIStackView: stack distribution
         // against a scroll view's intrinsic size left the strip
         // frame ambiguous. Scroll fills everything left of the
-        // 96pt expand button; no blank gap on the right.
+        // 56pt expand chevron; no blank gap on the right.
         candidateContainer.translatesAutoresizingMaskIntoConstraints = false
         candidateScroll.translatesAutoresizingMaskIntoConstraints = false
         expandButton.translatesAutoresizingMaskIntoConstraints = false
@@ -483,10 +436,8 @@ final class KeyboardViewController: UIInputViewController {
         expandButton.tintColor = .secondaryLabel
         expandButton.contentHorizontalAlignment = .center
         expandButton.contentEdgeInsets = .zero
-        // Chevron is display-only (15pt, unchanged): touch handling
-        // lives on expandTouchOverlay below, a transparent block
-        // pinned to the top bar itself, so the tappable area cannot
-        // shrink with the strip's constraint state.
+        // Chevron is display-only (15pt): touches in the right 56pt
+        // of the top bar go to expandZone via TopBarView.hitTest.
         expandButton.isUserInteractionEnabled = false
         let clearConfig = UIImage.SymbolConfiguration(pointSize: 12, weight: .regular)
         clearAssocButton.setImage(
@@ -541,44 +492,6 @@ final class KeyboardViewController: UIInputViewController {
             clearAssocButton.widthAnchor.constraint(equalToConstant: 48)
         ])
 
-        // Transparent expand zone marker: right 56pt of the top
-        // bar, full height, above the candidate strip. Its frame
-        // depends only on topBar, never on strip trailing
-        // constraints. Starts hidden; refreshExpandOverlay shows it
-        // only when candidates > 6.
-        expandTouchOverlay.backgroundColor = .clear
-        expandTouchOverlay.isHidden = true
-        // Marker only: if it were interactive it would sit above
-        // topBar and win hit-testing, bypassing TopBarView.hitTest.
-        expandTouchOverlay.isUserInteractionEnabled = false
-        expandTouchOverlay.isExclusiveTouch = false
-        expandTouchOverlay.isMultipleTouchEnabled = true
-        expandTouchOverlay.translatesAutoresizingMaskIntoConstraints = false
-        // Root-view recognizer, delegate-filtered to the expand
-        // rect: receives the touch no matter which subview wins
-        // hit-testing there. cancelsTouchesInView so a candidate
-        // button underneath cannot also commit on touch-up.
-        let expandTap = TouchDownGestureRecognizer(
-            target: self, action: #selector(expandZoneTapped))
-        expandTap.cancelsTouchesInView = true
-        expandTap.delaysTouchesBegan = false
-        expandTap.delaysTouchesEnded = false
-        expandTap.delegate = self
-        expandTapRecognizer = expandTap
-        view.addGestureRecognizer(expandTap)
-        // View-level, not topBar subview: topBar subview order /
-        // hidden state kept defeating this zone on device. Pinned
-        // to the keyboard view's top-right 56x46, brought to front
-        // on every refresh while visible.
-        view.addSubview(expandTouchOverlay)
-        NSLayoutConstraint.activate([
-            expandTouchOverlay.topAnchor.constraint(
-                equalTo: view.topAnchor),
-            expandTouchOverlay.heightAnchor.constraint(equalToConstant: 46),
-            expandTouchOverlay.trailingAnchor.constraint(
-                equalTo: view.trailingAnchor),
-            expandTouchOverlay.widthAnchor.constraint(equalToConstant: 56)
-        ])
         // Real touch target: right 56pt, full 46pt bar height, inside
         // topBar; TopBarView.hitTest routes touches here first.
         expandZone.translatesAutoresizingMaskIntoConstraints = false
@@ -590,7 +503,8 @@ final class KeyboardViewController: UIInputViewController {
             expandZone.topAnchor.constraint(equalTo: topBar.topAnchor),
             expandZone.bottomAnchor.constraint(equalTo: topBar.bottomAnchor),
             expandZone.trailingAnchor.constraint(equalTo: topBar.trailingAnchor),
-            expandZone.widthAnchor.constraint(equalToConstant: 56)
+            expandZone.widthAnchor.constraint(
+                equalToConstant: TopBarView.expandZoneWidth)
         ])
 
         // WeChat number-pad punctuation bar: replaces the toolbar
@@ -683,10 +597,13 @@ final class KeyboardViewController: UIInputViewController {
         collapse.setImage(UIImage(systemName: "chevron.up"), for: .normal)
         collapse.tintColor = .secondaryLabel
         collapse.translatesAutoresizingMaskIntoConstraints = false
+        // Touch-down, mirroring the expand zone: expand and collapse
+        // feel identical and neither waits for touch-up.
         collapse.addAction(UIAction { [weak self] _ in
+            self?.feedback()
             self?.candidateExpanded = false
             self?.refreshTopBar()
-        }, for: .touchUpInside)
+        }, for: .touchDown)
         expandOverlay.addSubview(collapse)
         NSLayoutConstraint.activate([
             collapse.trailingAnchor.constraint(
@@ -744,7 +661,6 @@ final class KeyboardViewController: UIInputViewController {
                 equalTo: expandOverlay.bottomAnchor),
             expandSidebar.widthAnchor.constraint(equalToConstant: 64)
         ])
-        expandScroll.delegate = self
         expandScroll.showsVerticalScrollIndicator = true
         expandScroll.canCancelContentTouches = true
         expandScroll.delaysContentTouches = true
@@ -780,22 +696,20 @@ final class KeyboardViewController: UIInputViewController {
 
 
 
-    /// Expand/collapse from the root recognizer. The chevron was
-    /// visible when the finger landed, so that tap is intent:
-    /// flush deferred candidates for the grid, but do NOT re-check
-    /// count > 6 afterwards -- the old guard swallowed the tap
-    /// whenever the flush recomputed to <= 6 (stale chevron),
-    /// which read as "expand zone hard to tap".
-    @objc private func expandZoneTapped() {
-        guard !buffer.isEmpty else { return }
-        // Two paths reach here (ExpandZoneView via TopBarView.hitTest,
-        // and the root recognizer as fallback); never toggle twice
-        // for one physical tap.
-        let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastExpandZoneTapAt > 0.25 else { return }
+    /// Expand/collapse, from ExpandZoneView (the only touch path).
+    /// Never fails silently: a tap that cannot expand says why.
+    private func expandZoneTapped() {
         flushCandidateRefresh()
-        guard !buffer.isEmpty, !candidates.isEmpty else { return }
-        lastExpandZoneTapAt = now
+        guard !buffer.isEmpty else {
+            refreshTopBar()
+            flash("没有正在输入的拼音")
+            return
+        }
+        guard !candidates.isEmpty else {
+            refreshTopBar()
+            flash("暂无候选")
+            return
+        }
         feedback()
         candidateExpanded.toggle()
         expandFilterConsumed = 0
@@ -818,25 +732,16 @@ final class KeyboardViewController: UIInputViewController {
         if candidateScroll.isUserInteractionEnabled == show {
             candidateScroll.isUserInteractionEnabled = !show
         }
-        let expandHidden = buffer.isEmpty || candidates.count <= 6
+        // Chevron + zone show whenever something is composing and
+        // there are candidates. (Was candidates.count > 6: the count
+        // flapping 6<->7 per keystroke made the zone vanish under the
+        // finger and read as "the arrow does not respond".)
+        let expandHidden = buffer.isEmpty || candidates.isEmpty
         if expandButton.isHidden != expandHidden {
             expandButton.isHidden = expandHidden
         }
-        // Touch overlay mirrors chevron visibility: candidates <= 6
-        // (or no composition) means hidden, so it intercepts
-        // nothing; when shown it is brought to the very front of
-        // the top bar, above strip/toolbar/punctuation bar.
-        if expandTouchOverlay.isHidden != expandHidden {
-            expandTouchOverlay.isHidden = expandHidden
-        }
         if expandZone.isHidden != expandHidden {
             expandZone.isHidden = expandHidden
-        }
-        if !expandHidden, topBar.subviews.last !== expandZone {
-            topBar.bringSubviewToFront(expandZone)
-        }
-        if !expandHidden, view.subviews.last !== expandTouchOverlay {
-            view.bringSubviewToFront(expandTouchOverlay)
         }
         let clearHidden = !(buffer.isEmpty && calcCandidates.isEmpty
                             && (!assocSuggestions.isEmpty
@@ -845,11 +750,11 @@ final class KeyboardViewController: UIInputViewController {
             clearAssocButton.isHidden = clearHidden
         }
         // Strip fills all width left of the visible right button
-        // (expand 96pt, or clear 48pt, or the edge when neither).
+        // (expand 56pt, or clear 48pt, or the edge when neither).
         // Deactivate the old trailing constraint BEFORE activating
         // the new one: activating first creates a transient
         // unsatisfiable set and Auto Layout may break the expand
-        // button's 96pt width instead (zone shrank to the chevron,
+        // button's 56pt width instead (zone shrank to the chevron,
         // "first time big, then small"). All required priority --
         // 999 trailing constraints (1.0.35) left the scroll width
         // ambiguous and typing froze.
@@ -892,9 +797,7 @@ final class KeyboardViewController: UIInputViewController {
         if topBar.isHidden != topHidden { topBar.isHidden = topHidden }
         leavesView.setPaused(show)
         // Expanded grid must be frontmost on EVERY refresh, not
-        // only when the signature changes: the expand marker was
-        // brought to front above, and leaving it over the collapse
-        // button made layering depend on refresh history.
+        // only when the signature changes.
         if show { view.bringSubviewToFront(expandOverlay) }
         guard show else { expandSignature = ""; return }
         // Rebuilding the whole grid on every keystroke was a major
@@ -1014,8 +917,7 @@ final class KeyboardViewController: UIInputViewController {
                 button.setTitleColor(UIColor.systemGreen, for: .normal)
             }
             button.addAction(UIAction { [weak self] _ in
-                guard let self, self.expandDragDistance < 10
-                else { return }
+                guard let self else { return }
                 self.feedback()
                 self.selectCandidate(candidate)
             }, for: .touchUpInside)
@@ -1114,8 +1016,6 @@ final class KeyboardViewController: UIInputViewController {
     private func refreshTopBar() {
         if buffer.isEmpty { candidateExpanded = false }
         refreshExpandOverlay()
-        // Expanded grid covers the strip; don't rebuild hidden buttons.
-        if candidateExpanded, !buffer.isEmpty, !candidates.isEmpty { return }
         let composing = !buffer.isEmpty || !calcCandidates.isEmpty
             || !assocSuggestions.isEmpty || pendingPaste != nil
         let toolbarHidden = composing || punctuationBarVisible
@@ -1132,6 +1032,9 @@ final class KeyboardViewController: UIInputViewController {
         if candidateContainer.isHidden != containerHidden {
             candidateContainer.isHidden = containerHidden
         }
+        // Expanded grid covers the strip; keep the bar state above in
+        // sync but don't rebuild the hidden strip buttons.
+        if candidateExpanded, !buffer.isEmpty, !candidates.isEmpty { return }
         if punctuationBarVisible {
             let marks = ["。", "？", "！", "、", "；", "：", "…", "—",
                          "《", "》", "「", "」", "（", "）"]
@@ -1436,11 +1339,6 @@ final class KeyboardViewController: UIInputViewController {
         return button
     }
 
-    @objc private func calcCandidateTapped(_ sender: UIButton) {
-        guard calcCandidates.indices.contains(sender.tag) else { return }
-        feedback()
-        selectCalcCandidate(calcCandidates[sender.tag])
-    }
 
     /// Replace the typed expression in the text field with the candidate.
     private func selectCalcCandidate(_ title: String) {
@@ -1450,11 +1348,6 @@ final class KeyboardViewController: UIInputViewController {
         refreshTopBar()
     }
 
-    @objc private func candidateTapped(_ sender: UIButton) {
-        guard candidates.indices.contains(sender.tag) else { return }
-        feedback()
-        selectCandidate(candidates[sender.tag])
-    }
 
     // MARK: - Content / panels
 
@@ -1466,8 +1359,10 @@ final class KeyboardViewController: UIInputViewController {
         NSLayoutConstraint.activate([
             contentTopConstraint!,
             contentView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            contentView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            contentView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+            contentView.leadingAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.leadingAnchor),
+            contentView.trailingAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.trailingAnchor)
         ])
     }
 
@@ -1840,7 +1735,6 @@ final class KeyboardViewController: UIInputViewController {
 
     private func cursorDragged(_ translation: CGPoint) {
         let dx = translation.x - cursorDragLast.x + cursorDragRemainderX
-        let dy = translation.y - cursorDragLast.y + cursorDragRemainderY
         cursorDragLast = translation
         let stepsX = Int(dx / 14)
         cursorDragRemainderX = dx - CGFloat(stepsX) * 14
@@ -1854,42 +1748,7 @@ final class KeyboardViewController: UIInputViewController {
                 textDocumentProxy.adjustTextPosition(byCharacterOffset: clamped)
             }
         }
-        // Vertical line jumps only on clearly vertical drags, so a
-        // diagonal horizontal slide does not throw the cursor lines away.
-        let stepsY = 0 // vertical line jumps disabled: cursor only moves horizontally
-        cursorDragRemainderY = stepsY == 0 ? 0 : dy - CGFloat(stepsY) * 45
-        if stepsY != 0 {
-            for _ in 0..<abs(stepsY) {
-                moveCursorOneLine(down: stepsY > 0)
-            }
-        }
-    }
-
-    /// Approximate line movement from the visible document context.
-    private func moveCursorOneLine(down: Bool) {
-        let before = textDocumentProxy.documentContextBeforeInput ?? ""
-        let column = before.split(separator: "\n", omittingEmptySubsequences: false)
-            .last?.count ?? 0
-        if down {
-            let after = textDocumentProxy.documentContextAfterInput ?? ""
-            let lines = after.split(separator: "\n", omittingEmptySubsequences: false)
-            guard lines.count > 1 else {
-                textDocumentProxy.adjustTextPosition(byCharacterOffset: after.count)
-                return
-            }
-            let target = min(column, lines[1].count)
-            textDocumentProxy.adjustTextPosition(
-                byCharacterOffset: lines[0].count + 1 + target)
-        } else {
-            let lines = before.split(separator: "\n", omittingEmptySubsequences: false)
-            guard lines.count > 1 else {
-                textDocumentProxy.adjustTextPosition(byCharacterOffset: -column)
-                return
-            }
-            let previousLength = lines[lines.count - 2].count
-            let back = column + 1 + max(0, previousLength - min(column, previousLength))
-            textDocumentProxy.adjustTextPosition(byCharacterOffset: -back)
-        }
+        cursorDragRemainderY = 0
     }
 
     private func buildBottomRow(leftTitle: String, leftAction: @escaping () -> Void) -> UIStackView {
@@ -2839,10 +2698,7 @@ extension KeyboardViewController: UIGestureRecognizerDelegate {
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
     ) -> Bool {
-        // Expand tap wins outright; strip/gap pans must not also
-        // run for a touch that expanded the grid.
-        gestureRecognizer !== expandTapRecognizer
-            && other !== expandTapRecognizer
+        true
     }
 
     /// The gap pan must never see touches that land on keys: a pan
@@ -2853,16 +2709,6 @@ extension KeyboardViewController: UIGestureRecognizerDelegate {
         _ gestureRecognizer: UIGestureRecognizer,
         shouldReceive touch: UITouch
     ) -> Bool {
-        if gestureRecognizer === expandTapRecognizer {
-            // Only inside the visible expand zone (56x46 top-right).
-            // Marker hidden (candidates <= 6 / no composition)
-            // means no interception at all.
-            guard !expandTouchOverlay.isHidden,
-                  !buffer.isEmpty else { return false }
-            return expandTouchOverlay.frame.contains(
-                touch.location(in: view))
-        }
-        if gestureRecognizer === expandPan { return true }
         // The strip's own pan lives on candidateScroll; let it see
         // touches on the candidate buttons it must slide.
         if gestureRecognizer.view === candidateScroll { return true }
@@ -2884,22 +2730,6 @@ extension KeyboardViewController: UIGestureRecognizerDelegate {
         let hit = view.hitTest(point, with: nil)
         return !(hit is KeyButton) && !(hit is DeleteKey)
             && !(hit is UIButton)
-    }
-}
-
-
-extension KeyboardViewController: UIScrollViewDelegate {
-    func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        if scrollView === expandScroll, scrollView.isDragging {
-            expandDragDistance = 20
-        }
-    }
-    func scrollViewDidEndDragging(
-        _ scrollView: UIScrollView, willDecelerate decelerate: Bool
-    ) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-            [weak self] in self?.expandDragDistance = 0
-        }
     }
 }
 

@@ -542,46 +542,7 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
     func tableView(_ tableView: UITableView,
                    trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath)
         -> UISwipeActionsConfiguration? {
-        return nil // custom card pan handles swipe-left
-        let text = showingPhrases ? phrases[indexPath.row]
-            : sections[indexPath.section].items[indexPath.row].text
-        let delete = UIContextualAction(style: .destructive, title: nil) {
-            [weak self] _, _, done in
-            guard let self else { done(false); return }
-            if self.showingPhrases {
-                var list = self.phrases
-                list.removeAll { $0 == text }
-                self.phrases = list
-            } else if let index = ClipboardStore.shared.items
-                .firstIndex(where: { $0.text == text }) {
-                ClipboardStore.shared.remove(at: index)
-            }
-            self.reload()
-            done(true)
-        }
-        delete.image = UIImage(systemName: "trash")
-        let pickWords = UIContextualAction(style: .normal, title: "选词") {
-            [weak self] _, _, done in
-            self?.showWordPicker(text)
-            done(true)
-        }
-        pickWords.backgroundColor = .systemGray4
-        var actions = [delete, pickWords]
-        if !showingPhrases {
-            let phrase = UIContextualAction(style: .normal, title: "+ 常用语") {
-                [weak self] _, _, done in
-                guard let self else { done(false); return }
-                if !self.phrases.contains(text) {
-                    self.phrases = [text] + self.phrases
-                }
-                done(true)
-            }
-            phrase.backgroundColor = .systemGray4
-            actions.append(phrase)
-        }
-        let config = UISwipeActionsConfiguration(actions: actions)
-        config.performsFirstActionWithFullSwipe = false
-        return config
+        nil // custom card pan handles swipe-left
     }
 
     // 滑动选词: tokens as chips; drag across them, release to insert.
