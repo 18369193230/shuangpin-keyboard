@@ -7,7 +7,7 @@ func makeGlassView() -> UIVisualEffectView? {
         // Non-interactive: interactive glass tracks touches and forces
         // every key to recomposite continuously, which made typing lag.
         effect.isInteractive = false
-        effect.tintColor = UIColor.white.withAlphaComponent(0.35)
+        effect.tintColor = UIColor.white.withAlphaComponent(0)
         let view = UIVisualEffectView(effect: effect)
         view.isUserInteractionEnabled = false
         view.layer.cornerRadius = 11
