@@ -272,6 +272,9 @@ final class Engine {
                     try FileManager.default.removeItem(at: destination)
                 }
                 try FileManager.default.moveItem(at: tempURL, to: destination)
+                // Build indexes here on the background thread so the
+                // main-thread open finds them and returns immediately.
+                Self.ensureWordIndex(atPath: destination.path)
             } catch {
                 finish(.failure(error))
                 return
