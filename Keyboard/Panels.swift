@@ -401,13 +401,21 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
             actions.axis = .horizontal
             actions.spacing = 8
             actions.translatesAutoresizingMaskIntoConstraints = false
+            let closeCard: () -> Void = { [weak cell] in
+                guard let card = cell?.contentView.subviews
+                    .first(where: { $0.tag == 99 }) else { return }
+                card.tag = 98
+                UIView.animate(withDuration: 0.25) { card.transform = .identity }
+            }
             let specs: [(String, UIColor, () -> Void)] = [
                 ("+ 常用语", .systemGray4, { [weak self] in
+                    closeCard()
                     guard let self, !self.phrases.contains(text) else { return }
                     self.phrases = [text] + self.phrases
                     self.reload()
                 }),
                 ("选词", .systemGray4, { [weak self] in
+                    closeCard()
                     self?.showWordPicker(text)
                 }),
                 ("删除", .systemRed, { [weak self] in
@@ -1035,12 +1043,12 @@ final class SettingsPanelView: UIView {
             let isActive = Engine.shared.activeDictionaryID == dictionary.id
                 && Engine.shared.hasDictionary
             if isActive && imported == dictionary.version {
-                button.setTitle("使用中", for: .normal)
+                button.setTitle("已最新", for: .normal)
                 button.isEnabled = false
             } else if imported == dictionary.version {
                 button.setTitle("使用", for: .normal)
             } else if imported != nil {
-                button.setTitle("更新", for: .normal)
+                button.setTitle("云更新", for: .normal)
             } else {
                 button.setTitle("一键导入", for: .normal)
             }
