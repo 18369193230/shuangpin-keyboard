@@ -41,7 +41,15 @@ final class KeyButton: UIControl {
     var onPickOption: ((String) -> Void)?
 
     var keyBackground: UIColor = .white {
-        didSet { if !isHighlightedKey { backgroundColor = glassView == nil ? keyBackground : .clear } }
+        didSet { if !isHighlightedKey { backgroundColor = restingBackground } }
+    }
+    /// Solid keys (e.g. the green back key on the number pad) keep
+    /// their color under the clear glass instead of going transparent.
+    var solidBackground = false {
+        didSet { if !isHighlightedKey { backgroundColor = restingBackground } }
+    }
+    private var restingBackground: UIColor {
+        (solidBackground || glassView == nil) ? keyBackground : .clear
     }
     var highlightedBackground: UIColor = UIColor.systemGray2
 
@@ -136,7 +144,7 @@ final class KeyButton: UIControl {
 
     private func setHighlighted(_ highlighted: Bool) {
         isHighlightedKey = highlighted
-        backgroundColor = highlighted ? highlightedBackground : (glassView == nil ? keyBackground : .clear)
+        backgroundColor = highlighted ? highlightedBackground : restingBackground
         // Physical key travel: sink slightly and lose the drop shadow.
         // Shadow stays constant: toggling shadow opacity/offset per
         // press forced the glass key to recomposite offscreen.
