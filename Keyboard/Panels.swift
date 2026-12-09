@@ -1086,10 +1086,13 @@ final class SettingsPanelView: UIView {
             nameLabel.text = dictionary.name
             nameLabel.font = .systemFont(ofSize: 15)
             let detailLabel = UILabel()
-            let sizeMB = Double(dictionary.bytes) / 1_048_576
+            let sizeText = dictionary.bytes < 1_048_576
+                ? "\(dictionary.bytes / 1024)KB"
+                : String(format: "%.0fMB",
+                         Double(dictionary.bytes) / 1_048_576)
             detailLabel.text = String(
-                format: "%@ · %.0fMB · %d 条",
-                dictionary.version, sizeMB, dictionary.entries)
+                format: "%@ · %@ · %d 条",
+                dictionary.version, sizeText, dictionary.entries)
             detailLabel.font = .systemFont(ofSize: 12)
             detailLabel.textColor = .secondaryLabel
             let labels = UIStackView(arrangedSubviews: [nameLabel, detailLabel])
