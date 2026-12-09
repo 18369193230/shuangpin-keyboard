@@ -19,6 +19,21 @@ private final class CandidateButton: UIButton {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
+/// Expand-candidates button: the chevron image is small, but the
+/// whole zone around it must be tappable. The visible button is
+/// 96pt wide x full top-bar height; hit testing extends a further
+/// 48pt to the left, over the empty tail of the candidate strip,
+/// so tapping anywhere in the blank area left of the chevron also
+/// expands. (That blank area belongs to candidateScroll, which is
+/// why taps there used to do nothing and the zone felt small.)
+/// The button sits in front of candidateScroll in hit-test order,
+/// so the extended zone wins over the strip.
+private final class ExpandButton: UIButton {
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        bounds.insetBy(dx: -48, dy: 0).contains(point)
+    }
+}
+
 final class KeyboardViewController: UIInputViewController {
     private enum Panel { case letters, numbers, symbols, emoji, clipboard, settings }
     private enum DeletedUnit {
@@ -93,7 +108,7 @@ final class KeyboardViewController: UIInputViewController {
     private let numberPunctuationStack = UIStackView()
     private var emojiReturnPanel: Panel = .letters
     private let candidateScroll = UIScrollView()
-    private let expandButton = UIButton(type: .system)
+    private let expandButton = ExpandButton(type: .system)
     private let clearAssocButton = UIButton(type: .system)
     private let expandOverlay = UIView()
     private let expandScroll = UIScrollView()
@@ -307,7 +322,7 @@ final class KeyboardViewController: UIInputViewController {
         // Manual constraints, no UIStackView: stack distribution
         // against a scroll view's intrinsic size left the strip
         // frame ambiguous. Scroll fills everything left of the
-        // 56pt expand button; no blank gap on the right.
+        // 96pt expand button; no blank gap on the right.
         candidateContainer.translatesAutoresizingMaskIntoConstraints = false
         candidateScroll.translatesAutoresizingMaskIntoConstraints = false
         expandButton.translatesAutoresizingMaskIntoConstraints = false
@@ -323,11 +338,13 @@ final class KeyboardViewController: UIInputViewController {
         expandButton.contentHorizontalAlignment = .center
         expandButton.contentEdgeInsets = .zero
         // Fire on touch-down, not touch-up: with touchUpInside a
-        // slight finger slide off the 72pt zone cancelled the tap,
-        // which read as "hard to tap" on device. Strip pan lives on
-        // candidateScroll (sibling, ends 4pt before this button)
-        // and gap pan's shouldReceive excludes the top bar, so no
-        // gesture competes for touches here.
+        // slight finger slide off the zone cancelled the tap,
+        // which read as "hard to tap" on device. The action is on
+        // the whole button (96pt x full height), not the chevron
+        // image, and ExpandButton's hit test extends 48pt further
+        // left over the strip's empty tail. Gap pan's
+        // shouldReceive excludes the top bar, so no gesture
+        // competes for touches here.
         expandButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
             self.feedback()
@@ -379,7 +396,7 @@ final class KeyboardViewController: UIInputViewController {
                 equalTo: candidateContainer.bottomAnchor),
             expandButton.trailingAnchor.constraint(
                 equalTo: candidateContainer.trailingAnchor),
-            expandButton.widthAnchor.constraint(equalToConstant: 72),
+            expandButton.widthAnchor.constraint(equalToConstant: 96),
             clearAssocButton.topAnchor.constraint(
                 equalTo: candidateContainer.topAnchor),
             clearAssocButton.bottomAnchor.constraint(
@@ -594,6 +611,11 @@ final class KeyboardViewController: UIInputViewController {
         let expandHidden = buffer.isEmpty || candidates.count <= 6
         if expandButton.isHidden != expandHidden {
             expandButton.isHidden = expandHidden
+            if !expandHidden {
+                // Keep the whole expand zone in front of the strip
+                // and clear button in hit-test order.
+                candidateContainer.bringSubviewToFront(expandButton)
+            }
         }
         let clearHidden = !(buffer.isEmpty && calcCandidates.isEmpty
                             && (!assocSuggestions.isEmpty
@@ -602,7 +624,7 @@ final class KeyboardViewController: UIInputViewController {
             clearAssocButton.isHidden = clearHidden
         }
         // Strip fills all width left of the visible right button
-        // (expand 56pt, or clear 48pt, or the edge when neither).
+        // (expand 96pt, or clear 48pt, or the edge when neither).
         let wantExpand = !expandHidden
         let wantClear = expandHidden && !clearHidden
         if stripTrailingToExpand?.isActive != wantExpand {
