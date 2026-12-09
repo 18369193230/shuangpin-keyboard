@@ -55,6 +55,7 @@ final class KeyboardViewController: UIInputViewController {
     private var expandPan: UIPanGestureRecognizer?
     private var llmGeneration = 0
     private var llmCache: [String: [String]] = [:]
+    private var llmSentenceCache: [String: String] = [:]
     private var deleteRestoreStack: [DeletedUnit] = []
     private var clipboardTimer: Timer?
     private var pendingPaste: String?
@@ -115,6 +116,9 @@ final class KeyboardViewController: UIInputViewController {
     private var symbolPanStartOffset: CGFloat = 0
     private var symbolTapSuppressUntil = Date.distantPast
     private var stripPanDragging = false
+    private var stripPanStartTranslationX: CGFloat = 0
+    private var stripPanMomentumUntil = Date.distantPast
+    private var stripWidthCache: [String: CGFloat] = [:]
     private var stripTrailingToExpand: NSLayoutConstraint?
     private var stripTrailingToClear: NSLayoutConstraint?
     private var stripTrailingToEdge: NSLayoutConstraint?
@@ -988,7 +992,23 @@ final class KeyboardViewController: UIInputViewController {
             if index < count {
                 configure(button, index)
                 if button.isHidden { button.isHidden = false }
-                var width = ceil(button.intrinsicContentSize.width)
+                // Intrinsic-width measurement for up to 20 buttons on
+                // every keystroke is main-thread work in the touch
+                // path; candidate titles repeat, so cache by title.
+                let widthKey = (button.currentAttributedTitle?.string
+                    ?? button.currentTitle ?? "")
+                    + (button.titleLabel?.font == Self.stripFontSemibold
+                        ? "\u{2}b" : "\u{2}r")
+                var width: CGFloat
+                if let cached = stripWidthCache[widthKey] {
+                    width = cached
+                } else {
+                    width = ceil(button.intrinsicContentSize.width)
+                    if stripWidthCache.count > 600 {
+                        stripWidthCache.removeAll()
+                    }
+                    stripWidthCache[widthKey] = width
+                }
                 // A single very long item (paste candidate) fits the
                 // visible width and shrinks its font instead of
                 // becoming an endless scroll; long sentence
@@ -1022,6 +1042,7 @@ final class KeyboardViewController: UIInputViewController {
         if signature != stripSignature {
             stripSignature = signature
             if !stripPanDragging,
+               Date() >= stripPanMomentumUntil,
                !candidateScroll.isDragging,
                !candidateScroll.isDecelerating,
                candidateScroll.contentOffset != .zero {
@@ -1340,9 +1361,23 @@ final class KeyboardViewController: UIInputViewController {
 
     /// Manual candidate-strip pan: drives contentOffset directly.
     @objc private func stripPanned(_ recognizer: UIPanGestureRecognizer) {
-        let translation = recognizer.translation(in: candidateScroll)
+        // Measure translation/velocity in topBar, NOT candidateScroll:
+        // a scroll view's bounds origin is its contentOffset, so
+        // translation measured inside it shrinks as the offset grows
+        // and the strip followed the finger at half speed
+        // ("跟不住"). topBar does not scroll, so mapping is 1:1.
+        let translation = recognizer.translation(in: topBar)
         switch recognizer.state {
         case .began:
+            // Grabbing the strip mid-momentum: freeze it where it
+            // visually is instead of jumping to the animation target.
+            if Date() < stripPanMomentumUntil,
+               let presentation = candidateScroll.layer.presentation() {
+                candidateScroll.contentOffset = CGPoint(
+                    x: presentation.bounds.origin.x, y: 0)
+                candidateScroll.layer.removeAllAnimations()
+            }
+            stripPanMomentumUntil = .distantPast
             stripPanStartOffset = candidateScroll.contentOffset.x
             stripPanDragging = false
         case .changed:
@@ -1350,11 +1385,16 @@ final class KeyboardViewController: UIInputViewController {
                 guard abs(translation.x) > 6,
                       abs(translation.x) > abs(translation.y) else { return }
                 stripPanDragging = true
+                // Anchor at the threshold crossing so the strip does
+                // not jump by the first 6pt, then follows 1:1.
+                stripPanStartOffset = candidateScroll.contentOffset.x
+                stripPanStartTranslationX = translation.x
             }
             let maxOffset = max(
                 0, candidateScroll.contentSize.width
                     - candidateScroll.bounds.width)
-            var offset = stripPanStartOffset - translation.x
+            var offset = stripPanStartOffset
+                - (translation.x - stripPanStartTranslationX)
             // Light rubber-banding past either end.
             if offset < 0 { offset *= 0.35 }
             if offset > maxOffset {
@@ -1368,15 +1408,26 @@ final class KeyboardViewController: UIInputViewController {
                 let maxOffset = max(
                     0, candidateScroll.contentSize.width
                         - candidateScroll.bounds.width)
-                // Simple momentum, then clamp (also settles the
-                // rubber-band overshoot back inside).
-                let velocity = recognizer.velocity(in: candidateScroll).x
+                // Project like UIScrollView normal deceleration
+                // (0.998/ms integrates to ~0.5s of travel); the old
+                // 0.18 factor stopped the strip far short of a flick.
+                let velocity = recognizer.velocity(in: topBar).x
+                let current = candidateScroll.contentOffset.x
                 let target = min(
-                    max(candidateScroll.contentOffset.x - velocity * 0.18,
-                        0), maxOffset)
-                if target != candidateScroll.contentOffset.x {
-                    candidateScroll.setContentOffset(
-                        CGPoint(x: target, y: 0), animated: true)
+                    max(current - velocity * 0.42, 0), maxOffset)
+                if target != current {
+                    let duration = min(
+                        max(abs(target - current)
+                            / max(abs(velocity), 1) * 1.6, 0.25), 0.9)
+                    stripPanMomentumUntil =
+                        Date().addingTimeInterval(duration)
+                    UIView.animate(
+                        withDuration: duration, delay: 0,
+                        options: [.curveEaseOut, .allowUserInteraction]
+                    ) {
+                        self.candidateScroll.contentOffset =
+                            CGPoint(x: target, y: 0)
+                    }
                 }
             }
             stripPanDragging = false
@@ -1398,8 +1449,11 @@ final class KeyboardViewController: UIInputViewController {
             symbolPanStartOffset = scroll.contentOffset.y
             symbolTapSuppressUntil = Date().addingTimeInterval(0.3)
         case .changed:
+            // Same coordinate trap as the candidate strip: measure
+            // in the non-scrolling superview or following is half
+            // speed. (scroll.superview is the number-pad container.)
             let target = symbolPanStartOffset
-                - recognizer.translation(in: scroll).y
+                - recognizer.translation(in: scroll.superview ?? view).y
             // Rubber-band past either end.
             let clamped: CGFloat
             if target < 0 {
@@ -1413,7 +1467,8 @@ final class KeyboardViewController: UIInputViewController {
             symbolTapSuppressUntil = Date().addingTimeInterval(0.3)
         case .ended, .cancelled, .failed:
             symbolTapSuppressUntil = Date().addingTimeInterval(0.25)
-            let velocity = recognizer.velocity(in: scroll).y
+            let velocity = recognizer.velocity(
+                in: scroll.superview ?? view).y
             var target = scroll.contentOffset.y - velocity * 0.12
             target = min(max(target, 0), maxOffset)
             UIView.animate(withDuration: 0.25, delay: 0,
@@ -1685,7 +1740,7 @@ final class KeyboardViewController: UIInputViewController {
         symbolPan.delegate = self
         symbolScroll.addGestureRecognizer(symbolPan)
         numberSymbolScroll = symbolScroll
-        let leftSymbols = ["@", "%", "-", "+", "/", "×", "÷", "=",
+        let leftSymbols = ["@", "%", "-", "+", "×", "÷", "=",
                            "(", ")", "#", "*"]
         let symbolHeight: CGFloat = 44
         for (index, symbol) in leftSymbols.enumerated() {
@@ -2105,10 +2160,20 @@ final class KeyboardViewController: UIInputViewController {
         sentenceTask?.cancel()
         let snapshot = buffer
         guard snapshot.count >= 8, snapshot.count % 2 == 0 else { return }
+        if let cached = llmSentenceCache[snapshot],
+           !candidates.contains(where: { $0.text == cached }) {
+            candidates.insert(
+                Candidate(text: cached, consumed: snapshot.count,
+                          score: Int.max / 2), at: 0)
+            refreshTopBar()
+            return
+        }
         let config = currentLLMConfig()
         guard config.enabled else { return }
         sentenceTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            // 350ms: long enough to skip mid-typing buffers, short
+            // enough that the sentence lands while still composing.
+            try? await Task.sleep(nanoseconds: 350_000_000)
             guard !Task.isCancelled else { return }
             let pinyin = PinyinDisplay.fullPinyin(for: snapshot)
             guard let sentence = try? await LLMClient.sentence(
@@ -2118,6 +2183,10 @@ final class KeyboardViewController: UIInputViewController {
                 guard let self, self.buffer == snapshot,
                       !self.candidates.contains(where: { $0.text == sentence })
                 else { return }
+                if self.llmSentenceCache.count > 60 {
+                    self.llmSentenceCache.removeAll()
+                }
+                self.llmSentenceCache[snapshot] = sentence
                 self.candidates.insert(
                     Candidate(text: sentence, consumed: snapshot.count,
                               score: Int.max / 2), at: 0)
@@ -2238,6 +2307,9 @@ final class KeyboardViewController: UIInputViewController {
     /// Large-model words always lead the association bar, in the
     /// order they were generated, ahead of local suggestions.
     private func insertLLMWord(_ word: String) {
+        // Models love echoing the last committed word back; the
+        // prompt forbids it, this enforces it.
+        guard word != lastCommittedWord else { return }
         llmMarkedWords.insert(word)
         assocSuggestions.removeAll { $0 == word }
         let insertAt = assocSuggestions.prefix(
@@ -2252,7 +2324,16 @@ final class KeyboardViewController: UIInputViewController {
               buffer.isEmpty,
               let before = textDocumentProxy.documentContextBeforeInput,
               !before.isEmpty else { return }
-        let context = String(before.suffix(40))
+        // Current sentence only (after the last sentence-ending
+        // punctuation), capped at 32 chars: older sentences add
+        // tokens and noise, not signal, for the next word.
+        var context = String(before.suffix(32))
+        if let cut = context.lastIndex(where: {
+            "。！？!?\n".contains($0)
+        }) {
+            let tail = String(context[context.index(after: cut)...])
+            if tail.count >= 2 { context = tail }
+        }
         if let cached = llmCache[context] {
             for suggestion in cached { insertLLMWord(suggestion) }
             refreshTopBar()
