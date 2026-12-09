@@ -385,6 +385,15 @@ final class KeyboardViewController: UIInputViewController {
             equalTo: clearAssocButton.leadingAnchor, constant: -4)
         stripTrailingToEdge = candidateScroll.trailingAnchor.constraint(
             equalTo: candidateContainer.trailingAnchor)
+        // The strip's trailing edge yields before the expand
+        // button's 96pt width ever does: if a conflict ever slips
+        // through, Auto Layout breaks one of these (re-asserted on
+        // every refresh) instead of shrinking the expand zone.
+        for constraint in [stripTrailingToExpand, stripTrailingToClear,
+                           stripTrailingToEdge] {
+            constraint?.priority = UILayoutPriority(999)
+        }
+        expandButton.isHidden = true
         NSLayoutConstraint.activate([
             candidateContainer.topAnchor.constraint(equalTo: topBar.topAnchor),
             candidateContainer.bottomAnchor.constraint(equalTo: topBar.bottomAnchor),
@@ -634,17 +643,31 @@ final class KeyboardViewController: UIInputViewController {
         }
         // Strip fills all width left of the visible right button
         // (expand 96pt, or clear 48pt, or the edge when neither).
+        // Deactivate ALL THREE trailing constraints before activating
+        // the wanted one. Activating the new one while the old is
+        // still active creates a transient unsatisfiable set, and
+        // Auto Layout recovers by breaking some required constraint
+        // -- possibly the expand button's anonymous 96pt width,
+        // which nothing ever re-activates. That is exactly the
+        // device symptom: the expand zone is large the first time
+        // and permanently shrinks to the chevron afterwards.
         let wantExpand = !expandHidden
         let wantClear = expandHidden && !clearHidden
-        if stripTrailingToExpand?.isActive != wantExpand {
-            stripTrailingToExpand?.isActive = wantExpand
-        }
-        if stripTrailingToClear?.isActive != wantClear {
-            stripTrailingToClear?.isActive = wantClear
-        }
         let wantEdge = !wantExpand && !wantClear
-        if stripTrailingToEdge?.isActive != wantEdge {
-            stripTrailingToEdge?.isActive = wantEdge
+        let wanted = wantExpand ? stripTrailingToExpand
+            : wantClear ? stripTrailingToClear : stripTrailingToEdge
+        for constraint in [stripTrailingToExpand, stripTrailingToClear,
+                           stripTrailingToEdge]
+        where constraint !== wanted && constraint?.isActive == true {
+            constraint?.isActive = false
+        }
+        if wanted?.isActive != true { wanted?.isActive = true }
+        // Hit-test order must not depend on which hidden-toggle
+        // happened last: whenever the expand zone is visible it is
+        // the frontmost subview of the container.
+        if !expandHidden,
+           candidateContainer.subviews.last !== expandButton {
+            candidateContainer.bringSubviewToFront(expandButton)
         }
         if chevronDownImage == nil {
             let config = UIImage.SymbolConfiguration(
@@ -2351,15 +2374,18 @@ final class KeyboardViewController: UIInputViewController {
               buffer.isEmpty,
               let before = textDocumentProxy.documentContextBeforeInput,
               !before.isEmpty else { return }
-        // Current sentence only (after the last sentence-ending
-        // punctuation), capped at 32 chars: older sentences add
-        // tokens and noise, not signal, for the next word.
-        var context = String(before.suffix(32))
+        // Up to 64 chars of context: tone and topic often live in
+        // the previous clause/sentence, and 32 chars cut real
+        // sentences mid-thought. Only drop what precedes the last
+        // sentence break when the current sentence is already
+        // substantial (>=12 chars); a short current sentence keeps
+        // its predecessor for tone.
+        var context = String(before.suffix(64))
         if let cut = context.lastIndex(where: {
             "。！？!?\n".contains($0)
         }) {
             let tail = String(context[context.index(after: cut)...])
-            if tail.count >= 2 { context = tail }
+            if tail.count >= 12 { context = tail }
         }
         if let cached = llmCache[context] {
             for suggestion in cached { insertLLMWord(suggestion) }
