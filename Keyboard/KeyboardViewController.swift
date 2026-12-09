@@ -1583,6 +1583,22 @@ final class KeyboardViewController: UIInputViewController {
         return space
     }
 
+    /// Strip position for a pan translation: 1:1 with the finger,
+    /// light rubber-banding past either end.
+    private func applyStripPanOffset(translationX: CGFloat) {
+        let maxOffset = max(
+            0, candidateScroll.contentSize.width
+                - candidateScroll.bounds.width)
+        var offset = stripPanStartOffset
+            - (translationX - stripPanStartTranslationX)
+        // Light rubber-banding past either end.
+        if offset < 0 { offset *= 0.35 }
+        if offset > maxOffset {
+            offset = maxOffset + (offset - maxOffset) * 0.35
+        }
+        candidateScroll.contentOffset = CGPoint(x: offset, y: 0)
+    }
+
     /// Manual candidate-strip pan: drives contentOffset directly.
     @objc private func stripPanned(_ recognizer: UIPanGestureRecognizer) {
         // Measure translation/velocity in topBar, NOT candidateScroll:
@@ -1609,18 +1625,13 @@ final class KeyboardViewController: UIInputViewController {
             // and then start moving, which read as slide delay.
             stripPanStartTranslationX = 0
             stripPanDragging = true
+            // Follow the finger from the moment the pan is
+            // recognized, instead of waiting for the first .changed.
+            // Only moves contentOffset; tap suppression is still
+            // decided on .ended exactly as before.
+            applyStripPanOffset(translationX: translation.x)
         case .changed:
-            let maxOffset = max(
-                0, candidateScroll.contentSize.width
-                    - candidateScroll.bounds.width)
-            var offset = stripPanStartOffset
-                - (translation.x - stripPanStartTranslationX)
-            // Light rubber-banding past either end.
-            if offset < 0 { offset *= 0.35 }
-            if offset > maxOffset {
-                offset = maxOffset + (offset - maxOffset) * 0.35
-            }
-            candidateScroll.contentOffset = CGPoint(x: offset, y: 0)
+            applyStripPanOffset(translationX: translation.x)
         case .ended, .cancelled, .failed:
             if stripPanDragging, abs(translation.x) > 4 {
                 CandidateButton.suppressTapSetAt = Date()
