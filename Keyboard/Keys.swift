@@ -387,7 +387,7 @@ final class KeyButton: UIControl {
                 // misread as cursor drag and undid the letter
                 // (occasional dropped letters). Deliberate cursor
                 // slides hold first (armed, 10pt) or travel far.
-                let threshold: CGFloat = dragArmed ? 10 : 64
+                let threshold: CGFloat = dragArmed ? 20 : 64
                 if !upwardAlternate,
                    dragArmed || touch.timestamp - touchBeganAt >= 0.12,
                    hypot(translation.x, translation.y) > threshold {
