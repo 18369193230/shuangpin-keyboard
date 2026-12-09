@@ -56,6 +56,7 @@ final class Engine {
 
     private var db: OpaquePointer?
     private var userCounts: [String: Int] = [:]
+    private var lastLearned: [String: Double] = [:]
     private let userCountsURL: URL
     private let dictsURL: URL
 
@@ -75,6 +76,10 @@ final class Engine {
            let decoded = try? JSONDecoder().decode([String: Int].self, from: data) {
             userCounts = decoded
         }
+        // Cached in memory: userBoost runs per candidate row per
+        // keystroke, reading UserDefaults there was a typing lag source.
+        lastLearned = (UserDefaults.standard.dictionary(
+            forKey: "user_last_learned") as? [String: Double]) ?? [:]
         if let active = activeDictionaryID {
             openDictionary(id: active)
         }
@@ -511,14 +516,25 @@ final class Engine {
     private func prefix(_ code: String, limit: Int) -> [(String, Int)] {
         // Range scan on the code index: [code, code + "{") covers all completions.
         guard let db else { return [] }
-        var stmt: OpaquePointer?
         let sql = """
             SELECT word, score FROM entries
             WHERE code >= ? AND code < ? AND code != ?
             ORDER BY score DESC LIMIT ?
             """
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
-        defer { sqlite3_finalize(stmt) }
+        // Cached statement: prefix runs every keystroke, re-preparing
+        // the SQL each time was wasted main-thread work.
+        let stmt: OpaquePointer?
+        if let cached = stmtCache[sql] {
+            stmt = cached
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+        } else {
+            var prepared: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &prepared, nil) == SQLITE_OK
+            else { return [] }
+            stmt = prepared
+            stmtCache[sql] = prepared
+        }
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         sqlite3_bind_text(stmt, 1, code, -1, transient)
         sqlite3_bind_text(stmt, 2, code + "{", -1, transient)
@@ -563,9 +579,14 @@ final class Engine {
         let syllables = buffer.count / 2
         if buffer.count % 2 == 0 {
             let exactRows = boosted(exact(buffer, limit: 30))
-            // Adjacent-key typo correction, ranked with exact matches by
-            // score minus a penalty, so nihj / nihl still offer 你好.
-            let fuzzyRows = boosted(fuzzy(buffer))
+            // Adjacent-key typo correction (nihj / nihl -> 你好). Fuzzy
+            // rows get NO personal-frequency boost and are capped below
+            // the best exact match: a frequently picked 和 (he) must
+            // never outrank the exact 呢 for ne.
+            var fuzzyRows = fuzzy(buffer)
+            if let bestExact = exactRows.first?.1 {
+                fuzzyRows = fuzzyRows.map { ($0.0, min($0.1, bestExact - 1)) }
+            }
             let wholeWord = (exactRows + fuzzyRows).sorted { $0.1 > $1.1 }
             let sentences = syllables >= 2 ? bestSentences(buffer) : []
             if syllables >= 3 {
@@ -608,7 +629,7 @@ final class Engine {
             for candidate in computeCandidates(for: evenPart) {
                 add(candidate.text, candidate.consumed, candidate.score)
             }
-            for row in boosted(fuzzy(buffer)) {
+            for row in fuzzy(buffer) {
                 add(row.0, buffer.count, row.1)
             }
         }
@@ -807,8 +828,7 @@ final class Engine {
         // One pick should visibly move a word up; a few picks put it
         // first. 900/use for the first ten, then taper.
         let base = min(count, 10) * 900 + max(0, count - 10) * 200
-        let last = (UserDefaults.standard.dictionary(
-            forKey: "user_last_learned") as? [String: Double])?[word] ?? 0
+        let last = lastLearned[word] ?? 0
         let ageDays = (Date().timeIntervalSince1970 - last) / 86400
         let factor = ageDays < 7 ? 1.0 : (ageDays < 30 ? 0.6 : 0.3)
         return Int(Double(base) * factor)
@@ -817,8 +837,6 @@ final class Engine {
     /// Long-press a candidate to forget its personal frequency.
     func resetFrequency(_ word: String) {
         userCounts.removeValue(forKey: word)
-        var lastLearned = (UserDefaults.standard.dictionary(
-            forKey: "user_last_learned") as? [String: Double]) ?? [:]
         lastLearned.removeValue(forKey: word)
         UserDefaults.standard.set(lastLearned, forKey: "user_last_learned")
         candidateCache.removeAll()
@@ -853,8 +871,6 @@ final class Engine {
 
     func learn(_ word: String) {
         userCounts[word, default: 0] += 1
-        var lastLearned = (UserDefaults.standard.dictionary(
-            forKey: "user_last_learned") as? [String: Double]) ?? [:]
         lastLearned[word] = Date().timeIntervalSince1970
         UserDefaults.standard.set(lastLearned, forKey: "user_last_learned")
         candidateCache.removeAll()
