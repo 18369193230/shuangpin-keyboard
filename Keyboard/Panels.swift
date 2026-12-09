@@ -939,11 +939,16 @@ final class SettingsPanelView: UIView {
         heightSlider.maximumValue = 360
         let savedHeight = UserDefaults.standard.double(forKey: "kb_height")
         heightSlider.value = Float(savedHeight > 0 ? savedHeight : 302)
+        // Live height follows every tick; only the persistence waits
+        // for the finger to lift (one write instead of one per tick).
         heightSlider.addAction(UIAction { [weak self] action in
             guard let slider = action.sender as? UISlider else { return }
-            UserDefaults.standard.set(Double(slider.value), forKey: "kb_height")
             self?.onHeightChanged?(Double(slider.value))
         }, for: .valueChanged)
+        heightSlider.addAction(UIAction { action in
+            guard let slider = action.sender as? UISlider else { return }
+            UserDefaults.standard.set(Double(slider.value), forKey: "kb_height")
+        }, for: [.touchUpInside, .touchUpOutside, .touchCancel])
 
         // Bulk import: paste text with one item per line (or separated
         // by a line of ---), each line becomes a clipboard entry.
