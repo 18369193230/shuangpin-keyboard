@@ -145,6 +145,9 @@ final class KeyboardViewController: UIInputViewController {
     private var stripPanStartTranslationX: CGFloat = 0
     private var stripPanMomentumUntil = Date.distantPast
     private var stripWidthCache: [String: CGFloat] = [:]
+    private var stripTrailingToExpand: NSLayoutConstraint?
+    private var stripTrailingToClear: NSLayoutConstraint?
+    private var stripTrailingToEdge: NSLayoutConstraint?
     private var stripSignature = ""
     private var lastMarkedDisplay: String?
     private var chevronDownImage: UIImage?
@@ -332,13 +335,9 @@ final class KeyboardViewController: UIInputViewController {
         // frame ambiguous. Scroll fills everything left of the
         // 96pt expand button; no blank gap on the right.
         candidateContainer.translatesAutoresizingMaskIntoConstraints = false
-        // candidateScroll / expandButton / clearAssocButton use
-        // manual frame layout (layoutCandidateBar), NOT constraints:
-        // constraint switching for the strip's trailing edge let
-        // Auto Layout break the expand button's 96pt width (zone
-        // shrank to the chevron), and 999-priority trailing
-        // constraints left the scroll width ambiguous, thrashing
-        // layout on every refresh (typing froze in 1.0.35).
+        candidateScroll.translatesAutoresizingMaskIntoConstraints = false
+        expandButton.translatesAutoresizingMaskIntoConstraints = false
+        clearAssocButton.translatesAutoresizingMaskIntoConstraints = false
         candidateContainer.addSubview(candidateScroll)
         candidateContainer.addSubview(expandButton)
         candidateContainer.addSubview(clearAssocButton)
@@ -380,15 +379,41 @@ final class KeyboardViewController: UIInputViewController {
         }, for: .touchUpInside)
         candidateContainer.bringSubviewToFront(expandButton)
         topBar.addSubview(candidateContainer)
+        stripTrailingToExpand = candidateScroll.trailingAnchor.constraint(
+            equalTo: expandButton.leadingAnchor, constant: -4)
+        stripTrailingToClear = candidateScroll.trailingAnchor.constraint(
+            equalTo: clearAssocButton.leadingAnchor, constant: -4)
+        stripTrailingToEdge = candidateScroll.trailingAnchor.constraint(
+            equalTo: candidateContainer.trailingAnchor)
         NSLayoutConstraint.activate([
             candidateContainer.topAnchor.constraint(equalTo: topBar.topAnchor),
             candidateContainer.bottomAnchor.constraint(equalTo: topBar.bottomAnchor),
             candidateContainer.leadingAnchor.constraint(
                 equalTo: topBar.leadingAnchor, constant: 12),
             candidateContainer.trailingAnchor.constraint(
-                equalTo: topBar.trailingAnchor)
+                equalTo: topBar.trailingAnchor),
+            candidateScroll.topAnchor.constraint(
+                equalTo: candidateContainer.topAnchor),
+            candidateScroll.bottomAnchor.constraint(
+                equalTo: candidateContainer.bottomAnchor),
+            candidateScroll.leadingAnchor.constraint(
+                equalTo: candidateContainer.leadingAnchor),
+            stripTrailingToExpand!,
+            expandButton.topAnchor.constraint(
+                equalTo: candidateContainer.topAnchor),
+            expandButton.bottomAnchor.constraint(
+                equalTo: candidateContainer.bottomAnchor),
+            expandButton.trailingAnchor.constraint(
+                equalTo: candidateContainer.trailingAnchor),
+            expandButton.widthAnchor.constraint(equalToConstant: 96),
+            clearAssocButton.topAnchor.constraint(
+                equalTo: candidateContainer.topAnchor),
+            clearAssocButton.bottomAnchor.constraint(
+                equalTo: candidateContainer.bottomAnchor),
+            clearAssocButton.trailingAnchor.constraint(
+                equalTo: candidateContainer.trailingAnchor),
+            clearAssocButton.widthAnchor.constraint(equalToConstant: 48)
         ])
-        layoutCandidateBar()
 
         // WeChat number-pad punctuation bar: replaces the toolbar
         // while the nine-grid pad is up and nothing is composing.
@@ -576,43 +601,6 @@ final class KeyboardViewController: UIInputViewController {
     }
 
 
-    /// Manual frames for the candidate bar: expand zone is always
-    /// exactly 96pt wide x full height at the right edge when
-    /// visible (clear button 48pt when it shows instead), strip
-    /// fills the rest. No constraints, so nothing can shrink the
-    /// zone or thrash layout during typing.
-    private func layoutCandidateBar() {
-        let bounds = candidateContainer.bounds
-        guard bounds.width > 0, bounds.height > 0 else { return }
-        let rightWidth: CGFloat = !expandButton.isHidden ? 96
-            : !clearAssocButton.isHidden ? 48 : 0
-        let scrollFrame = CGRect(
-            x: 0, y: 0,
-            width: max(bounds.width - rightWidth - (rightWidth > 0 ? 4 : 0), 0),
-            height: bounds.height)
-        if candidateScroll.frame != scrollFrame {
-            candidateScroll.frame = scrollFrame
-        }
-        let expandFrame = CGRect(
-            x: bounds.width - 96, y: 0, width: 96, height: bounds.height)
-        if expandButton.frame != expandFrame {
-            expandButton.frame = expandFrame
-        }
-        let clearFrame = CGRect(
-            x: bounds.width - 48, y: 0, width: 48, height: bounds.height)
-        if clearAssocButton.frame != clearFrame {
-            clearAssocButton.frame = clearFrame
-        }
-        if !expandButton.isHidden,
-           candidateContainer.subviews.last !== expandButton {
-            candidateContainer.bringSubviewToFront(expandButton)
-        }
-    }
-
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        layoutCandidateBar()
-    }
 
     /// Expanded candidate grid (下拉选词): all candidates laid out in
     /// rows over the keyboard area instead of one long horizontal strip.
@@ -645,7 +633,36 @@ final class KeyboardViewController: UIInputViewController {
         if clearAssocButton.isHidden != clearHidden {
             clearAssocButton.isHidden = clearHidden
         }
-        layoutCandidateBar()
+        // Strip fills all width left of the visible right button
+        // (expand 96pt, or clear 48pt, or the edge when neither).
+        // Deactivate the old trailing constraint BEFORE activating
+        // the new one: activating first creates a transient
+        // unsatisfiable set and Auto Layout may break the expand
+        // button's 96pt width instead (zone shrank to the chevron,
+        // "first time big, then small"). All required priority --
+        // 999 trailing constraints (1.0.35) left the scroll width
+        // ambiguous and typing froze.
+        let wantExpand = !expandHidden
+        let wantClear = expandHidden && !clearHidden
+        let wantEdge = !wantExpand && !wantClear
+        if stripTrailingToExpand?.isActive == true, !wantExpand {
+            stripTrailingToExpand?.isActive = false
+        }
+        if stripTrailingToClear?.isActive == true, !wantClear {
+            stripTrailingToClear?.isActive = false
+        }
+        if stripTrailingToEdge?.isActive == true, !wantEdge {
+            stripTrailingToEdge?.isActive = false
+        }
+        if wantExpand, stripTrailingToExpand?.isActive != true {
+            stripTrailingToExpand?.isActive = true
+        }
+        if wantClear, stripTrailingToClear?.isActive != true {
+            stripTrailingToClear?.isActive = true
+        }
+        if wantEdge, stripTrailingToEdge?.isActive != true {
+            stripTrailingToEdge?.isActive = true
+        }
         if chevronDownImage == nil {
             let config = UIImage.SymbolConfiguration(
                 pointSize: 15, weight: .semibold)
