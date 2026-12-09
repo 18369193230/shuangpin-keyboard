@@ -843,6 +843,8 @@ enum Calculator {
 final class SettingsPanelView: UIView {
     var onIntensityChanged: ((Double) -> Void)?
     var onHeightChanged: ((Double) -> Void)?
+    var onLeavesChanged: ((Bool) -> Void)?
+    var onLeavesStyleChanged: ((FallingLeavesStyle) -> Void)?
 
     private let slider = UISlider()
     private let valueLabel = UILabel()
@@ -961,8 +963,40 @@ final class SettingsPanelView: UIView {
             bulkButton.setTitle("已导入 \(lines.count) 条", for: .normal)
         }, for: .touchUpInside)
 
+        let leavesTitle = UILabel()
+        leavesTitle.text = "落叶效果"
+        leavesTitle.font = .systemFont(ofSize: 17, weight: .semibold)
+        let leavesSwitch = UISwitch()
+        leavesSwitch.isOn = UserDefaults.standard.bool(forKey: "falling_leaves")
+        // Style picker, only shown while the effect is on.
+        let leavesStyleSegment = UISegmentedControl(
+            items: FallingLeavesStyle.allCases.map(\.title))
+        leavesStyleSegment.selectedSegmentIndex =
+            FallingLeavesStyle.allCases.firstIndex(of: .saved) ?? 0
+        leavesStyleSegment.isHidden = !leavesSwitch.isOn
+        leavesStyleSegment.addAction(UIAction { [weak self] action in
+            guard let segment = action.sender as? UISegmentedControl,
+                  FallingLeavesStyle.allCases.indices
+                    .contains(segment.selectedSegmentIndex) else { return }
+            let style = FallingLeavesStyle
+                .allCases[segment.selectedSegmentIndex]
+            UserDefaults.standard.set(style.rawValue,
+                                      forKey: "falling_leaves_style")
+            self?.onLeavesStyleChanged?(style)
+        }, for: .valueChanged)
+        leavesSwitch.addAction(UIAction { [weak self] action in
+            guard let toggle = action.sender as? UISwitch else { return }
+            UserDefaults.standard.set(toggle.isOn, forKey: "falling_leaves")
+            leavesStyleSegment.isHidden = !toggle.isOn
+            self?.onLeavesChanged?(toggle.isOn)
+        }, for: .valueChanged)
+        let leavesRow = UIStackView(arrangedSubviews: [leavesTitle, leavesSwitch])
+        leavesRow.axis = .horizontal
+        leavesRow.alignment = .center
+
         let stack = UIStackView(arrangedSubviews: [
-            titleRow, slider, dictionaryRow, dictionaryStack,
+            titleRow, slider, leavesRow, leavesStyleSegment,
+            dictionaryRow, dictionaryStack,
             heightTitle, heightSlider, llmRow, importButton, bulkButton
         ])
         stack.axis = .vertical
