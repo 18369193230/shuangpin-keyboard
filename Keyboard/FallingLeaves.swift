@@ -71,18 +71,18 @@ enum FallingLeavesStyle: String, CaseIterable {
     /// Snow and petals drift slower than leaves.
     fileprivate var velocity: CGFloat {
         switch self {
-        case .snow: return 17
-        case .sakura: return 21
-        case .maple, .ginkgo: return 26
-        case .willow: return 30
+        case .snow: return 50
+        case .sakura: return 60
+        case .maple, .ginkgo: return 75
+        case .willow: return 85
         }
     }
 
     fileprivate var scale: CGFloat {
         switch self {
-        case .snow: return 0.42
-        case .sakura: return 0.48
-        case .maple, .ginkgo, .willow: return 0.55
+        case .snow: return 0.24
+        case .sakura: return 0.27
+        case .maple, .ginkgo, .willow: return 0.3
         }
     }
 }
@@ -143,20 +143,20 @@ final class FallingLeavesView: UIView {
         style.colors.map { color in
             let cell = CAEmitterCell()
             cell.contents = image(style: style, color: color)?.cgImage
-            cell.birthRate = 1.1
-            cell.lifetime = 11
+            cell.birthRate = 0.42
+            cell.lifetime = 6
             cell.lifetimeRange = 3
             cell.velocity = style.velocity
             cell.velocityRange = 10
             // Straight down, with a gentle sideways sway from the
             // emission spread, a light wind, plus a slow spin.
             cell.emissionLongitude = .pi / 2
-            cell.emissionRange = 0.6
-            cell.xAcceleration = 6
+            cell.emissionRange = 0.9
+            cell.xAcceleration = 12
             cell.spin = 0.7
-            cell.spinRange = 1.2
+            cell.spinRange = 2.0
             cell.scale = style.scale
-            cell.scaleRange = 0.3
+            cell.scaleRange = 0.1
             cell.alphaRange = 0.25
             cell.alphaSpeed = -0.04
             return cell
