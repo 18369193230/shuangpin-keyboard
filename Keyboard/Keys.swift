@@ -67,6 +67,13 @@ final class KeyButton: UIControl {
     private var lastPoint: CGPoint = .zero
     private var touchBeganAt: TimeInterval = 0
     private var longPressTimer: Timer?
+    /// Uptime when the long-press timer was armed, to notice when the
+    /// main thread was too busy to fire it on time.
+    private var longPressScheduledAt: TimeInterval = 0
+    private var longPressDeferred = false
+    /// The long press fired and undid a touch-down letter; needed to
+    /// redo it if the touch turns out to have been a quick tap.
+    private var touchDownUndoneByLongPress = false
     private var isHighlightedKey = false
     private weak var activeTouch: UITouch?
     /// Additional fingers landing on this same key while the primary
@@ -282,6 +289,8 @@ final class KeyButton: UIControl {
         alternateFired = false
         touchDownFired = false
         longPressFired = false
+        longPressDeferred = false
+        touchDownUndoneByLongPress = false
         dragging = false
         dragArmed = false
         // Highlight before the (synchronous) candidate computation in
@@ -293,21 +302,45 @@ final class KeyButton: UIControl {
             onTap?()
         }
         if onLongPress != nil || !longPressOptions.isEmpty {
+            longPressScheduledAt = ProcessInfo.processInfo.systemUptime
             longPressTimer = Timer.scheduledTimer(withTimeInterval: 0.38, repeats: false) { [weak self] _ in
-                guard let self, !self.alternateFired, !self.dragging else { return }
-                self.longPressFired = true
-                self.dragArmed = false
-                self.hidePopup()
-                if self.touchDownFired {
-                    self.touchDownFired = false
-                    self.onUndoTouchDown?()
-                }
-                if !self.longPressOptions.isEmpty {
-                    self.showOptions()
-                } else {
-                    self.onLongPress?()
-                }
+                self?.longPressTimerFired()
             }
+        }
+    }
+
+    /// The timer runs on wall-clock time, touch events carry their own
+    /// timestamps. If the main thread stalled, this can fire before a
+    /// touch-up that happened earlier but is still queued, which would
+    /// turn a quick tap into a long press. When the timer is clearly
+    /// late, wait one short beat so the queued touch events are handled
+    /// first (touchesEnded invalidates this timer); a real hold still
+    /// becomes a long press, a few ms later at most.
+    private func longPressTimerFired() {
+        guard !alternateFired, !dragging else { return }
+        if !longPressDeferred {
+            let lateness = ProcessInfo.processInfo.systemUptime
+                - (longPressScheduledAt + 0.38)
+            if lateness > 0.01 {
+                longPressDeferred = true
+                longPressTimer = Timer.scheduledTimer(withTimeInterval: 0.03, repeats: false) { [weak self] _ in
+                    self?.longPressTimerFired()
+                }
+                return
+            }
+        }
+        longPressFired = true
+        dragArmed = false
+        hidePopup()
+        if touchDownFired {
+            touchDownFired = false
+            touchDownUndoneByLongPress = true
+            onUndoTouchDown?()
+        }
+        if !longPressOptions.isEmpty {
+            showOptions()
+        } else {
+            onLongPress?()
         }
     }
 
@@ -406,7 +439,22 @@ final class KeyButton: UIControl {
         longPressTimer?.invalidate()
         setHighlighted(false)
         hidePopup()
-        if optionsView != nil {
+        if optionsView != nil, activeTouch.timestamp - touchBeganAt < 0.36 {
+            // The touch's own timestamps say it lifted before the
+            // long-press delay: the timer only won because the main
+            // thread stalled. Finish it as the tap it was.
+            hideOptions()
+            longPressFired = false
+            if touchDownUndoneByLongPress {
+                touchDownUndoneByLongPress = false
+                onTap?()
+                onTouchUp?()
+            } else {
+                let point = activeTouch.location(in: self)
+                let moved = hypot(point.x - startPoint.x, point.y - startPoint.y)
+                if bounds.insetBy(dx: -14, dy: -14).contains(point), moved <= 32 { onTap?() }
+            }
+        } else if optionsView != nil {
             let picked = longPressOptions[selectedOption]
             hideOptions()
             onPickOption?(picked)
