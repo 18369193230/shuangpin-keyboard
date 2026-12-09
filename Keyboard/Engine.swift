@@ -212,6 +212,7 @@ final class Engine {
         fuzzyCache.removeAll()
         pairWordCache.removeAll()
         shortPrefixCache.removeAll()
+        assocCache.removeAll()
         if let db { sqlite3_close(db) }
         db = nil
         let path = dictionaryURL(id: id).path
@@ -631,6 +632,7 @@ final class Engine {
         queryCache.removeAll()
         fuzzyCache.removeAll()
         pairWordCache.removeAll()
+        assocCache.removeAll()
     }
 
     private var stmtCache: [String: OpaquePointer] = [:]
@@ -1170,12 +1172,14 @@ final class Engine {
         // Beam scoring read bigrams[previous]; drop just those results.
         let previousHash = previous.hashValue
         candidateCache.removeAll { $0.prevs.contains(previousHash) }
+        assocCache[previous] = nil
         if bigrams.count > 2200 {
             bigrams = Dictionary(uniqueKeysWithValues:
                 bigrams.sorted { ($0.value.values.max() ?? 0) > ($1.value.values.max() ?? 0) }
                     .prefix(1800).map { ($0.key, $0.value) })
             // Many rows dropped at once: forget everything derived.
             candidateCache.removeAll()
+            assocCache.removeAll()
         }
         schedulePersist()
     }
@@ -1185,6 +1189,19 @@ final class Engine {
     /// (entries starting with the word, remainder suggested),
     /// then common function words as filler.
     func associations(after word: String) -> [String] {
+        if let hit = assocCache[word] { return hit }
+        let result = computeAssociations(after: word)
+        assocCache[word] = result
+        return result
+    }
+
+    /// Memo for associations(after:): the result depends only on the
+    /// dictionary and bigrams[word], so it is dropped when the
+    /// dictionary changes, when learnBigram touches that word's row,
+    /// or on a memory warning.
+    private var assocCache = HalfEvictingCache<[String]>(limit: 300)
+
+    private func computeAssociations(after word: String) -> [String] {
         var result: [String] = []
         func add(_ text: String) {
             let t = text.trimmingCharacters(in: .whitespaces)
