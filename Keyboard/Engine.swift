@@ -57,7 +57,16 @@ final class Engine {
     private var db: OpaquePointer?
     private var userCounts: [String: Int] = [:]
     private var lastLearned: [String: Double] = [:]
+    /// Phrases the user actually picked for an exact code
+    /// (code -> text -> count). A picked sentence like 午安安 for
+    /// wuanan is not a dictionary entry: learn() recorded the whole
+    /// text, but no query ever boosted that whole text (beam rows
+    /// are its constituent words), so picking it three times
+    /// changed nothing. Remembering code -> picked text and
+    /// injecting it for that code is what makes it stick.
+    private var userPhrases: [String: [String: Int]] = [:]
     private let userCountsURL: URL
+    private let userPhrasesURL: URL
     private let dictsURL: URL
 
     static let catalogURL = URL(string: "https://jtcdm.xyz/shuangpin/manifest.json")!
@@ -71,10 +80,16 @@ final class Engine {
     private init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         userCountsURL = docs.appendingPathComponent("user_counts.json")
+        userPhrasesURL = docs.appendingPathComponent("user_phrases.json")
         dictsURL = docs.appendingPathComponent("dicts", isDirectory: true)
         if let data = try? Data(contentsOf: userCountsURL),
            let decoded = try? JSONDecoder().decode([String: Int].self, from: data) {
             userCounts = decoded
+        }
+        if let data = try? Data(contentsOf: userPhrasesURL),
+           let decoded = try? JSONDecoder()
+               .decode([String: [String: Int]].self, from: data) {
+            userPhrases = decoded
         }
         // Cached in memory: userBoost runs per candidate row per
         // keystroke, reading UserDefaults there was a typing lag source.
@@ -663,6 +678,17 @@ final class Engine {
                 .sorted { $0.1 > $1.1 }
         }
 
+        // What the user picked for this exact code before comes
+        // first: it is the strongest signal there is, and for a
+        // picked sentence that is not a dictionary entry it is the
+        // only path by which the pick can ever resurface.
+        if let phrases = userPhrases[buffer] {
+            for (text, count) in phrases
+                .sorted(by: { $0.value > $1.value }).prefix(3) {
+                add(text, buffer.count, 100_000 + count)
+            }
+        }
+
         let syllables = buffer.count / 2
         if buffer.count % 2 == 0 {
             let exactRows = boosted(exact(buffer, limit: 30))
@@ -674,16 +700,33 @@ final class Engine {
             if let bestExact = exactRows.first?.1 {
                 fuzzyRows = fuzzyRows.map { ($0.0, min($0.1, bestExact - 1)) }
             }
-            let wholeWord = (exactRows + fuzzyRows).sorted { $0.1 > $1.1 }
             let sentences = syllables >= 2 ? bestSentences(buffer) : []
             if syllables >= 3 {
+                // Exact whole words first, then beam sentences, then
+                // typo corrections. Putting sentences first let a
+                // beam-assembled 级不住 outrank the dictionary's exact
+                // 记不住 (4218) for jibuvu: a segmentation guess must
+                // never beat a word the dictionary has verbatim for
+                // the exact code typed. Fuzzy rows likewise stay
+                // behind the exact sentence (see dmha below).
+                for row in exactRows { add(row.0, buffer.count, row.1) }
                 for sentence in sentences.prefix(3) {
                     add(sentence.0, buffer.count, sentence.1)
                 }
-            }
-            for row in wholeWord { add(row.0, buffer.count, row.1) }
-            if syllables < 3, let sentence = sentences.first {
-                add(sentence.0, buffer.count, sentence.1)
+                for row in fuzzyRows { add(row.0, buffer.count, row.1) }
+            } else {
+                // Two syllables: exact whole words first, then the
+                // exact sentence, then typo corrections. Merging
+                // fuzzy rows into the whole-word list put them ahead
+                // of the sentence: dmha has no exact whole word, so
+                // the correction dmhw 电话 topped the list and the
+                // exact 点哈 sat behind every correction. A guessed
+                // typo must never outrank what was actually typed.
+                for row in exactRows { add(row.0, buffer.count, row.1) }
+                if let sentence = sentences.first {
+                    add(sentence.0, buffer.count, sentence.1)
+                }
+                for row in fuzzyRows { add(row.0, buffer.count, row.1) }
             }
             // Partial words: choose the first word, keep the rest composing.
             if syllables >= 2 {
@@ -848,9 +891,14 @@ final class Engine {
             }
         }
         var seen = Set<String>()
-        return dp[syllables].sorted { $0.0 > $1.0 }.filter {
-            !$0.1.isEmpty && seen.insert($0.1).inserted
-        }.prefix(5).map { ($0.1, $0.0) }
+        // The whole sentence text also carries its own learned
+        // count (learn() records the picked candidate verbatim);
+        // without this term that count was recorded but never read.
+        return dp[syllables]
+            .map { ($0.0 + userBoost($0.1), $0.1) }
+            .sorted { $0.0 > $1.0 }.filter {
+                !$0.1.isEmpty && seen.insert($0.1).inserted
+            }.prefix(5).map { ($0.1, $0.0) }
     }
 
     private func bestSentence(_ buffer: String) -> (String, Int)? {
@@ -970,6 +1018,12 @@ final class Engine {
     func resetFrequency(_ word: String) {
         userCounts.removeValue(forKey: word)
         lastLearned.removeValue(forKey: word)
+        for code in Array(userPhrases.keys) {
+            userPhrases[code]?.removeValue(forKey: word)
+            if userPhrases[code]?.isEmpty == true {
+                userPhrases.removeValue(forKey: code)
+            }
+        }
         candidateCache.removeAll()
         persistNow()
     }
@@ -1000,7 +1054,9 @@ final class Engine {
         let learnedSnapshot = lastLearned
         let bigramSnapshot = bigrams
         let countsSnapshot = userCounts
+        let phrasesSnapshot = userPhrases
         let countsURL = userCountsURL
+        let phrasesURL = userPhrasesURL
         Self.persistQueue.async {
             UserDefaults.standard.set(
                 learnedSnapshot, forKey: "user_last_learned")
@@ -1008,6 +1064,9 @@ final class Engine {
                 bigramSnapshot, forKey: "bigram_counts")
             if let data = try? JSONEncoder().encode(countsSnapshot) {
                 try? data.write(to: countsURL, options: .atomic)
+            }
+            if let data = try? JSONEncoder().encode(phrasesSnapshot) {
+                try? data.write(to: phrasesURL, options: .atomic)
             }
         }
     }
@@ -1056,6 +1115,23 @@ final class Engine {
         lastLearned[word] = Date().timeIntervalSince1970
         candidateCache.removeAll()
         schedulePersist()
+    }
+
+    /// Remember that `text` was picked for exactly `code`, so the
+    /// same code offers it first next time even when the text is a
+    /// composed sentence with no dictionary entry of its own.
+    func learnPhrase(code: String, text: String) {
+        guard code.count >= 2, !text.isEmpty, text != code else { return }
+        userPhrases[code, default: [:]][text, default: 0] += 1
+        candidateCache.removeAll()
+        schedulePersist()
+    }
+
+    /// Flush debounced learning persistence now (keyboard going
+    /// away): the 1s debounce otherwise loses the last picks if
+    /// the extension process is reaped before it fires.
+    func flushLearning() {
+        if persistWork != nil { persistNow() }
     }
 }
 
