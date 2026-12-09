@@ -120,6 +120,45 @@ private final class ExpandButton: UIButton {
 /// order cannot defeat the zone. Hidden whenever candidates <= 6.
 private final class ExpandTouchOverlay: UIView {}
 
+/// The real touch target of the expand zone. It is a child of
+/// TopBarView and TopBarView.hitTest hands it every touch inside
+/// its frame, so z-order, the candidate scroll view, the chevron
+/// button and constraint state cannot steal the tap. It reacts on
+/// touch-down and deliberately does not call super, so the touch
+/// is consumed here (no responder-chain forwarding).
+private final class ExpandZoneView: UIView {
+    var onTouchDown: (() -> Void)?
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isUserInteractionEnabled = true
+        isExclusiveTouch = false
+        isMultipleTouchEnabled = true
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        onTouchDown?()
+    }
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {}
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {}
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {}
+}
+
+/// Top bar that routes any touch inside the visible expand zone to
+/// the zone view BEFORE normal subview hit-testing runs. Pure
+/// geometry: deterministic regardless of subview order.
+private final class TopBarView: UIView {
+    weak var expandZone: UIView?
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        if !isHidden, alpha > 0.01, isUserInteractionEnabled,
+           let zone = expandZone, !zone.isHidden,
+           zone.frame.contains(point) {
+            return zone
+        }
+        return super.hitTest(point, with: event)
+    }
+}
+
 /// Fires on touch-down, not touch-up: expand must feel instant.
 private final class TouchDownGestureRecognizer: UIGestureRecognizer {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
@@ -202,7 +241,9 @@ final class KeyboardViewController: UIInputViewController {
             ? 0.75 : defaults.double(forKey: "haptic_intensity")
     }()
 
-    private let topBar = UIView()
+    private let topBar = TopBarView()
+    private let expandZone = ExpandZoneView()
+    private var lastExpandZoneTapAt: TimeInterval = 0
     private let toolbarStack = UIStackView()
     private let candidateContainer = UIView()
     private let numberPunctuationStack = UIStackView()
@@ -507,7 +548,9 @@ final class KeyboardViewController: UIInputViewController {
         // only when candidates > 6.
         expandTouchOverlay.backgroundColor = .clear
         expandTouchOverlay.isHidden = true
-        expandTouchOverlay.isUserInteractionEnabled = true
+        // Marker only: if it were interactive it would sit above
+        // topBar and win hit-testing, bypassing TopBarView.hitTest.
+        expandTouchOverlay.isUserInteractionEnabled = false
         expandTouchOverlay.isExclusiveTouch = false
         expandTouchOverlay.isMultipleTouchEnabled = true
         expandTouchOverlay.translatesAutoresizingMaskIntoConstraints = false
@@ -535,6 +578,19 @@ final class KeyboardViewController: UIInputViewController {
             expandTouchOverlay.trailingAnchor.constraint(
                 equalTo: view.trailingAnchor),
             expandTouchOverlay.widthAnchor.constraint(equalToConstant: 56)
+        ])
+        // Real touch target: right 56pt, full 46pt bar height, inside
+        // topBar; TopBarView.hitTest routes touches here first.
+        expandZone.translatesAutoresizingMaskIntoConstraints = false
+        expandZone.isHidden = true
+        expandZone.onTouchDown = { [weak self] in self?.expandZoneTapped() }
+        topBar.addSubview(expandZone)
+        topBar.expandZone = expandZone
+        NSLayoutConstraint.activate([
+            expandZone.topAnchor.constraint(equalTo: topBar.topAnchor),
+            expandZone.bottomAnchor.constraint(equalTo: topBar.bottomAnchor),
+            expandZone.trailingAnchor.constraint(equalTo: topBar.trailingAnchor),
+            expandZone.widthAnchor.constraint(equalToConstant: 56)
         ])
 
         // WeChat number-pad punctuation bar: replaces the toolbar
@@ -638,7 +694,7 @@ final class KeyboardViewController: UIInputViewController {
             collapse.topAnchor.constraint(
                 equalTo: expandOverlay.topAnchor),
             collapse.widthAnchor.constraint(equalToConstant: 80),
-            collapse.heightAnchor.constraint(equalToConstant: 42)
+            collapse.heightAnchor.constraint(equalToConstant: 46)
         ])
         let expandDelete = UIButton(type: .system)
         expandDelete.setTitle("⌫", for: .normal)
@@ -732,8 +788,14 @@ final class KeyboardViewController: UIInputViewController {
     /// which read as "expand zone hard to tap".
     @objc private func expandZoneTapped() {
         guard !buffer.isEmpty else { return }
+        // Two paths reach here (ExpandZoneView via TopBarView.hitTest,
+        // and the root recognizer as fallback); never toggle twice
+        // for one physical tap.
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastExpandZoneTapAt > 0.25 else { return }
         flushCandidateRefresh()
         guard !buffer.isEmpty, !candidates.isEmpty else { return }
+        lastExpandZoneTapAt = now
         feedback()
         candidateExpanded.toggle()
         expandFilterConsumed = 0
@@ -766,6 +828,12 @@ final class KeyboardViewController: UIInputViewController {
         // the top bar, above strip/toolbar/punctuation bar.
         if expandTouchOverlay.isHidden != expandHidden {
             expandTouchOverlay.isHidden = expandHidden
+        }
+        if expandZone.isHidden != expandHidden {
+            expandZone.isHidden = expandHidden
+        }
+        if !expandHidden, topBar.subviews.last !== expandZone {
+            topBar.bringSubviewToFront(expandZone)
         }
         if !expandHidden, view.subviews.last !== expandTouchOverlay {
             view.bringSubviewToFront(expandTouchOverlay)
