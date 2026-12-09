@@ -107,6 +107,7 @@ def main():
         [(code, word, score) for (code, word), score in entries.items()],
     )
     db.execute("CREATE INDEX idx_code ON entries (code, score DESC)")
+    db.execute("CREATE INDEX idx_word ON entries (word, score DESC)")
     db.commit()
     db.execute("VACUUM")
     db.close()
