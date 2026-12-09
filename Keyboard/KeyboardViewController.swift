@@ -89,6 +89,32 @@ private final class CandidateButton: UIButton {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
+/// Candidate strip scroll view. Two jobs, both invisible:
+/// 1) A 1% black background (set in setup) so blank strip pixels
+///    receive touches at all (fully transparent pixels in a keyboard
+///    extension are passed to the host app, see expandTouchOverlay).
+/// 2) Touches in the 2pt gaps BETWEEN two visible candidates go to
+///    the nearer one (split at the gap midline). Blank space before
+///    the first or after the last candidate stays with the scroll
+///    view: it can scroll, never commits.
+private final class CandidateStripScrollView: UIScrollView {
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        let hit = super.hitTest(point, with: event)
+        guard hit === self else { return hit }
+        let buttons = subviews
+            .compactMap { $0 as? CandidateButton }
+            .filter { !$0.isHidden && $0.alpha > 0.01 }
+            .sorted { $0.frame.minX < $1.frame.minX }
+        for (left, right) in zip(buttons, buttons.dropFirst()) {
+            guard point.x >= left.frame.maxX,
+                  point.x < right.frame.minX else { continue }
+            let midline = (left.frame.maxX + right.frame.minX) / 2
+            return point.x < midline ? left : right
+        }
+        return hit
+    }
+}
+
 /// Expand zone marker: transparent 56x46 block at the keyboard's
 /// top-right (WeChat width, user-set). It no longer handles touches
 /// itself: relying on this view winning hit-testing kept failing on
@@ -185,7 +211,7 @@ final class KeyboardViewController: UIInputViewController {
     private let candidateContainer = UIView()
     private let numberPunctuationStack = UIStackView()
     private var emojiReturnPanel: Panel = .letters
-    private let candidateScroll = UIScrollView()
+    private let candidateScroll = CandidateStripScrollView()
     private let expandButton = UIButton(type: .system)
     private let expandTouchOverlay = ExpandTouchOverlay()
     private let clearAssocButton = UIButton(type: .system)
@@ -391,6 +417,7 @@ final class KeyboardViewController: UIInputViewController {
         }
 
         candidateScroll.showsHorizontalScrollIndicator = false
+        candidateScroll.backgroundColor = UIColor(white: 0, alpha: 0.01)
         candidateScroll.showsVerticalScrollIndicator = false
         candidateScroll.delaysContentTouches = false
         candidateScroll.canCancelContentTouches = true
