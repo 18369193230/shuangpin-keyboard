@@ -488,7 +488,7 @@ final class DeleteKey: UIControl {
         }
         if paragraphDeleted { return }
         let x = activeTouch.location(in: superview).x
-        if abs(x - anchorX) > 8 {
+        if abs(x - anchorX) > 24 {
             repeatTimer?.invalidate()
             repeatTimer = nil
         }
