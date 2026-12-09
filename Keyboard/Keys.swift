@@ -5,6 +5,7 @@ func makeGlassView() -> UIVisualEffectView? {
     if #available(iOS 26.0, *) {
         let effect = UIGlassEffect(style: .regular)
         effect.isInteractive = true
+        effect.tintColor = UIColor.white.withAlphaComponent(0.35)
         let view = UIVisualEffectView(effect: effect)
         view.isUserInteractionEnabled = false
         view.layer.cornerRadius = 11
@@ -218,6 +219,7 @@ final class KeyButton: UIControl {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let touch = touches.first else { return }
         // Force takeover: a stale touch must never wedge the key.
+        if touchDownFired { touchDownFired = false; onTouchUp?() }
         longPressTimer?.invalidate()
         dragArmTimer?.invalidate()
         activeTouch = touch
@@ -238,11 +240,6 @@ final class KeyButton: UIControl {
                 else { return }
                 self.dragArmed = true
                 self.startPoint = self.lastPoint
-                self.hidePopup()
-                if self.touchDownFired {
-                    self.touchDownFired = false
-                    self.onUndoTouchDown?()
-                }
                 self.onDragArmed?()
             }
         }
@@ -300,7 +297,7 @@ final class KeyButton: UIControl {
                 // Distance-based detection, no hold wait: a clear slide
                 // (>18pt) starts cursor control immediately; after the
                 // short hold gate, even 6pt counts for fine adjustment.
-                let threshold: CGFloat = dragArmed ? 10 : 26
+                let threshold: CGFloat = dragArmed ? 10 : 34
                 if !upwardAlternate,
                    hypot(translation.x, translation.y) > threshold {
                     dragging = true
@@ -333,10 +330,7 @@ final class KeyButton: UIControl {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        let endedTouch = activeTouch ?? touches.first
-        guard let activeTouch = endedTouch else {
-            setHighlighted(false); hidePopup(); return
-        }
+        guard let activeTouch, touches.contains(activeTouch) else { return }
         self.activeTouch = nil
         longPressTimer?.invalidate()
         dragArmTimer?.invalidate()
@@ -349,20 +343,21 @@ final class KeyButton: UIControl {
         } else if dragging {
             dragging = false
             onDragEnded?()
-        } else if !alternateFired && !longPressFired && !dragArmed && !touchDownFired {
+        } else if !alternateFired && !longPressFired && !touchDownFired {
             // Less sensitive tap: finger must lift inside the key and not
             // have wandered, so fast typing does not graze neighbour keys.
             do {
                 let point = activeTouch.location(in: self)
                 let moved = hypot(point.x - startPoint.x, point.y - startPoint.y)
-                if bounds.insetBy(dx: -8, dy: -8).contains(point), moved <= 20 { onTap?() }
+                if bounds.insetBy(dx: -14, dy: -14).contains(point), moved <= 32 { onTap?() }
             }
         }
         dragArmed = false
-        onTouchUp?()
+        if touchDownFired { touchDownFired = false; onTouchUp?() }
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let activeTouch, touches.contains(activeTouch) else { return }
         self.activeTouch = nil
         longPressTimer?.invalidate()
         dragArmTimer?.invalidate()
@@ -374,6 +369,7 @@ final class KeyButton: UIControl {
             dragging = false
             onDragEnded?()
         }
+        if touchDownFired { touchDownFired = false; onTouchUp?() }
     }
 }
 
