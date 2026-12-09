@@ -125,6 +125,8 @@ final class FallingLeavesView: UIView {
     private var lastTimestamp: CFTimeInterval = 0
     private var isRunning = false
     private var isPaused = false
+    private var typingPaused = false
+    private var resumeWork: DispatchWorkItem?
     private let particleCount = 10
 
     override init(frame: CGRect) {
@@ -163,12 +165,15 @@ final class FallingLeavesView: UIView {
         guard displayLink == nil else { return }
         lastTimestamp = 0
         let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
-        link.preferredFramesPerSecond = 30
+        link.preferredFramesPerSecond = 20
         link.add(to: .main, forMode: .common)
         displayLink = link
     }
 
     func stop() {
+        resumeWork?.cancel()
+        resumeWork = nil
+        typingPaused = false
         isRunning = false
         displayLink?.invalidate()
         displayLink = nil
@@ -179,8 +184,27 @@ final class FallingLeavesView: UIView {
     /// keyboard, so nothing animates (or recomposites glass) unseen.
     func setPaused(_ paused: Bool) {
         isPaused = paused
-        displayLink?.isPaused = paused
+        displayLink?.isPaused = isPaused || typingPaused
         lastTimestamp = 0
+    }
+
+    /// Freeze while typing: moving leaves behind ~30 glass keycaps
+    /// force every keycap to recomposite its backdrop each frame,
+    /// which is the main visual lag while keys are being pressed.
+    /// Leaves resume shortly after the last keystroke.
+    func pauseBriefly() {
+        guard isRunning else { return }
+        typingPaused = true
+        displayLink?.isPaused = true
+        resumeWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.typingPaused = false
+            self.lastTimestamp = 0
+            self.displayLink?.isPaused = self.isPaused
+        }
+        resumeWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7, execute: work)
     }
 
     private func rebuildParticles() {
@@ -234,7 +258,7 @@ final class FallingLeavesView: UIView {
     }
 
     @objc private func tick(_ link: CADisplayLink) {
-        guard isRunning, !isPaused, bounds.width > 0 else { return }
+        guard isRunning, !isPaused, !typingPaused, bounds.width > 0 else { return }
         if lastTimestamp == 0 { lastTimestamp = link.timestamp; return }
         let dt = CGFloat(min(link.timestamp - lastTimestamp, 0.05))
         lastTimestamp = link.timestamp
