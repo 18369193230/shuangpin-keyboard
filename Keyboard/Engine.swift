@@ -616,6 +616,12 @@ final class Engine {
         for row in boosted(prefix(buffer, limit: 30)) {
             add(row.0, buffer.count, row.1)
         }
+        // Mixed Chinese/English: offer the raw letters as a candidate
+        // (hello) after the Chinese ones, so space still picks Chinese
+        // first but English is one tap away without switching mode.
+        if buffer.count >= 3 {
+            add(buffer, buffer.count, 0)
+        }
         return Array(result.prefix(60))
     }
 
@@ -697,16 +703,16 @@ final class Engine {
                     let j = i + length
                     if j > syllables { break }
                     let code = String(chars[(i * 2)..<(j * 2)])
-                    for row in exact(code, limit: 5) {
+                    for row in exact(code, limit: 8) {
                         let value = current.0 + row.1
-                            + userBoost(row.0) - 9500
+                            + userBoost(row.0) - 8500
                         dp[j].append((value, current.1 + row.0))
                     }
                 }
             }
             if i + 1 <= syllables {
                 dp[i + 1] = Array(dp[i + 1]
-                    .sorted { $0.0 > $1.0 }.prefix(24))
+                    .sorted { $0.0 > $1.0 }.prefix(40))
             }
         }
         var seen = Set<String>()
@@ -798,11 +804,14 @@ final class Engine {
     private func userBoost(_ word: String) -> Int {
         let count = min(userCounts[word] ?? 0, 30)
         guard count > 0 else { return 0 }
+        // One pick should visibly move a word up; a few picks put it
+        // first. 900/use for the first ten, then taper.
+        let base = min(count, 10) * 900 + max(0, count - 10) * 200
         let last = (UserDefaults.standard.dictionary(
             forKey: "user_last_learned") as? [String: Double])?[word] ?? 0
         let ageDays = (Date().timeIntervalSince1970 - last) / 86400
         let factor = ageDays < 7 ? 1.0 : (ageDays < 30 ? 0.6 : 0.3)
-        return Int(Double(count * 600) * factor)
+        return Int(Double(base) * factor)
     }
 
     /// Long-press a candidate to forget its personal frequency.
@@ -815,6 +824,30 @@ final class Engine {
         candidateCache.removeAll()
         if let data = try? JSONEncoder().encode(userCounts) {
             try? data.write(to: userCountsURL, options: .atomic)
+        }
+    }
+
+    /// Learn the words inside a committed sentence (greedy longest
+    /// dictionary match), so sentence picks also train word frequency.
+    func learnSentence(_ text: String) {
+        guard text.count >= 3 else { return }
+        let chars = Array(text)
+        var i = 0
+        while i < chars.count {
+            var matched: String?
+            for length in stride(from: min(4, chars.count - i), through: 2, by: -1) {
+                let word = String(chars[i..<(i + length)])
+                let rows = query(
+                    sql: "SELECT word, score FROM entries WHERE word = ? LIMIT ?",
+                    bind: word, limit: 1)
+                if !rows.isEmpty { matched = word; break }
+            }
+            if let matched {
+                if matched != text { learn(matched) }
+                i += matched.count
+            } else {
+                i += 1
+            }
         }
     }
 
