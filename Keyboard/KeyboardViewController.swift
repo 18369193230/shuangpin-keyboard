@@ -15,6 +15,7 @@ private final class CandidateButton: UIButton {
     static var suppressTapSetAt: Date?
     private var touchStart: CGPoint?
     private var touchStartAt: Date?
+    private var touchStartTimestamp: TimeInterval?
     private var touchCancelled = false
     /// Handler captured at touch-down: a deferred candidate
     /// refresh between down and up rebuilds the pooled buttons
@@ -37,6 +38,7 @@ private final class CandidateButton: UIButton {
         super.touchesBegan(touches, with: event)
         touchStart = touches.first?.location(in: nil)
         touchStartAt = Date()
+        touchStartTimestamp = touches.first?.timestamp
         touchCancelled = false
         tapHandlerAtBegan = onTap
     }
@@ -57,7 +59,10 @@ private final class CandidateButton: UIButton {
               let now = touches.first?.location(in: nil),
               hypot(now.x - start.x, now.y - start.y) <= 14,
               // Long-press reset (0.5s hold) must not also commit.
-              let at = touchStartAt, Date().timeIntervalSince(at) < 0.49,
+              let at = touchStartAt,
+              let beganTimestamp = touchStartTimestamp,
+              let endedTimestamp = touches.first?.timestamp,
+              endedTimestamp - beganTimestamp < 0.49,
               // Suppress only the drag's own touch (began before
               // the drag ended), never a fresh tap after a flick.
               !(CandidateButton.suppressTapSetAt.map { at <= $0 } ?? false)
