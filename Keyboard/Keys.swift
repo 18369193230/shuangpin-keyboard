@@ -1,5 +1,19 @@
 import UIKit
 
+/// iOS 26+ Liquid Glass backing for keys; nil on older systems.
+func makeGlassView() -> UIVisualEffectView? {
+    if #available(iOS 26.0, *) {
+        let effect = UIGlassEffect(style: .regular)
+        effect.isInteractive = true
+        let view = UIVisualEffectView(effect: effect)
+        view.isUserInteractionEnabled = false
+        view.layer.cornerRadius = 11
+        view.clipsToBounds = true
+        return view
+    }
+    return nil
+}
+
 /// A keyboard key: tap fires `onTap`, swipe up fires `onAlternate`,
 /// long press fires `onLongPress` when set. Shows a popup preview while touched.
 final class KeyButton: UIControl {
@@ -28,6 +42,7 @@ final class KeyButton: UIControl {
     }
     var highlightedBackground: UIColor = UIColor.systemGray2
 
+    private let glassView = makeGlassView()
     private let mainLabel = UILabel()
     private let altLabel = UILabel()
     private let hintLabel = UILabel()
@@ -59,6 +74,7 @@ final class KeyButton: UIControl {
         layer.shadowOpacity = 0.28
         layer.shadowRadius = 0.5
         backgroundColor = keyBackground
+        if let glassView { addSubview(glassView) }
 
         mainLabel.text = title
         mainLabel.font = bold ? .systemFont(ofSize: fontSize, weight: .medium)
@@ -93,6 +109,7 @@ final class KeyButton: UIControl {
         super.layoutSubviews()
         layer.shadowPath = UIBezierPath(
             roundedRect: bounds, cornerRadius: layer.cornerRadius).cgPath
+        glassView?.frame = bounds
         altLabel.frame = CGRect(x: 0, y: 2, width: bounds.width, height: 14)
         hintLabel.frame = CGRect(x: 1, y: bounds.height - 15, width: bounds.width - 2, height: 13)
         if altLabel.text != nil, hintLabel.text != nil {
@@ -386,6 +403,7 @@ final class DeleteKey: UIControl {
     private var isHighlightedKey = false
     private weak var activeTouch: UITouch?
     private let step: CGFloat = 28
+    private let glassView = makeGlassView()
 
     init() {
         super.init(frame: .zero)
@@ -399,6 +417,7 @@ final class DeleteKey: UIControl {
         layer.shadowRadius = 0.5
         backgroundColor = keyBackground
         isMultipleTouchEnabled = true
+        if let glassView { addSubview(glassView) }
         label.text = "⌫"
         label.font = .systemFont(ofSize: 22)
         label.textAlignment = .center
@@ -412,6 +431,7 @@ final class DeleteKey: UIControl {
         super.layoutSubviews()
         layer.shadowPath = UIBezierPath(
             roundedRect: bounds, cornerRadius: layer.cornerRadius).cgPath
+        glassView?.frame = bounds
         label.frame = bounds
     }
 
