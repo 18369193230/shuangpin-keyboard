@@ -8,19 +8,49 @@ private final class CandidateButton: UIButton {
     /// Set when a strip drag ends so the touch-up that ends the
     /// drag does not also select the candidate under the finger.
     static var suppressTapUntil: Date?
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        // Fire on touch-down like the letter keys: touchUpInside
-        // was cancelled by finger micro-movement, strip pan moving
-        // content under the finger, or a deferred candidate
-        // refresh rebuilding frames between down and up -- all
-        // read as insensitive candidate taps. Drag suppression
-        // still applies: a tap right after a strip drag is eaten.
-        addAction(UIAction { [weak self] _ in
-            if let until = CandidateButton.suppressTapUntil,
-               Date() < until { return }
-            self?.onTap?()
-        }, for: .touchDown)
+    private var touchStart: CGPoint?
+    private var touchStartAt: Date?
+    private var touchCancelled = false
+    // Custom touch handling, NOT touchDown (1.0.39: sliding the
+    // strip touched a word and committed it instantly, strip
+    // could not slide) and NOT touchUpInside (cancelled by
+    // micro-movement / strip pan / deferred rebuild, insensitive).
+    // Record on down, cancel if the finger moves >10pt in window
+    // coordinates (strip pan moves content under the finger, so
+    // button-local coordinates would lie), fire on up. A quick
+    // light tap fires; a slide never does.
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        touchStart = touches.first?.location(in: nil)
+        touchStartAt = Date()
+        touchCancelled = false
+        if let until = CandidateButton.suppressTapUntil, Date() < until {
+            touchCancelled = true
+        }
+    }
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let start = touchStart,
+              let now = touches.first?.location(in: nil) else { return }
+        if hypot(now.x - start.x, now.y - start.y) > 10 {
+            touchCancelled = true
+        }
+    }
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        defer { touchStart = nil; touchStartAt = nil }
+        guard !touchCancelled,
+              let start = touchStart,
+              let now = touches.first?.location(in: nil),
+              hypot(now.x - start.x, now.y - start.y) <= 10,
+              // Long-press reset (>=0.5s hold) must not also commit.
+              let at = touchStartAt, Date().timeIntervalSince(at) < 0.45,
+              let until = CandidateButton.suppressTapUntil.map({ Date() >= $0 }) ?? true,
+              until
+        else { return }
+        onTap?()
+    }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        touchStart = nil
+        touchStartAt = nil
+        touchCancelled = true
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
@@ -425,7 +455,7 @@ final class KeyboardViewController: UIInputViewController {
                 equalTo: candidateContainer.bottomAnchor),
             expandButton.trailingAnchor.constraint(
                 equalTo: candidateContainer.trailingAnchor),
-            expandButton.widthAnchor.constraint(equalToConstant: 96),
+            expandButton.widthAnchor.constraint(equalToConstant: 56),
             clearAssocButton.topAnchor.constraint(
                 equalTo: candidateContainer.topAnchor),
             clearAssocButton.bottomAnchor.constraint(
@@ -444,22 +474,30 @@ final class KeyboardViewController: UIInputViewController {
         expandTouchOverlay.isHidden = true
         expandTouchOverlay.translatesAutoresizingMaskIntoConstraints = false
         expandTouchOverlay.onTouchDown = { [weak self] in
-            guard let self, !self.buffer.isEmpty,
+            guard let self else { return }
+            // Candidates compute deferred to next runloop; a fast
+            // tap on the chevron could see stale count <= 6 and
+            // silently do nothing. Flush first.
+            self.flushCandidateRefresh()
+            guard !self.buffer.isEmpty,
                   self.candidates.count > 6 else { return }
             self.feedback()
             self.candidateExpanded.toggle()
             self.expandFilterConsumed = 0
             self.refreshTopBar()
         }
-        topBar.addSubview(expandTouchOverlay)
+        // View-level, not topBar subview: topBar subview order /
+        // hidden state kept defeating this zone on device. Pinned
+        // to the keyboard view's top-right 96x46, brought to front
+        // on every refresh while visible.
+        view.addSubview(expandTouchOverlay)
         NSLayoutConstraint.activate([
             expandTouchOverlay.topAnchor.constraint(
-                equalTo: topBar.topAnchor),
-            expandTouchOverlay.bottomAnchor.constraint(
-                equalTo: topBar.bottomAnchor),
+                equalTo: view.topAnchor),
+            expandTouchOverlay.heightAnchor.constraint(equalToConstant: 46),
             expandTouchOverlay.trailingAnchor.constraint(
-                equalTo: topBar.trailingAnchor),
-            expandTouchOverlay.widthAnchor.constraint(equalToConstant: 96)
+                equalTo: view.trailingAnchor),
+            expandTouchOverlay.widthAnchor.constraint(equalToConstant: 56)
         ])
 
         // WeChat number-pad punctuation bar: replaces the toolbar
@@ -676,8 +714,8 @@ final class KeyboardViewController: UIInputViewController {
         if expandTouchOverlay.isHidden != expandHidden {
             expandTouchOverlay.isHidden = expandHidden
         }
-        if !expandHidden, topBar.subviews.last !== expandTouchOverlay {
-            topBar.bringSubviewToFront(expandTouchOverlay)
+        if !expandHidden, view.subviews.last !== expandTouchOverlay {
+            view.bringSubviewToFront(expandTouchOverlay)
         }
         let clearHidden = !(buffer.isEmpty && calcCandidates.isEmpty
                             && (!assocSuggestions.isEmpty
