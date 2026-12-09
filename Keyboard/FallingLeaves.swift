@@ -9,6 +9,13 @@ enum FallingLeavesStyle: String, CaseIterable {
     case sakura
     case snow
     case willow
+    /// All five concrete styles mixed together; each particle picks a
+    /// random one when it (re)spawns.
+    case mixed
+
+    /// The drawable styles; `.mixed` resolves to one of these per leaf.
+    static let concreteStyles: [FallingLeavesStyle] =
+        [.maple, .ginkgo, .sakura, .snow, .willow]
 
     var title: String {
         switch self {
@@ -17,6 +24,7 @@ enum FallingLeavesStyle: String, CaseIterable {
         case .sakura: return "樱花"
         case .snow: return "雪花"
         case .willow: return "柳叶"
+        case .mixed: return "混合"
         }
     }
 
@@ -58,6 +66,10 @@ enum FallingLeavesStyle: String, CaseIterable {
                 UIColor(red: 0.78, green: 0.88, blue: 1.00, alpha: 1),
                 UIColor(red: 0.94, green: 0.97, blue: 1.00, alpha: 1),
             ]
+        case .mixed:
+            // Never used directly: mixed particles resolve to a
+            // concrete style first. Maple palette as a safe fallback.
+            return FallingLeavesStyle.maple.colors
         case .willow:
             return [
                 UIColor(red: 0.30, green: 0.68, blue: 0.28, alpha: 1),
@@ -75,6 +87,7 @@ enum FallingLeavesStyle: String, CaseIterable {
         case .sakura: return 60
         case .maple, .ginkgo: return 75
         case .willow: return 85
+        case .mixed: return 70
         }
     }
 
@@ -82,84 +95,175 @@ enum FallingLeavesStyle: String, CaseIterable {
         switch self {
         case .snow: return 0.24
         case .sakura: return 0.27
-        case .maple, .ginkgo, .willow: return 0.3
+        case .maple, .ginkgo, .willow, .mixed: return 0.3
         }
     }
 }
 
 /// Decorative particles drifting down behind the keys. Pure
 /// decoration: never intercepts touches.
+///
+/// Hand-rolled instead of CAEmitterLayer: the emitter version only
+/// produced a couple of leaves in one corner and then stopped
+/// (beginTime pre-roll + low birthRate interaction). Ten image views
+/// driven by a display link are deterministic and cheap.
 final class FallingLeavesView: UIView {
-    private let emitter = CAEmitterLayer()
+    private struct Particle {
+        let view: UIImageView
+        var x: CGFloat
+        var y: CGFloat
+        var speed: CGFloat
+        var swayPhase: CGFloat
+        var swayAmplitude: CGFloat
+        var rotation: CGFloat
+        var spin: CGFloat
+    }
+
     private(set) var style: FallingLeavesStyle
+    private var particles: [Particle] = []
+    private var displayLink: CADisplayLink?
+    private var lastTimestamp: CFTimeInterval = 0
     private var isRunning = false
+    private var isPaused = false
+    private let particleCount = 10
 
     override init(frame: CGRect) {
         style = .saved
         super.init(frame: frame)
         isUserInteractionEnabled = false
         backgroundColor = .clear
-        emitter.emitterShape = .line
-        emitter.renderMode = .unordered
-        emitter.emitterCells = Self.makeCells(style: style)
-        layer.addSublayer(emitter)
-        stop()
+        clipsToBounds = true
+        rebuildParticles()
+        isHidden = true
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        emitter.frame = bounds
-        emitter.emitterPosition = CGPoint(x: bounds.midX, y: -24)
-        emitter.emitterSize = CGSize(width: bounds.width, height: 1)
+        // Particles seeded before bounds were known get redistributed
+        // across the real keyboard size once it is laid out.
+        if isRunning, bounds.width > 0,
+           particles.contains(where: { $0.x > bounds.width }) {
+            seedPositions(distributed: true)
+        }
     }
 
-    /// Swap the particle style; takes effect immediately when running
-    /// (pre-rolled, so the new style is already mid-air).
     func setStyle(_ newStyle: FallingLeavesStyle) {
         guard newStyle != style else { return }
         style = newStyle
-        emitter.emitterCells = Self.makeCells(style: style)
-        if isRunning { start() }
+        rebuildParticles()
+        if isRunning { seedPositions(distributed: true) }
     }
 
     func start() {
         isRunning = true
         isHidden = false
-        emitter.birthRate = 1
-        // Pre-roll so particles are already mid-air when the keyboard
-        // opens instead of starting from an empty sky.
-        emitter.beginTime = CACurrentMediaTime() - 6
+        seedPositions(distributed: true)
+        guard displayLink == nil else { return }
+        lastTimestamp = 0
+        let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+        link.preferredFramesPerSecond = 30
+        link.add(to: .main, forMode: .common)
+        displayLink = link
     }
 
     func stop() {
         isRunning = false
-        emitter.birthRate = 0
+        displayLink?.invalidate()
+        displayLink = nil
         isHidden = true
     }
 
-    private static func makeCells(style: FallingLeavesStyle) -> [CAEmitterCell] {
-        style.colors.map { color in
-            let cell = CAEmitterCell()
-            cell.contents = image(style: style, color: color)?.cgImage
-            cell.birthRate = 0.42
-            cell.lifetime = 6
-            cell.lifetimeRange = 3
-            cell.velocity = style.velocity
-            cell.velocityRange = 10
-            // Straight down, with a gentle sideways sway from the
-            // emission spread, a light wind, plus a slow spin.
-            cell.emissionLongitude = .pi / 2
-            cell.emissionRange = 0.9
-            cell.xAcceleration = 12
-            cell.spin = 0.7
-            cell.spinRange = 2.0
-            cell.scale = style.scale
-            cell.scaleRange = 0.1
-            cell.alphaRange = 0.25
-            cell.alphaSpeed = -0.04
-            return cell
+    /// Pause while the opaque expanded-candidate overlay covers the
+    /// keyboard, so nothing animates (or recomposites glass) unseen.
+    func setPaused(_ paused: Bool) {
+        isPaused = paused
+        displayLink?.isPaused = paused
+        lastTimestamp = 0
+    }
+
+    private func rebuildParticles() {
+        particles.forEach { $0.view.removeFromSuperview() }
+        particles = (0..<particleCount).map { index in
+            let leafStyle = resolvedStyle()
+            let color = leafStyle.colors[index % leafStyle.colors.count]
+            let imageView = UIImageView(
+                image: Self.image(style: leafStyle, color: color))
+            let size = CGFloat.random(in: 18...26)
+            imageView.frame = CGRect(x: 0, y: 0, width: size, height: size)
+            imageView.alpha = 0.85
+            addSubview(imageView)
+            return Particle(
+                view: imageView, x: 0, y: 0,
+                speed: leafStyle.velocity * CGFloat.random(in: 0.8...1.2),
+                swayPhase: CGFloat.random(in: 0...(2 * .pi)),
+                swayAmplitude: CGFloat.random(in: 10...22),
+                rotation: CGFloat.random(in: 0...(2 * .pi)),
+                spin: CGFloat.random(in: -0.8...0.8))
+        }
+    }
+
+    /// In mixed mode each leaf independently picks one of the five
+    /// concrete styles; otherwise every leaf uses the chosen style.
+    private func resolvedStyle() -> FallingLeavesStyle {
+        guard style == .mixed else { return style }
+        return FallingLeavesStyle.concreteStyles.randomElement() ?? .maple
+    }
+
+    /// Re-roll a respawning leaf's look (mixed mode: new random style,
+    /// color and fall speed; single style: fresh color/speed variety).
+    private func restyle(_ particle: inout Particle) {
+        let leafStyle = resolvedStyle()
+        let color = leafStyle.colors.randomElement() ?? .systemOrange
+        particle.view.image = Self.image(style: leafStyle, color: color)
+        particle.speed = leafStyle.velocity * CGFloat.random(in: 0.8...1.2)
+    }
+
+    private func seedPositions(distributed: Bool) {
+        let width = max(bounds.width, 320)
+        let height = max(bounds.height, 300)
+        for index in particles.indices {
+            particles[index].x = CGFloat.random(in: 0...width)
+            particles[index].y = distributed
+                ? CGFloat(index) / CGFloat(particleCount) * height
+                    + CGFloat.random(in: -20...20)
+                : -30
+        }
+        applyTransforms(time: 0)
+    }
+
+    @objc private func tick(_ link: CADisplayLink) {
+        guard isRunning, !isPaused, bounds.width > 0 else { return }
+        if lastTimestamp == 0 { lastTimestamp = link.timestamp; return }
+        let dt = CGFloat(min(link.timestamp - lastTimestamp, 0.05))
+        lastTimestamp = link.timestamp
+        for index in particles.indices {
+            particles[index].y += particles[index].speed * dt
+            // Gentle wind: steady drift to the right.
+            particles[index].x += 9 * dt
+            particles[index].rotation += particles[index].spin * dt
+            if particles[index].y > bounds.height + 30 {
+                particles[index].y = -30
+                particles[index].x = CGFloat.random(in: -20...(bounds.width - 40))
+                // Respawn: in mixed mode the leaf comes back as a
+                // newly randomized style.
+                restyle(&particles[index])
+            }
+            if particles[index].x > bounds.width + 30 {
+                particles[index].x = -30
+            }
+        }
+        applyTransforms(time: CGFloat(link.timestamp))
+    }
+
+    private func applyTransforms(time: CGFloat) {
+        for particle in particles {
+            let sway = sin(time * 1.4 + particle.swayPhase)
+                * particle.swayAmplitude
+            particle.view.center = CGPoint(x: particle.x + sway, y: particle.y)
+            particle.view.transform = CGAffineTransform(
+                rotationAngle: particle.rotation)
         }
     }
 
@@ -171,6 +275,7 @@ final class FallingLeavesView: UIView {
         case .sakura: return sakuraImage(color: color)
         case .snow: return snowflakeImage(color: color)
         case .willow: return willowLeafImage(color: color)
+        case .mixed: return mapleLeafImage(color: color)
         }
     }
 
