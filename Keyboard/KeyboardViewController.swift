@@ -1086,9 +1086,14 @@ final class KeyboardViewController: UIInputViewController {
             return
         }
         if buffer.isEmpty, let paste = pendingPaste {
+            // Display only a truncated preview at the normal
+            // candidate font size; the tap handler below still
+            // inserts the complete pasteboard text.
+            let displayTitle = truncatedPasteTitle(paste)
             setStrip(count: 1) { button, _ in
-                styleStripButton(button, title: paste,
-                                 green: true, semibold: false)
+                styleStripButton(button, title: displayTitle,
+                                 green: true, semibold: false,
+                                 shrinkToFit: false)
                 button.tag = 0
                 button.onTap = { [weak self] in
                     guard let self else { return }
@@ -1175,6 +1180,43 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
+    /// One-line preview for the paste candidate, truncated with an
+    /// ellipsis to the strip's visible width at the normal 20pt
+    /// candidate font. Never shrinks the font to squeeze a long
+    /// link into the bar; insertion uses the untruncated text.
+    private func truncatedPasteTitle(_ paste: String) -> String {
+        let normalized = paste
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        let stripWidth = candidateScroll.bounds.width > 0
+            ? candidateScroll.bounds.width : 340
+        // Candidate buttons have 12pt content insets on each side.
+        let maxTextWidth = max(80, stripWidth - 24)
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: Self.stripFont
+        ]
+        func width(of text: String) -> CGFloat {
+            (text as NSString).size(withAttributes: attributes).width
+        }
+        guard width(of: normalized) > maxTextWidth else {
+            return normalized
+        }
+        let ellipsis = "…"
+        var low = 0
+        var high = normalized.count
+        while low < high {
+            let mid = (low + high + 1) / 2
+            let prefix = String(normalized.prefix(mid))
+            if width(of: prefix + ellipsis) <= maxTextWidth {
+                low = mid
+            } else {
+                high = mid - 1
+            }
+        }
+        return String(normalized.prefix(low)) + ellipsis
+    }
+
     /// Candidate strip buttons live permanently in the stack and are
     /// updated in place: tearing down and re-adding up to 20 arranged
     /// subviews (plus re-measuring every title) on each keystroke was
@@ -1211,10 +1253,10 @@ final class KeyboardViewController: UIInputViewController {
                     }
                     stripWidthCache[widthKey] = width
                 }
-                // A single very long item (paste candidate) fits the
-                // visible width and shrinks its font instead of
-                // becoming an endless scroll; long sentence
-                // candidates are capped per button.
+                // A single item (paste candidate) fits the visible
+                // width; its title is pre-truncated with an ellipsis
+                // at the normal font size instead of shrinking.
+                // Long sentence candidates are capped per button.
                 if count == 1, candidateScroll.bounds.width > 0 {
                     width = min(width, candidateScroll.bounds.width)
                 } else {
@@ -1260,7 +1302,8 @@ final class KeyboardViewController: UIInputViewController {
     /// Only touch properties that actually changed, so unchanged
     /// buttons keep their measured intrinsic size.
     private func styleStripButton(_ button: CandidateButton, title: String,
-                                  green: Bool, semibold: Bool) {
+                                  green: Bool, semibold: Bool,
+                                  shrinkToFit: Bool = true) {
         if button.currentAttributedTitle != nil {
             button.setAttributedTitle(nil, for: .normal)
         }
@@ -1275,10 +1318,18 @@ final class KeyboardViewController: UIInputViewController {
         if button.titleColor(for: .normal) != color {
             button.setTitleColor(color, for: .normal)
         }
-        // Font shrinking measurement only for long titles.
-        let shrink = title.count > 8
+        // Font shrinking measurement only for long titles. The
+        // paste preview opts out: it is truncated with an ellipsis
+        // and must stay at the normal candidate font size. Reset
+        // both properties on every call because buttons are pooled.
+        let shrink = shrinkToFit && title.count > 8
         if button.titleLabel?.adjustsFontSizeToFitWidth != shrink {
             button.titleLabel?.adjustsFontSizeToFitWidth = shrink
+        }
+        let lineBreakMode: NSLineBreakMode = shrinkToFit
+            ? .byClipping : .byTruncatingTail
+        if button.titleLabel?.lineBreakMode != lineBreakMode {
+            button.titleLabel?.lineBreakMode = lineBreakMode
         }
     }
 
