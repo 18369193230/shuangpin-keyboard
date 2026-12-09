@@ -881,22 +881,6 @@ final class SettingsPanelView: UIView {
 
         dictionaryStack.axis = .vertical
         dictionaryStack.spacing = 6
-        let dictionaryScroll = UIScrollView()
-        dictionaryScroll.showsVerticalScrollIndicator = false
-        dictionaryStack.translatesAutoresizingMaskIntoConstraints = false
-        dictionaryScroll.addSubview(dictionaryStack)
-        NSLayoutConstraint.activate([
-            dictionaryStack.topAnchor.constraint(
-                equalTo: dictionaryScroll.contentLayoutGuide.topAnchor),
-            dictionaryStack.bottomAnchor.constraint(
-                equalTo: dictionaryScroll.contentLayoutGuide.bottomAnchor),
-            dictionaryStack.leadingAnchor.constraint(
-                equalTo: dictionaryScroll.contentLayoutGuide.leadingAnchor),
-            dictionaryStack.trailingAnchor.constraint(
-                equalTo: dictionaryScroll.contentLayoutGuide.trailingAnchor),
-            dictionaryStack.widthAnchor.constraint(
-                equalTo: dictionaryScroll.frameLayoutGuide.widthAnchor)
-        ])
 
         let llmTitle = UILabel()
         llmTitle.text = "大模型联想"
@@ -964,18 +948,32 @@ final class SettingsPanelView: UIView {
         }, for: .touchUpInside)
 
         let stack = UIStackView(arrangedSubviews: [
-            titleRow, slider, heightTitle, heightSlider,
-            llmRow, importButton, bulkButton, dictionaryRow, dictionaryScroll
+            titleRow, slider, dictionaryRow, dictionaryStack,
+            heightTitle, heightSlider, llmRow, importButton, bulkButton
         ])
         stack.axis = .vertical
         stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
+        let scroll = UIScrollView()
+        scroll.showsVerticalScrollIndicator = false
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(stack)
+        addSubview(scroll)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: topAnchor, constant: 10),
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6)
+            scroll.topAnchor.constraint(equalTo: topAnchor),
+            scroll.leadingAnchor.constraint(equalTo: leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: bottomAnchor),
+            stack.topAnchor.constraint(
+                equalTo: scroll.contentLayoutGuide.topAnchor, constant: 10),
+            stack.bottomAnchor.constraint(
+                equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -6),
+            stack.leadingAnchor.constraint(
+                equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: 20),
+            stack.trailingAnchor.constraint(
+                equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -20),
+            stack.widthAnchor.constraint(
+                equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -40)
         ])
         updateValueLabel()
         loadCatalog()
@@ -995,7 +993,7 @@ final class SettingsPanelView: UIView {
     // MARK: Dictionary import
 
     private func loadCatalog() {
-        dictionaryStatusLabel.text = Engine.shared.hasDictionary ? "已导入" : "未导入"
+        dictionaryStatusLabel.text = Engine.shared.hasDictionary ? "" : "未导入"
         dictionaryStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let message = UILabel()
         message.font = .systemFont(ofSize: 14)
@@ -1021,7 +1019,7 @@ final class SettingsPanelView: UIView {
     }
 
     private func reloadDictionaryRows() {
-        dictionaryStatusLabel.text = Engine.shared.hasDictionary ? "已导入" : "未导入"
+        dictionaryStatusLabel.text = Engine.shared.hasDictionary ? "" : "未导入"
         dictionaryStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         for dictionary in catalog {
             let nameLabel = UILabel()
