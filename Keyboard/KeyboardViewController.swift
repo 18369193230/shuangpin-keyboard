@@ -42,8 +42,7 @@ private final class CandidateButton: UIButton {
               hypot(now.x - start.x, now.y - start.y) <= 10,
               // Long-press reset (>=0.5s hold) must not also commit.
               let at = touchStartAt, Date().timeIntervalSince(at) < 0.45,
-              let until = CandidateButton.suppressTapUntil.map({ Date() >= $0 }) ?? true,
-              until
+              CandidateButton.suppressTapUntil.map({ Date() >= $0 }) ?? true
         else { return }
         onTap?()
     }
@@ -52,6 +51,7 @@ private final class CandidateButton: UIButton {
         touchStartAt = nil
         touchCancelled = true
     }
+    override init(frame: CGRect) { super.init(frame: frame) }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
