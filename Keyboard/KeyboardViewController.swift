@@ -5,10 +5,16 @@ import UIKit
 /// UIButtons + gesture recognizers on every keystroke.
 private final class CandidateButton: UIButton {
     var onTap: (() -> Void)?
+    /// Set when a strip drag ends so the touch-up that ends the
+    /// drag does not also select the candidate under the finger.
+    static var suppressTapUntil: Date?
     override init(frame: CGRect) {
         super.init(frame: frame)
-        addAction(UIAction { [weak self] _ in self?.onTap?() },
-                  for: .touchUpInside)
+        addAction(UIAction { [weak self] _ in
+            if let until = CandidateButton.suppressTapUntil,
+               Date() < until { return }
+            self?.onTap?()
+        }, for: .touchUpInside)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
@@ -74,7 +80,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private let topBar = UIView()
     private let toolbarStack = UIStackView()
-    private let candidateContainer = UIStackView()
+    private let candidateContainer = UIView()
     private let candidateScroll = UIScrollView()
     private let expandButton = UIButton(type: .system)
     private let clearAssocButton = UIButton(type: .system)
@@ -94,6 +100,11 @@ final class KeyboardViewController: UIInputViewController {
     private weak var returnButton: KeyButton?
     private weak var clipboardPanel: ClipboardPanelView?
     private var stripButtons: [CandidateButton] = []
+    private var stripPanStartOffset: CGFloat = 0
+    private var stripPanDragging = false
+    private var stripTrailingToExpand: NSLayoutConstraint?
+    private var stripTrailingToClear: NSLayoutConstraint?
+    private var stripTrailingToEdge: NSLayoutConstraint?
     private var stripSignature = ""
     private var lastMarkedDisplay: String?
     private var chevronDownImage: UIImage?
@@ -188,6 +199,7 @@ final class KeyboardViewController: UIInputViewController {
     override func viewWillDisappear(_ animated: Bool) {
         leavesView.stop()
         llmCache.removeAll()
+        Engine.shared.flushLearning()
         Engine.shared.clearCaches()
         pendingPaste = nil
         super.viewWillDisappear(animated)
@@ -255,62 +267,52 @@ final class KeyboardViewController: UIInputViewController {
         candidateScroll.showsHorizontalScrollIndicator = false
         candidateScroll.showsVerticalScrollIndicator = false
         candidateScroll.delaysContentTouches = false
-        // Must stay true: with canCancelContentTouches = false the
-        // strip buttons keep the touch and the pan never takes over,
-        // so the candidate strip could not be slid horizontally.
-        // Taps still fire on touch-up when no pan happens.
         candidateScroll.canCancelContentTouches = true
         candidateScroll.alwaysBounceHorizontal = true
         candidateScroll.alwaysBounceVertical = false
-        // Strip buttons are frame-laid-out directly in the scroll
-        // view with an explicit contentSize (see setStrip). The
-        // previous UIStackView pinned to contentLayoutGuide left
-        // the content width ambiguous: Auto Layout resolved it to
-        // the visible frame width, so there was nothing to scroll
-        // even though candidates overflowed and were clipped.
-        candidateContainer.axis = .horizontal
-        candidateContainer.spacing = 8
-        // .fill, not .center: with .center the expand button's height
-        // collapsed to its chevron image (~18pt) and was hard to tap.
-        candidateContainer.alignment = .fill
+        candidateScroll.isScrollEnabled = true
+        // Deterministic strip scrolling: the scroll view's own pan
+        // repeatedly lost to the candidate buttons / long-press /
+        // ancestor gap pan on device, so sliding did nothing. Drive
+        // contentOffset from our own pan recognizer instead and
+        // disable the built-in pan so they cannot fight.
+        candidateScroll.panGestureRecognizer.isEnabled = false
+        let stripPan = UIPanGestureRecognizer(
+            target: self, action: #selector(stripPanned(_:)))
+        stripPan.cancelsTouchesInView = false
+        stripPan.delaysTouchesBegan = false
+        stripPan.delaysTouchesEnded = false
+        stripPan.delegate = self
+        candidateScroll.addGestureRecognizer(stripPan)
+        // Manual constraints, no UIStackView: stack distribution
+        // against a scroll view's intrinsic size left the strip
+        // frame ambiguous. Scroll fills everything left of the
+        // 56pt expand button; no blank gap on the right.
         candidateContainer.translatesAutoresizingMaskIntoConstraints = false
-        candidateContainer.addArrangedSubview(candidateScroll)
+        candidateScroll.translatesAutoresizingMaskIntoConstraints = false
+        expandButton.translatesAutoresizingMaskIntoConstraints = false
+        clearAssocButton.translatesAutoresizingMaskIntoConstraints = false
+        candidateContainer.addSubview(candidateScroll)
+        candidateContainer.addSubview(expandButton)
+        candidateContainer.addSubview(clearAssocButton)
         let expandConfig = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
         expandButton.setImage(
             UIImage(systemName: "chevron.down", withConfiguration: expandConfig),
             for: .normal)
         expandButton.tintColor = .secondaryLabel
-        // Chevron hugs the right edge (16pt margin); centering it in
-        // the 120pt hit area left it ~60pt from the edge, looking
-        // misplaced. The action below is on the whole button, so
-        // the full 120pt area is tappable, not just the chevron.
-        expandButton.contentHorizontalAlignment = .right
-        expandButton.contentEdgeInsets = UIEdgeInsets(
-            top: 0, left: 0, bottom: 0, right: 16)
-        // Big fixed hit area: 120pt wide x full top-bar height, to the right edge. The
-        // button is a sibling of (not inside) the candidate scroll
-        // view, and required compression resistance keeps the scroll
-        // view from squeezing it, so touches here never scroll.
-        expandButton.widthAnchor.constraint(equalToConstant: 120).isActive = true
-        expandButton.heightAnchor.constraint(equalToConstant: 46).isActive = true
-        expandButton.setContentCompressionResistancePriority(
-            .required, for: .horizontal)
-        expandButton.setContentHuggingPriority(.required, for: .horizontal)
-        candidateScroll.setContentCompressionResistancePriority(
-            .defaultLow, for: .horizontal)
+        expandButton.contentHorizontalAlignment = .center
+        expandButton.contentEdgeInsets = .zero
         expandButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
             self.candidateExpanded.toggle()
             self.expandFilterConsumed = 0
             self.refreshTopBar()
         }, for: .touchUpInside)
-        candidateContainer.addArrangedSubview(expandButton)
         let clearConfig = UIImage.SymbolConfiguration(pointSize: 12, weight: .regular)
         clearAssocButton.setImage(
             UIImage(systemName: "xmark.circle.fill", withConfiguration: clearConfig),
             for: .normal)
         clearAssocButton.tintColor = .tertiaryLabel
-        clearAssocButton.widthAnchor.constraint(equalToConstant: 48).isActive = true
         clearAssocButton.isHidden = true
         clearAssocButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
@@ -321,13 +323,41 @@ final class KeyboardViewController: UIInputViewController {
                 self.clearLLMSuggestions()
             }
         }, for: .touchUpInside)
-        candidateContainer.addArrangedSubview(clearAssocButton)
         topBar.addSubview(candidateContainer)
+        stripTrailingToExpand = candidateScroll.trailingAnchor.constraint(
+            equalTo: expandButton.leadingAnchor, constant: -4)
+        stripTrailingToClear = candidateScroll.trailingAnchor.constraint(
+            equalTo: clearAssocButton.leadingAnchor, constant: -4)
+        stripTrailingToEdge = candidateScroll.trailingAnchor.constraint(
+            equalTo: candidateContainer.trailingAnchor)
         NSLayoutConstraint.activate([
             candidateContainer.topAnchor.constraint(equalTo: topBar.topAnchor),
             candidateContainer.bottomAnchor.constraint(equalTo: topBar.bottomAnchor),
-            candidateContainer.leadingAnchor.constraint(equalTo: topBar.leadingAnchor, constant: 12),
-            candidateContainer.trailingAnchor.constraint(equalTo: topBar.trailingAnchor)
+            candidateContainer.leadingAnchor.constraint(
+                equalTo: topBar.leadingAnchor, constant: 12),
+            candidateContainer.trailingAnchor.constraint(
+                equalTo: topBar.trailingAnchor),
+            candidateScroll.topAnchor.constraint(
+                equalTo: candidateContainer.topAnchor),
+            candidateScroll.bottomAnchor.constraint(
+                equalTo: candidateContainer.bottomAnchor),
+            candidateScroll.leadingAnchor.constraint(
+                equalTo: candidateContainer.leadingAnchor),
+            stripTrailingToExpand!,
+            expandButton.topAnchor.constraint(
+                equalTo: candidateContainer.topAnchor),
+            expandButton.bottomAnchor.constraint(
+                equalTo: candidateContainer.bottomAnchor),
+            expandButton.trailingAnchor.constraint(
+                equalTo: candidateContainer.trailingAnchor),
+            expandButton.widthAnchor.constraint(equalToConstant: 56),
+            clearAssocButton.topAnchor.constraint(
+                equalTo: candidateContainer.topAnchor),
+            clearAssocButton.bottomAnchor.constraint(
+                equalTo: candidateContainer.bottomAnchor),
+            clearAssocButton.trailingAnchor.constraint(
+                equalTo: candidateContainer.trailingAnchor),
+            clearAssocButton.widthAnchor.constraint(equalToConstant: 48)
         ])
 
         // Nearly opaque: the expanded grid must hide the keys under it.
@@ -483,6 +513,20 @@ final class KeyboardViewController: UIInputViewController {
                                 || pendingPaste != nil))
         if clearAssocButton.isHidden != clearHidden {
             clearAssocButton.isHidden = clearHidden
+        }
+        // Strip fills all width left of the visible right button
+        // (expand 56pt, or clear 48pt, or the edge when neither).
+        let wantExpand = !expandHidden
+        let wantClear = expandHidden && !clearHidden
+        if stripTrailingToExpand?.isActive != wantExpand {
+            stripTrailingToExpand?.isActive = wantExpand
+        }
+        if stripTrailingToClear?.isActive != wantClear {
+            stripTrailingToClear?.isActive = wantClear
+        }
+        let wantEdge = !wantExpand && !wantClear
+        if stripTrailingToEdge?.isActive != wantEdge {
+            stripTrailingToEdge?.isActive = wantEdge
         }
         if chevronDownImage == nil {
             let config = UIImage.SymbolConfiguration(
@@ -885,7 +929,8 @@ final class KeyboardViewController: UIInputViewController {
             .joined(separator: "\u{1}")
         if signature != stripSignature {
             stripSignature = signature
-            if !candidateScroll.isDragging,
+            if !stripPanDragging,
+               !candidateScroll.isDragging,
                !candidateScroll.isDecelerating,
                candidateScroll.contentOffset != .zero {
                 candidateScroll.setContentOffset(.zero, animated: false)
@@ -1198,6 +1243,53 @@ final class KeyboardViewController: UIInputViewController {
         attachCursorDrag(to: space)
         spaceButton = space
         return space
+    }
+
+    /// Manual candidate-strip pan: drives contentOffset directly.
+    @objc private func stripPanned(_ recognizer: UIPanGestureRecognizer) {
+        let translation = recognizer.translation(in: candidateScroll)
+        switch recognizer.state {
+        case .began:
+            stripPanStartOffset = candidateScroll.contentOffset.x
+            stripPanDragging = false
+        case .changed:
+            if !stripPanDragging {
+                guard abs(translation.x) > 6,
+                      abs(translation.x) > abs(translation.y) else { return }
+                stripPanDragging = true
+            }
+            let maxOffset = max(
+                0, candidateScroll.contentSize.width
+                    - candidateScroll.bounds.width)
+            var offset = stripPanStartOffset - translation.x
+            // Light rubber-banding past either end.
+            if offset < 0 { offset *= 0.35 }
+            if offset > maxOffset {
+                offset = maxOffset + (offset - maxOffset) * 0.35
+            }
+            candidateScroll.contentOffset = CGPoint(x: offset, y: 0)
+        case .ended, .cancelled, .failed:
+            if stripPanDragging {
+                CandidateButton.suppressTapUntil =
+                    Date().addingTimeInterval(0.25)
+                let maxOffset = max(
+                    0, candidateScroll.contentSize.width
+                        - candidateScroll.bounds.width)
+                // Simple momentum, then clamp (also settles the
+                // rubber-band overshoot back inside).
+                let velocity = recognizer.velocity(in: candidateScroll).x
+                let target = min(
+                    max(candidateScroll.contentOffset.x - velocity * 0.18,
+                        0), maxOffset)
+                if target != candidateScroll.contentOffset.x {
+                    candidateScroll.setContentOffset(
+                        CGPoint(x: target, y: 0), animated: true)
+                }
+            }
+            stripPanDragging = false
+        default:
+            break
+        }
     }
 
     /// Pan starting in the gaps between keys (keys handle their own drag;
@@ -1811,6 +1903,10 @@ final class KeyboardViewController: UIInputViewController {
         textDocumentProxy.insertText(candidate.text)
         markedTextActive = false
         Engine.shared.learn(candidate.text)
+        Engine.shared.learnPhrase(
+            code: String(buffer.prefix(
+                min(candidate.consumed, buffer.count))),
+            text: candidate.text)
         Engine.shared.learnSentence(candidate.text)
         Engine.shared.learnBigram(previous: lastCommittedWord, next: candidate.text)
         lastCommittedWord = candidate.text
@@ -2036,6 +2132,9 @@ extension KeyboardViewController: UIGestureRecognizerDelegate {
         shouldReceive touch: UITouch
     ) -> Bool {
         if gestureRecognizer === expandPan { return true }
+        // The strip's own pan lives on candidateScroll; let it see
+        // touches on the candidate buttons it must slide.
+        if gestureRecognizer.view === candidateScroll { return true }
         // Panels (clipboard etc.) own their gestures; the cursor pan
         // must not compete with swipe actions there.
         guard panel == .letters || panel == .numbers else { return false }
