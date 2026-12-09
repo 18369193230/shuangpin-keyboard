@@ -38,7 +38,7 @@ final class KeyButton: UIControl {
     var onPickOption: ((String) -> Void)?
 
     var keyBackground: UIColor = .white {
-        didSet { if !isHighlightedKey { backgroundColor = keyBackground } }
+        didSet { if !isHighlightedKey { backgroundColor = glassView == nil ? keyBackground : .clear } }
     }
     var highlightedBackground: UIColor = UIColor.systemGray2
 
@@ -128,7 +128,7 @@ final class KeyButton: UIControl {
 
     private func setHighlighted(_ highlighted: Bool) {
         isHighlightedKey = highlighted
-        backgroundColor = highlighted ? highlightedBackground : keyBackground
+        backgroundColor = highlighted ? highlightedBackground : (glassView == nil ? keyBackground : .clear)
         // Physical key travel: sink slightly and lose the drop shadow.
         transform = highlighted
             ? CGAffineTransform(scaleX: 0.96, y: 0.94) : .identity
@@ -389,7 +389,7 @@ final class DeleteKey: UIControl {
     var onTapHaptic: (() -> Void)?
 
     var keyBackground: UIColor = UIColor.systemGray4 {
-        didSet { if !isHighlightedKey { backgroundColor = keyBackground } }
+        didSet { if !isHighlightedKey { backgroundColor = glassView == nil ? keyBackground : .clear } }
     }
 
     private let label = UILabel()
@@ -437,7 +437,7 @@ final class DeleteKey: UIControl {
 
     private func setHighlighted(_ highlighted: Bool) {
         isHighlightedKey = highlighted
-        backgroundColor = highlighted ? UIColor.systemGray2 : keyBackground
+        backgroundColor = highlighted ? UIColor.systemGray2 : (glassView == nil ? keyBackground : .clear)
         transform = highlighted
             ? CGAffineTransform(scaleX: 0.93, y: 0.90) : .identity
         layer.shadowOpacity = highlighted ? 0.05 : 0.28
