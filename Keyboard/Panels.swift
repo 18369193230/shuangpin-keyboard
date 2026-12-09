@@ -252,10 +252,18 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
         // The 1.5s capture timer calls this constantly; reloading
         // unconditionally recreated cells and snapped swiped cards
         // shut. Only reload when content actually changed.
-        let signature = showingPhrases
-            ? phrases.joined(separator: "\u{1}")
-            : ClipboardStore.shared.items
-                .map { $0.text }.joined(separator: "\u{1}")
+        // The history carries a modification counter, so the 1.5s
+        // timer no longer concatenates every item's text to find out
+        // whether anything changed.
+        // An empty list keeps the empty signature, exactly as before.
+        let signature: String
+        if showingPhrases {
+            let joined = phrases.joined(separator: "\u{1}")
+            signature = joined.isEmpty ? "" : "p" + joined
+        } else {
+            signature = ClipboardStore.shared.items.isEmpty
+                ? "" : "c\(ClipboardStore.shared.revision)"
+        }
         guard signature != lastSignature else { return }
         lastSignature = signature
         tableView.reloadData()
