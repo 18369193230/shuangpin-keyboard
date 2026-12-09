@@ -31,7 +31,10 @@ final class KeyboardViewController: UIInputViewController {
     private var deleteRestoreStack: [DeletedUnit] = []
     private var clipboardTimer: Timer?
     private var pendingPaste: String?
-    private var lastPasteboardCount = -1
+    private var lastPasteboardCount: Int {
+        get { UserDefaults.standard.integer(forKey: "last_pasteboard_count") }
+        set { UserDefaults.standard.set(newValue, forKey: "last_pasteboard_count") }
+    }
     private var punctuationBarVisible = false
     private var candidateExpanded = false
     private var expandSingleOnly = false
