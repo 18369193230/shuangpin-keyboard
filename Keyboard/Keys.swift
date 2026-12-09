@@ -3,7 +3,7 @@ import UIKit
 /// iOS 26+ Liquid Glass backing for keys; nil on older systems.
 func makeGlassView() -> UIVisualEffectView? {
     if #available(iOS 26.0, *) {
-        let effect = UIGlassEffect(style: .regular)
+        let effect = UIGlassEffect(style: .clear)
         // Non-interactive: interactive glass tracks touches and forces
         // every key to recomposite continuously, which made typing lag.
         effect.isInteractive = false
@@ -74,7 +74,7 @@ final class KeyButton: UIControl {
         layer.borderColor = UIColor(white: 1, alpha: 0.22).cgColor
         layer.shadowColor = UIColor.black.cgColor
         layer.shadowOffset = CGSize(width: 0, height: 1.5)
-        layer.shadowOpacity = 0.28
+        layer.shadowOpacity = glassView == nil ? 0.28 : 0.12
         layer.shadowRadius = 0.5
         backgroundColor = keyBackground
         if let glassView { addSubview(glassView) }
@@ -108,10 +108,15 @@ final class KeyButton: UIControl {
     func setTitle(_ title: String) { mainLabel.text = title }
     func setTitleColor(_ color: UIColor) { mainLabel.textColor = color }
 
+    private var shadowPathSize: CGSize = .zero
+
     override func layoutSubviews() {
         super.layoutSubviews()
-        layer.shadowPath = UIBezierPath(
-            roundedRect: bounds, cornerRadius: layer.cornerRadius).cgPath
+        if shadowPathSize != bounds.size {
+            shadowPathSize = bounds.size
+            layer.shadowPath = UIBezierPath(
+                roundedRect: bounds, cornerRadius: layer.cornerRadius).cgPath
+        }
         glassView?.frame = bounds
         altLabel.frame = CGRect(x: 0, y: 2, width: bounds.width, height: 14)
         hintLabel.frame = CGRect(x: 1, y: bounds.height - 15, width: bounds.width - 2, height: 13)
@@ -133,34 +138,39 @@ final class KeyButton: UIControl {
         isHighlightedKey = highlighted
         backgroundColor = highlighted ? highlightedBackground : (glassView == nil ? keyBackground : .clear)
         // Physical key travel: sink slightly and lose the drop shadow.
+        // Shadow stays constant: toggling shadow opacity/offset per
+        // press forced the glass key to recomposite offscreen.
         transform = highlighted
             ? CGAffineTransform(scaleX: 0.96, y: 0.94) : .identity
-        layer.shadowOpacity = highlighted ? 0.05 : (glassView == nil ? 0.28 : 0.12)
-        layer.shadowOffset = CGSize(width: 0, height: highlighted ? 0.5 : 1.5)
     }
 
     private func showPopup() {
         guard let window, let title = mainLabel.text, title.count == 1 else { return }
-        hidePopup()
-        let label = UILabel()
+        // Reuse one popup label per key instead of allocating and
+        // re-rendering a fresh label on every touch-down.
+        let label: UILabel
+        if let popup {
+            label = popup
+        } else {
+            label = UILabel()
+            label.font = .systemFont(ofSize: 34)
+            label.textAlignment = .center
+            label.layer.cornerRadius = 10
+            label.layer.masksToBounds = true
+            label.layer.borderColor = UIColor.systemGray4.cgColor
+            label.layer.borderWidth = 0.5
+            popup = label
+        }
         label.text = title
-        label.font = .systemFont(ofSize: 34)
-        label.textAlignment = .center
         label.backgroundColor = keyBackground
-        label.layer.cornerRadius = 10
-        label.layer.masksToBounds = true
-        label.layer.borderColor = UIColor.systemGray4.cgColor
-        label.layer.borderWidth = 0.5
         let frameInWindow = convert(bounds, to: window)
         label.frame = CGRect(x: frameInWindow.midX - 28, y: frameInWindow.minY - 58,
                              width: 56, height: 56)
         window.addSubview(label)
-        popup = label
     }
 
     private func hidePopup() {
         popup?.removeFromSuperview()
-        popup = nil
     }
 
     private func showOptions() {
@@ -411,7 +421,7 @@ final class DeleteKey: UIControl {
         layer.borderColor = UIColor(white: 1, alpha: 0.22).cgColor
         layer.shadowColor = UIColor.black.cgColor
         layer.shadowOffset = CGSize(width: 0, height: 1.5)
-        layer.shadowOpacity = 0.28
+        layer.shadowOpacity = glassView == nil ? 0.28 : 0.12
         layer.shadowRadius = 0.5
         backgroundColor = keyBackground
         isMultipleTouchEnabled = true
@@ -425,10 +435,15 @@ final class DeleteKey: UIControl {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    private var shadowPathSize: CGSize = .zero
+
     override func layoutSubviews() {
         super.layoutSubviews()
-        layer.shadowPath = UIBezierPath(
-            roundedRect: bounds, cornerRadius: layer.cornerRadius).cgPath
+        if shadowPathSize != bounds.size {
+            shadowPathSize = bounds.size
+            layer.shadowPath = UIBezierPath(
+                roundedRect: bounds, cornerRadius: layer.cornerRadius).cgPath
+        }
         glassView?.frame = bounds
         label.frame = bounds
     }
@@ -438,8 +453,6 @@ final class DeleteKey: UIControl {
         backgroundColor = highlighted ? UIColor.systemGray2 : (glassView == nil ? keyBackground : .clear)
         transform = highlighted
             ? CGAffineTransform(scaleX: 0.93, y: 0.90) : .identity
-        layer.shadowOpacity = highlighted ? 0.05 : (glassView == nil ? 0.28 : 0.12)
-        layer.shadowOffset = CGSize(width: 0, height: highlighted ? 0.5 : 1.5)
     }
 
     @discardableResult
