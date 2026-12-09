@@ -111,6 +111,9 @@ final class KeyboardViewController: UIInputViewController {
     private weak var clipboardPanel: ClipboardPanelView?
     private var stripButtons: [CandidateButton] = []
     private var stripPanStartOffset: CGFloat = 0
+    private weak var numberSymbolScroll: UIScrollView?
+    private var symbolPanStartOffset: CGFloat = 0
+    private var symbolTapSuppressUntil = Date.distantPast
     private var stripPanDragging = false
     private var stripTrailingToExpand: NSLayoutConstraint?
     private var stripTrailingToClear: NSLayoutConstraint?
@@ -1384,6 +1387,44 @@ final class KeyboardViewController: UIInputViewController {
 
     /// Pan starting in the gaps between keys (keys handle their own drag;
     /// the delete key is excluded).
+    @objc private func symbolColumnPanned(
+        _ recognizer: UIPanGestureRecognizer
+    ) {
+        guard let scroll = numberSymbolScroll else { return }
+        let maxOffset = max(
+            0, scroll.contentSize.height - scroll.bounds.height)
+        switch recognizer.state {
+        case .began:
+            symbolPanStartOffset = scroll.contentOffset.y
+            symbolTapSuppressUntil = Date().addingTimeInterval(0.3)
+        case .changed:
+            let target = symbolPanStartOffset
+                - recognizer.translation(in: scroll).y
+            // Rubber-band past either end.
+            let clamped: CGFloat
+            if target < 0 {
+                clamped = target * 0.35
+            } else if target > maxOffset {
+                clamped = maxOffset + (target - maxOffset) * 0.35
+            } else {
+                clamped = target
+            }
+            scroll.contentOffset.y = clamped
+            symbolTapSuppressUntil = Date().addingTimeInterval(0.3)
+        case .ended, .cancelled, .failed:
+            symbolTapSuppressUntil = Date().addingTimeInterval(0.25)
+            let velocity = recognizer.velocity(in: scroll).y
+            var target = scroll.contentOffset.y - velocity * 0.12
+            target = min(max(target, 0), maxOffset)
+            UIView.animate(withDuration: 0.25, delay: 0,
+                           options: [.curveEaseOut]) {
+                scroll.contentOffset.y = target
+            }
+        default:
+            break
+        }
+    }
+
     @objc private func gapPanned(_ recognizer: UIPanGestureRecognizer) {
         switch recognizer.state {
         case .began:
@@ -1573,7 +1614,7 @@ final class KeyboardViewController: UIInputViewController {
 
     /// Number pad in the WeChat nine-grid layout: scrollable gray
     /// symbol column (@ % - + / x ÷ = ...) on the left over a fixed
-    /// green back key, white 1-9 and
+    /// transparent back key, white 1-9 and
     /// 符号/0/. in the middle, gray delete/空格/emoji/换行 on the
     /// right. The punctuation bar lives in the top bar (setupTopBar).
     private func buildNumbers() -> UIView {
@@ -1623,7 +1664,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         // Left gray column: a vertically scrollable symbol strip
         // (WeChat style) spanning the first three digit rows, with
-        // the green back key fixed below it. More symbols (/ x ÷ =
+        // the transparent back key fixed below it. More symbols (/ x ÷ =
         // etc.) sit below @ % - + and are reached by scrolling.
         let symbolScroll = UIScrollView()
         symbolScroll.showsVerticalScrollIndicator = false
@@ -1633,6 +1674,17 @@ final class KeyboardViewController: UIInputViewController {
         // scrolling. Taps still register on touch-up.
         symbolScroll.canCancelContentTouches = true
         symbolScroll.delaysContentTouches = false
+        // The scroll view's own pan never won against the key
+        // touches on device (same failure as the candidate strip),
+        // so drive contentOffset with our own pan recognizer.
+        symbolScroll.panGestureRecognizer.isEnabled = false
+        let symbolPan = UIPanGestureRecognizer(
+            target: self, action: #selector(symbolColumnPanned(_:)))
+        symbolPan.maximumNumberOfTouches = 1
+        symbolPan.cancelsTouchesInView = true
+        symbolPan.delegate = self
+        symbolScroll.addGestureRecognizer(symbolPan)
+        numberSymbolScroll = symbolScroll
         let leftSymbols = ["@", "%", "-", "+", "/", "×", "÷", "=",
                            "(", ")", "#", "*"]
         let symbolHeight: CGFloat = 44
@@ -1658,6 +1710,12 @@ final class KeyboardViewController: UIInputViewController {
             // cancel it) and must not start cursor sliding.
             key.firesOnTouchDown = false
             key.onUndoTouchDown = nil
+            let symbolTap = key.onTap
+            key.onTap = { [weak self] in
+                guard let self, Date() >= self.symbolTapSuppressUntil
+                else { return }
+                symbolTap?()
+            }
             key.onDragBegan = nil
             key.onDragChanged = nil
             key.onDragEnded = nil
@@ -1672,12 +1730,10 @@ final class KeyboardViewController: UIInputViewController {
             width: 68,
             height: CGFloat(leftSymbols.count) * (symbolHeight + 1) - 1)
         let backKey = KeyButton(title: "←", fontSize: 22)
-        backKey.keyBackground = UIColor(
-            red: 0.03, green: 0.76, blue: 0.38, alpha: 1)
-        backKey.solidBackground = true
-        backKey.highlightedBackground = UIColor(
-            red: 0.02, green: 0.62, blue: 0.31, alpha: 1)
-        backKey.setTitleColor(.white)
+        backKey.keyBackground = .clear
+        backKey.solidBackground = false
+        backKey.highlightedBackground = UIColor(white: 0.5, alpha: 0.18)
+        backKey.setTitleColor(.label)
         backKey.onTap = { [weak self] in
             self?.feedback()
             self?.showPanel(.letters)
@@ -1741,7 +1797,7 @@ final class KeyboardViewController: UIInputViewController {
         outer.isLayoutMarginsRelativeArrangement = true
         outer.layoutMargins = UIEdgeInsets(
             top: 4, left: 6, bottom: 6, right: 6)
-        // Symbol strip ends where the 7-9 row ends; the green back
+        // Symbol strip ends where the 7-9 row ends; the back
         // key lines up with the 符号/0/. row.
         NSLayoutConstraint.activate([
             symbolScroll.bottomAnchor.constraint(
@@ -2365,6 +2421,9 @@ extension KeyboardViewController: UIGestureRecognizerDelegate {
         // The strip's own pan lives on candidateScroll; let it see
         // touches on the candidate buttons it must slide.
         if gestureRecognizer.view === candidateScroll { return true }
+        // The number pad's symbol column pan likewise lives on its
+        // scroll view and must see touches on the symbol keys.
+        if gestureRecognizer.view === numberSymbolScroll { return true }
         // Panels (clipboard etc.) own their gestures; the cursor pan
         // must not compete with swipe actions there.
         guard panel == .letters || panel == .numbers else { return false }
