@@ -268,16 +268,28 @@ final class FallingLeavesView: UIView {
         }
     }
 
+    /// Rendered leaf images, cached by style+color (20 combos):
+    /// respawning leaves used to re-render a fresh UIImage through
+    /// UIGraphicsImageRenderer every few seconds, forever.
+    private static var imageCache: [String: UIImage] = [:]
+
     private static func image(style: FallingLeavesStyle,
                               color: UIColor) -> UIImage? {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        color.getRed(&r, green: &g, blue: &b, alpha: &a)
+        let key = "\(style.rawValue)|\(r)|\(g)|\(b)"
+        if let cached = imageCache[key] { return cached }
+        let rendered: UIImage?
         switch style {
-        case .maple: return mapleLeafImage(color: color)
-        case .ginkgo: return ginkgoLeafImage(color: color)
-        case .sakura: return sakuraImage(color: color)
-        case .snow: return snowflakeImage(color: color)
-        case .willow: return willowLeafImage(color: color)
-        case .mixed: return mapleLeafImage(color: color)
+        case .maple: rendered = mapleLeafImage(color: color)
+        case .ginkgo: rendered = ginkgoLeafImage(color: color)
+        case .sakura: rendered = sakuraImage(color: color)
+        case .snow: rendered = snowflakeImage(color: color)
+        case .willow: rendered = willowLeafImage(color: color)
+        case .mixed: rendered = mapleLeafImage(color: color)
         }
+        if let rendered { imageCache[key] = rendered }
+        return rendered
     }
 
     /// Maple leaf silhouette drawn from a symmetric lobed outline.
