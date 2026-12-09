@@ -337,14 +337,15 @@ final class KeyButton: UIControl {
                 // Distance-based detection: a clear slide starts
                 // cursor control; after the short hold gate, even
                 // 10pt counts for fine adjustment. Unarmed, require
-                // 44pt (more than a key width) and 80ms: fast
-                // rollover typing slides the finger toward the next
-                // key before lifting, and at 34pt that slide was
+                // 64pt and 120ms: fast rollover typing slides the
+                // finger toward the next key (one key pitch, ~40pt)
+                // before lifting, and at 34/44pt that slide was
                 // misread as cursor drag and undid the letter
-                // (occasional dropped letters).
-                let threshold: CGFloat = dragArmed ? 10 : 44
+                // (occasional dropped letters). Deliberate cursor
+                // slides hold first (armed, 10pt) or travel far.
+                let threshold: CGFloat = dragArmed ? 10 : 64
                 if !upwardAlternate,
-                   dragArmed || touch.timestamp - touchBeganAt >= 0.08,
+                   dragArmed || touch.timestamp - touchBeganAt >= 0.12,
                    hypot(translation.x, translation.y) > threshold {
                     dragging = true
                     // Anchor at the crossing point so the cursor does
