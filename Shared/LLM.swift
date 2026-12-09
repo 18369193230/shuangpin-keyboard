@@ -115,10 +115,10 @@ enum LLMError: LocalizedError {
 enum LLMClient {
     /// Role lock: the model is an input-method association engine, not a
     /// chat assistant. Short, strict output keeps it fast and on-task.
+    // Short on purpose: the prompt is re-sent on every commit, so
+    // its length is latency. Same contract, fewer input tokens.
     static let systemPrompt = """
-    你是一名输入法联想引擎工程师。你的唯一职责：根据用户已经输入的上文，预测紧接着最可能输入的下一个词或短语。
-    你不是聊天助手：不回答问题，不解释，不续写整句，不发散联想，不输出标点符号。
-    只输出一个 JSON 字符串数组，例如 ["明天","下午","晚上"]。最多 5 个，每个不超过 6 个汉字，按可能性从高到低排序，不要重复，不要包含上文结尾已有的词。无法预测时输出 []。
+    输入法联想引擎：根据上文预测紧接着的下一个词。只输出 JSON 字符串数组，如 ["明天","下午"]。最多5个，每词≤6字，按可能性排序，不重复，不含上文结尾已有的词，无标点，不解释。无法预测输出 []。
     """
 
     /// Fetch the model list from an OpenAI-compatible /models endpoint.
@@ -163,7 +163,7 @@ enum LLMClient {
             throw LLMError.badURL
         }
         func send(includeSafetyID: Bool) async throws -> (Data, URLResponse) {
-            var request = URLRequest(url: url, timeoutInterval: 8)
+            var request = URLRequest(url: url, timeoutInterval: 6)
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             let key = config.apiKey.trimmingCharacters(in: .whitespaces)
@@ -176,8 +176,8 @@ enum LLMClient {
                     ["role": "system", "content": systemPrompt],
                     ["role": "user", "content": "上文：\(context)"]
                 ],
-                "temperature": 0.2,
-                "max_tokens": 40,
+                "temperature": 0.1,
+                "max_tokens": 32,
                 "stream": false
             ]
             if includeSafetyID {
@@ -308,7 +308,7 @@ enum LLMClient {
               url.scheme == "https" || url.scheme == "http" else {
             throw LLMError.badURL
         }
-        var request = URLRequest(url: url, timeoutInterval: 8)
+        var request = URLRequest(url: url, timeoutInterval: 6)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let key = config.apiKey.trimmingCharacters(in: .whitespaces)
@@ -321,8 +321,8 @@ enum LLMClient {
                 ["role": "system", "content": systemPrompt],
                 ["role": "user", "content": "上文：\(context)"]
             ],
-            "temperature": 0.2,
-            "max_tokens": 40,
+            "temperature": 0.1,
+            "max_tokens": 32,
             "stream": true,
             // No thinking: association needs reflexes, not reasoning.
             "reasoning_effort": "minimal",
@@ -335,7 +335,11 @@ enum LLMClient {
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (bytes, response) = try await URLSession.shared.bytes(for: request)
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
-            // Provider rejected stream/no-think params: plain fallback.
+            // 400 = provider rejected stream/no-think params: plain
+            // fallback. Other errors would just fail twice, slower.
+            guard http.statusCode == 400 else {
+                throw LLMError.http(http.statusCode, "")
+            }
             let suggestions = try await predict(context: context, config: config)
             suggestions.forEach(onWord)
             return suggestions
@@ -363,8 +367,10 @@ enum LLMClient {
             // whose closing quote has arrived (odd index with a
             // following separator present in the raw text).
             let completeCount = accumulated.filter { $0 == "\"" }.count / 2
-            for word in words.prefix(completeCount)
-            where !word.isEmpty && word.count <= 8 && !emitted.contains(word) {
+            for raw in words.prefix(completeCount) {
+                guard emitted.count < 5,
+                      let word = clean([raw]).first,
+                      !emitted.contains(word) else { continue }
                 emitted.append(word)
                 onWord(word)
             }
@@ -407,10 +413,15 @@ enum LLMClient {
 
     private static func clean(_ items: [String]) -> [String] {
         var seen = Set<String>()
+        let junk = CharacterSet(charactersIn: "，。！？、；：,.!?;:\"'[]()（）《》…—· ")
         return items
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty && $0.count <= 8 && seen.insert($0).inserted }
-            .prefix(8)
+            .map { $0.trimmingCharacters(in: junk) }
+            .filter {
+                !$0.isEmpty && $0.count <= 6
+                    && $0.rangeOfCharacter(from: junk) == nil
+                    && seen.insert($0).inserted
+            }
+            .prefix(5)
             .map { $0 }
     }
 }
