@@ -137,9 +137,14 @@ final class Engine {
         db = nil
         let path = dictionaryURL(id: id).path
         Self.ensureWordIndex(atPath: path)
+        var handle: OpaquePointer?
         guard FileManager.default.fileExists(atPath: path),
-              sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK
-        else { return false }
+              sqlite3_open_v2(path, &handle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK
+        else {
+            if let handle { sqlite3_close(handle) }
+            return false
+        }
+        db = handle
         UserDefaults.standard.set(id, forKey: "active_dict_id")
         return true
     }
