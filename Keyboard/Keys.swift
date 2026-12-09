@@ -57,7 +57,7 @@ final class KeyButton: UIControl {
     private var dragging = false
     private var dragArmed = false
     private var lastPoint: CGPoint = .zero
-    private var dragArmTimer: Timer?
+    private var touchBeganAt: TimeInterval = 0
     private var longPressTimer: Timer?
     private var isHighlightedKey = false
     private weak var activeTouch: UITouch?
@@ -91,7 +91,7 @@ final class KeyButton: UIControl {
         altLabel.textColor = .secondaryLabel
         altLabel.textAlignment = .center
         altLabel.isUserInteractionEnabled = false
-        addSubview(altLabel)
+        if alternate != nil { addSubview(altLabel) }
 
         hintLabel.text = hint
         hintLabel.font = .systemFont(ofSize: 10)
@@ -100,7 +100,7 @@ final class KeyButton: UIControl {
         hintLabel.adjustsFontSizeToFitWidth = true
         hintLabel.minimumScaleFactor = 0.7
         hintLabel.isUserInteractionEnabled = false
-        addSubview(hintLabel)
+        if hint != nil { addSubview(hintLabel) }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -233,8 +233,8 @@ final class KeyButton: UIControl {
         // Force takeover: a stale touch must never wedge the key.
         if touchDownFired { touchDownFired = false; onTouchUp?() }
         longPressTimer?.invalidate()
-        dragArmTimer?.invalidate()
         activeTouch = touch
+        touchBeganAt = touch.timestamp
         startPoint = touch.location(in: self)
         lastPoint = startPoint
         alternateFired = false
@@ -242,25 +242,11 @@ final class KeyButton: UIControl {
         longPressFired = false
         dragging = false
         dragArmed = false
-        // Cursor sliding only arms after a 400ms hold, so normal typing
-        // swipes do not move the cursor by accident.
-        dragArmTimer?.invalidate()
-        if onDragChanged != nil {
-            dragArmTimer = Timer.scheduledTimer(
-                withTimeInterval: 0.15, repeats: false) { [weak self] _ in
-                guard let self, !self.alternateFired, !self.longPressFired
-                else { return }
-                self.dragArmed = true
-                self.startPoint = self.lastPoint
-                self.onDragArmed?()
-            }
-        }
         if firesOnTouchDown {
             touchDownFired = true
             onTap?()
         }
         setHighlighted(true)
-        showPopup()
         if onLongPress != nil || !longPressOptions.isEmpty {
             longPressTimer = Timer.scheduledTimer(withTimeInterval: 0.38, repeats: false) { [weak self] _ in
                 guard let self, !self.alternateFired, !self.dragging else { return }
@@ -297,6 +283,14 @@ final class KeyButton: UIControl {
         guard !longPressFired else { return }
         let touch = activeTouch
         let point = touch.location(in: self)
+        // Cursor sliding arms after a 150ms hold (fine adjustment);
+        // checked here instead of with a per-touch timer.
+        if !dragArmed, onDragChanged != nil, !alternateFired,
+           touch.timestamp - touchBeganAt >= 0.15 {
+            dragArmed = true
+            startPoint = lastPoint
+            onDragArmed?()
+        }
         lastPoint = point
         if onDragChanged != nil {
             let translation = CGPoint(x: point.x - startPoint.x, y: point.y - startPoint.y)
@@ -345,7 +339,6 @@ final class KeyButton: UIControl {
         guard let activeTouch, touches.contains(activeTouch) else { return }
         self.activeTouch = nil
         longPressTimer?.invalidate()
-        dragArmTimer?.invalidate()
         setHighlighted(false)
         hidePopup()
         if optionsView != nil {
@@ -372,7 +365,6 @@ final class KeyButton: UIControl {
         guard let activeTouch, touches.contains(activeTouch) else { return }
         self.activeTouch = nil
         longPressTimer?.invalidate()
-        dragArmTimer?.invalidate()
         dragArmed = false
         setHighlighted(false)
         hidePopup()
