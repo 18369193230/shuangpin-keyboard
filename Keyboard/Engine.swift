@@ -778,14 +778,48 @@ final class Engine {
                                   singleCharacterOnly: buffer.count == 1)) {
             add(row.0, buffer.count, row.1)
         }
-        // Mixed Chinese/English: offer the raw letters as a candidate
-        // (hello) after the Chinese ones, so space still picks Chinese
-        // first but English is one tap away without switching mode.
-        if buffer.count >= 3 {
-            add(buffer, buffer.count, 0)
+        // Mixed Chinese/English: offer the raw letters as a visible
+        // candidate, so English is one tap away without switching
+        // mode. It used to be appended after exact+fuzzy+partial+
+        // prefix rows (60+ of them) and then cut by prefix(60) /
+        // the strip's 20 buttons, so it effectively never appeared.
+        // Insert it near the front instead: second for a common
+        // English word (hello/ok/app...), fifth otherwise. Space
+        // still picks the Chinese first candidate.
+        if buffer.count >= 3 || Self.commonEnglish.contains(buffer),
+           !result.contains(where: {
+               $0.text == buffer && $0.consumed == buffer.count
+           }) {
+            let index = Self.commonEnglish.contains(buffer)
+                ? min(1, result.count) : min(4, result.count)
+            result.insert(
+                Candidate(text: buffer, consumed: buffer.count, score: 0),
+                at: index)
         }
         return Array(result.prefix(60))
     }
+
+    /// Common English words for mixed input: when the buffer is
+    /// one of these, the raw letters rank second (visible, one
+    /// tap) instead of fifth. Space still commits Chinese first,
+    /// so a buffer that is also a valid double-pinyin code keeps
+    /// its Chinese behaviour.
+    private static let commonEnglish: Set<String> = [
+        "ok", "hi", "ai", "id", "ip", "tv", "pc", "app", "web",
+        "wifi", "hello", "world", "iphone", "android", "google",
+        "apple", "yes", "no", "thanks", "thank", "please", "sorry",
+        "good", "great", "love", "happy", "time", "today",
+        "tomorrow", "name", "user", "data", "code", "test",
+        "work", "home", "life", "day", "night", "morning",
+        "email", "phone", "video", "music", "photo", "file",
+        "link", "text", "word", "book", "food", "coffee",
+        "money", "price", "free", "new", "hot", "cool", "fun",
+        "play", "game", "team", "city", "china", "english",
+        "chinese", "online", "update", "download", "upload",
+        "login", "password", "account", "message", "chat",
+        "group", "friend", "family", "school", "company",
+        "project", "system", "design", "market", "health",
+    ]
 
     /// QWERTY neighbours of each letter key, for typo correction.
     private static let neighbours: [Character: [Character]] = {
