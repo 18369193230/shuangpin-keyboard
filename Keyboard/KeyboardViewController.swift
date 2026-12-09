@@ -19,19 +19,30 @@ private final class CandidateButton: UIButton {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
-/// Expand-candidates button: the chevron image is small, but the
-/// whole zone around it must be tappable. The visible button is
-/// 96pt wide x full top-bar height; hit testing extends a further
-/// 48pt to the left, over the empty tail of the candidate strip,
-/// so tapping anywhere in the blank area left of the chevron also
-/// expands. (That blank area belongs to candidateScroll, which is
-/// why taps there used to do nothing and the zone felt small.)
-/// The button sits in front of candidateScroll in hit-test order,
-/// so the extended zone wins over the strip.
+/// Expand-candidates zone: the chevron image is small (15pt), but
+/// the whole 96pt x full-top-bar-height area around it must be
+/// tappable. Do NOT rely on UIButton's .touchDown action plus a
+/// point(inside:) extension for this: on device only taps landing
+/// on the chevron itself expanded, and the 48pt leftward hit-test
+/// extension overlapped candidateScroll, which won those touches.
+/// Instead the zone handles touches explicitly: hit testing is
+/// exactly its bounds (no leftward extension) and touchesBegan
+/// fires the handler for any touch inside those bounds, so the
+/// entire area -- not just the chevron image -- expands.
 private final class ExpandButton: UIButton {
+    var onTouchDown: (() -> Void)?
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-        bounds.insetBy(dx: -48, dy: 0).contains(point)
+        bounds.contains(point)
     }
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        // Fire once per touch-down anywhere in the zone; do not call
+        // super, so UIButton's own tracking/highlight cannot swallow
+        // or narrow the touch to the image.
+        onTouchDown?()
+    }
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {}
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {}
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {}
 }
 
 final class KeyboardViewController: UIInputViewController {
@@ -337,21 +348,19 @@ final class KeyboardViewController: UIInputViewController {
         expandButton.tintColor = .secondaryLabel
         expandButton.contentHorizontalAlignment = .center
         expandButton.contentEdgeInsets = .zero
-        // Fire on touch-down, not touch-up: with touchUpInside a
-        // slight finger slide off the zone cancelled the tap,
-        // which read as "hard to tap" on device. The action is on
-        // the whole button (96pt x full height), not the chevron
-        // image, and ExpandButton's hit test extends 48pt further
-        // left over the strip's empty tail. Gap pan's
-        // shouldReceive excludes the top bar, so no gesture
-        // competes for touches here.
-        expandButton.addAction(UIAction { [weak self] _ in
+        // Whole-zone touch handling (see ExpandButton): any touch
+        // down inside the 96pt x full-height bounds expands, not
+        // just a tap on the 15pt chevron. No leftward extension --
+        // that overlapped candidateScroll and lost touches to it.
+        // Gap pan's shouldReceive excludes the top bar, so no
+        // gesture competes for touches here.
+        expandButton.onTouchDown = { [weak self] in
             guard let self else { return }
             self.feedback()
             self.candidateExpanded.toggle()
             self.expandFilterConsumed = 0
             self.refreshTopBar()
-        }, for: .touchDown)
+        }
         expandButton.isExclusiveTouch = true
         let clearConfig = UIImage.SymbolConfiguration(pointSize: 12, weight: .regular)
         clearAssocButton.setImage(
@@ -1401,17 +1410,13 @@ final class KeyboardViewController: UIInputViewController {
             }
             stripPanMomentumUntil = .distantPast
             stripPanStartOffset = candidateScroll.contentOffset.x
-            stripPanDragging = false
+            // No dead zone: anchor translation at the touch point
+            // (0), not at a 6pt/direction threshold crossing. The
+            // old guard made the strip sit still for the first 6pt
+            // and then start moving, which read as slide delay.
+            stripPanStartTranslationX = 0
+            stripPanDragging = true
         case .changed:
-            if !stripPanDragging {
-                guard abs(translation.x) > 6,
-                      abs(translation.x) > abs(translation.y) else { return }
-                stripPanDragging = true
-                // Anchor at the threshold crossing so the strip does
-                // not jump by the first 6pt, then follows 1:1.
-                stripPanStartOffset = candidateScroll.contentOffset.x
-                stripPanStartTranslationX = translation.x
-            }
             let maxOffset = max(
                 0, candidateScroll.contentSize.width
                     - candidateScroll.bounds.width)
@@ -1424,7 +1429,7 @@ final class KeyboardViewController: UIInputViewController {
             }
             candidateScroll.contentOffset = CGPoint(x: offset, y: 0)
         case .ended, .cancelled, .failed:
-            if stripPanDragging {
+            if stripPanDragging, abs(translation.x) > 4 {
                 CandidateButton.suppressTapUntil =
                     Date().addingTimeInterval(0.25)
                 let maxOffset = max(
