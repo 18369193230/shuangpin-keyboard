@@ -116,6 +116,7 @@ final class Engine {
         stmtCache.removeAll()
         candidateCache.removeAll()
         queryCache.removeAll()
+        fuzzyCache.removeAll()
         if let db { sqlite3_close(db) }
         db = nil
         let path = dictionaryURL(id: id).path
@@ -129,26 +130,42 @@ final class Engine {
 
     /// Associations and sentence learning look entries up by word, but
     /// shipped dictionaries only index code: those queries were full
-    /// table scans (tens of ms) on every commit. Add the word index to
-    /// the imported DB once; later opens see it and skip.
+    /// table scans (tens of ms) on every commit. And the shipped code
+    /// index (code, score) does not cover word, so every candidate
+    /// query paid a table lookup per row. Add both indexes to the
+    /// imported DB once; later opens see them and skip.
     private static func ensureWordIndex(atPath path: String) {
         guard FileManager.default.fileExists(atPath: path) else { return }
         var handle: OpaquePointer?
         guard sqlite3_open_v2(path, &handle, SQLITE_OPEN_READWRITE, nil)
                 == SQLITE_OK, let handle else { return }
         defer { sqlite3_close(handle) }
-        var stmt: OpaquePointer?
-        var exists = false
-        if sqlite3_prepare_v2(handle,
-            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_word'",
-            -1, &stmt, nil) == SQLITE_OK {
-            exists = sqlite3_step(stmt) == SQLITE_ROW
+        func indexExists(_ name: String) -> Bool {
+            var stmt: OpaquePointer?
+            var exists = false
+            if sqlite3_prepare_v2(handle,
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+                -1, &stmt, nil) == SQLITE_OK {
+                sqlite3_bind_text(stmt, 1, name, -1,
+                    unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+                exists = sqlite3_step(stmt) == SQLITE_ROW
+            }
+            sqlite3_finalize(stmt)
+            return exists
         }
-        sqlite3_finalize(stmt)
-        if !exists {
+        if !indexExists("idx_word") {
             sqlite3_exec(handle,
                 "CREATE INDEX idx_word ON entries (word, score DESC)",
                 nil, nil, nil)
+        }
+        if !indexExists("idx_code_word"),
+           sqlite3_exec(handle,
+               "CREATE INDEX idx_code_word "
+                   + "ON entries (code, score DESC, word)",
+               nil, nil, nil) == SQLITE_OK {
+            // The covering index supersedes the shipped one.
+            sqlite3_exec(handle, "DROP INDEX IF EXISTS idx_code",
+                         nil, nil, nil)
         }
     }
 
@@ -598,6 +615,7 @@ final class Engine {
     // MARK: - Candidates
 
     private var candidateCache: [String: [Candidate]] = [:]
+    private var fuzzyCache: [String: [(String, Int)]] = [:]
 
     func candidates(for buffer: String) -> [Candidate] {
         if let cached = candidateCache[buffer] { return cached }
@@ -717,6 +735,14 @@ final class Engine {
     /// Whole-buffer candidates from replacing one letter with a neighbouring
     /// key (one typo), score penalised so exact matches normally win.
     private func fuzzy(_ buffer: String) -> [(String, Int)] {
+        if let hit = fuzzyCache[buffer] { return hit }
+        let result = fuzzyUncached(buffer)
+        if fuzzyCache.count > 500 { fuzzyCache.removeAll() }
+        fuzzyCache[buffer] = result
+        return result
+    }
+
+    private func fuzzyUncached(_ buffer: String) -> [(String, Int)] {
         let chars = Array(buffer)
         var variants = Set<String>()
         // Adjacent-key substitution (nihj / nihl for nihk).
@@ -771,16 +797,17 @@ final class Engine {
             var rowsByLength: [Int: [(String, Int)]] = [:]
             for length in 1...4 where i + length <= syllables {
                 let code = String(chars[(i * 2)..<((i + length) * 2)])
+                // Boost once per row, not once per beam path per row.
                 rowsByLength[length] = exact(code, limit: 8)
+                    .map { ($0.0, $0.1 + userBoost($0.0) - 8500) }
             }
             for current in dp[i] {
                 for length in 1...4 {
                     let j = i + length
                     if j > syllables { break }
                     for row in rowsByLength[length] ?? [] {
-                        let value = current.0 + row.1
-                            + userBoost(row.0) - 8500
-                        dp[j].append((value, current.1 + row.0))
+                        dp[j].append((current.0 + row.1,
+                                      current.1 + row.0))
                     }
                 }
             }
@@ -844,15 +871,27 @@ final class Engine {
             for (next, _) in row.sorted(by: { $0.value > $1.value }) { add(next) }
         }
         if !word.isEmpty, let db {
-            var stmt: OpaquePointer?
             let sql = """
                 SELECT word, score FROM entries
                 WHERE word >= ? AND word < ? AND word != ?
                 ORDER BY score DESC LIMIT 60
                 """
-            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-                defer { sqlite3_finalize(stmt) }
-                let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+            let stmt: OpaquePointer?
+            if let cached = stmtCache[sql] {
+                stmt = cached
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+            } else {
+                var prepared: OpaquePointer?
+                if sqlite3_prepare_v2(db, sql, -1, &prepared, nil)
+                    == SQLITE_OK {
+                    stmtCache[sql] = prepared
+                }
+                stmt = prepared
+            }
+            if let stmt {
+                let transient = unsafeBitCast(
+                    -1, to: sqlite3_destructor_type.self)
                 sqlite3_bind_text(stmt, 1, word, -1, transient)
                 sqlite3_bind_text(stmt, 2, word + "\u{10FFFF}", -1, transient)
                 sqlite3_bind_text(stmt, 3, word, -1, transient)
@@ -864,6 +903,7 @@ final class Engine {
                         }
                     }
                 }
+                sqlite3_reset(stmt)
             }
         }
         for filler in ["的", "了", "是", "在", "和", "就", "也", "都", "不", "有"] {
@@ -931,9 +971,12 @@ final class Engine {
             var matched: String?
             for length in stride(from: min(4, chars.count - i), through: 2, by: -1) {
                 let word = String(chars[i..<(i + length)])
-                let rows = query(
-                    sql: "SELECT word, score FROM entries WHERE word = ? LIMIT ?",
-                    bind: word, limit: 1)
+                let rows = cachedRows("w|\(word)") {
+                    query(
+                        sql: "SELECT word, score FROM entries "
+                            + "WHERE word = ? LIMIT ?",
+                        bind: word, limit: 1)
+                }
                 if !rows.isEmpty { matched = word; break }
             }
             if let matched {
@@ -956,6 +999,15 @@ final class Engine {
 /// Decodes natural-code double pinyin codes back to full pinyin for display
 /// in the host text field (marked text), e.g. "nihk" -> "nihao".
 enum PinyinDisplay {
+    // Zero-initial syllables, classic and final-key spellings.
+    private static let zeroInitial: [String: String] = [
+        "aa": "a", "ai": "ai", "al": "ai", "an": "an", "aj": "an",
+        "ah": "ang", "ao": "ao", "ak": "ao",
+        "ee": "e", "ei": "ei", "ez": "ei", "en": "en", "ef": "en",
+        "eg": "eng", "er": "er",
+        "oo": "o", "ou": "ou", "ob": "ou"
+    ]
+
     static func fullPinyin(for buffer: String) -> String {
         let chars = Array(buffer)
         var result = ""
@@ -981,14 +1033,6 @@ enum PinyinDisplay {
 
     private static func decodePair(_ first: Character, _ second: Character) -> String {
         let pair = String([first, second])
-        // Zero-initial syllables, classic and final-key spellings.
-        let zeroInitial: [String: String] = [
-            "aa": "a", "ai": "ai", "al": "ai", "an": "an", "aj": "an",
-            "ah": "ang", "ao": "ao", "ak": "ao",
-            "ee": "e", "ei": "ei", "ez": "ei", "en": "en", "ef": "en",
-            "eg": "eng", "er": "er",
-            "oo": "o", "ou": "ou", "ob": "ou"
-        ]
         if let syllable = zeroInitial[pair] { return syllable }
         if "aeo".contains(first) { return pair }
 
