@@ -175,6 +175,8 @@ final class KeyboardViewController: UIInputViewController {
     private var expandFilterConsumed = 0  // 0 = all
     private var expandSignature = ""
     private var markedTextActive = false
+    private var lastProxyEditAt: CFTimeInterval = 0
+    private var lettersBuiltWithGlobe = false
     private var pendingTouchDownCount = 0
     private var candidateRefreshScheduled = false
     private var heightConstraint: NSLayoutConstraint?
@@ -302,6 +304,11 @@ final class KeyboardViewController: UIInputViewController {
         // count stuck > 0, which would freeze marked text forever
         // and read as dropped letters.
         pendingTouchDownCount = 0
+        if !buffer.isEmpty || markedTextActive { resetComposition() }
+        // needsInputModeSwitchKey is only reliable once presented.
+        if panel == .letters, lettersBuiltWithGlobe != needsInputModeSwitchKey {
+            showPanel(.letters)
+        }
         applyLeavesSetting()
         hapticGenerator.prepare()
         ClipboardStore.shared.captureIfChanged(hasFullAccess: hasFullAccess)
@@ -326,6 +333,9 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     override func viewWillDisappear(_ animated: Bool) {
+        // The host commits or drops our marked text when the keyboard
+        // goes away; never carry the buffer into the next session.
+        resetComposition()
         leavesView.stop()
         llmCache.removeAll()
         Engine.shared.flushLearning()
@@ -336,9 +346,50 @@ final class KeyboardViewController: UIInputViewController {
         clipboardTimer = nil
     }
 
+    /// Every keyboard-originated proxy call goes through here and is
+    /// timestamped, so host callbacks caused by our own edits can be
+    /// told apart from changes the host made on its own.
+    private var proxy: UITextDocumentProxy {
+        lastProxyEditAt = CACurrentMediaTime()
+        return textDocumentProxy
+    }
+
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
+        resetCompositionIfHostChanged()
         updateReturnKeyTitle()
+    }
+
+    override func selectionDidChange(_ textInput: UITextInput?) {
+        super.selectionDidChange(textInput)
+        resetCompositionIfHostChanged()
+    }
+
+    /// The host changed text or selection by itself (message sent
+    /// and field cleared, user tapped elsewhere, field switched):
+    /// our marked text is gone, so drop the composition instead of
+    /// letting the next letters extend a stale buffer.
+    private func resetCompositionIfHostChanged() {
+        guard !buffer.isEmpty || markedTextActive else { return }
+        // Our own insert/setMarkedText calls trigger these callbacks
+        // too; only react when the keyboard has been idle.
+        guard CACurrentMediaTime() - lastProxyEditAt > 0.35,
+              pendingTouchDownCount == 0 else { return }
+        resetComposition()
+    }
+
+    /// Forget the current composition without touching the host text.
+    private func resetComposition() {
+        candidateRefreshScheduled = false
+        sentenceTask?.cancel()
+        buffer = ""
+        markedTextActive = false
+        lastMarkedDisplay = nil
+        candidates = []
+        candidateExpanded = false
+        expandFilterConsumed = 0
+        resetComposingPicks()
+        refreshTopBar()
     }
 
     // MARK: - Top bar
@@ -531,7 +582,7 @@ final class KeyboardViewController: UIInputViewController {
                 self.pendingPaste = nil
                 // Insert exactly the tapped mark: the bar has both
                 // quote halves as separate keys, so no pair completion.
-                self.textDocumentProxy.insertText(mark)
+                self.proxy.insertText(mark)
                 self.refreshTopBar()
             }, for: .touchUpInside)
             numberPunctuationStack.addArrangedSubview(button)
@@ -1070,7 +1121,7 @@ final class KeyboardViewController: UIInputViewController {
                     guard let self else { return }
                     self.feedback()
                     self.pendingPaste = nil
-                    self.textDocumentProxy.insertText(paste)
+                    self.proxy.insertText(paste)
                     self.refreshTopBar()
                 }
             }
@@ -1342,8 +1393,8 @@ final class KeyboardViewController: UIInputViewController {
 
     /// Replace the typed expression in the text field with the candidate.
     private func selectCalcCandidate(_ title: String) {
-        for _ in calcBuffer { textDocumentProxy.deleteBackward() }
-        textDocumentProxy.insertText(title)
+        for _ in calcBuffer { proxy.deleteBackward() }
+        proxy.insertText(title)
         calcBuffer = ""
         refreshTopBar()
     }
@@ -1475,7 +1526,7 @@ final class KeyboardViewController: UIInputViewController {
             self.feedback()
             self.commitBuffer()
             if option.count == 1, option.first!.isLetter {
-                self.textDocumentProxy.insertText(option)
+                self.proxy.insertText(option)
             } else {
                 self.insertPairedSymbol(option)
             }
@@ -1497,9 +1548,9 @@ final class KeyboardViewController: UIInputViewController {
                     self.buffer.removeLast()
                     self.refreshCandidates()
                 }
-            } else if (self.textDocumentProxy.documentContextBeforeInput ?? "")
+            } else if (self.proxy.documentContextBeforeInput ?? "")
                 .lowercased().hasSuffix(letter.lowercased()) {
-                self.textDocumentProxy.deleteBackward()
+                self.proxy.deleteBackward()
             }
         }
         attachCursorDrag(to: key)
@@ -1547,7 +1598,7 @@ final class KeyboardViewController: UIInputViewController {
                 paragraph = before
             }
             guard !paragraph.isEmpty else { return nil }
-            for _ in paragraph { self.textDocumentProxy.deleteBackward() }
+            for _ in paragraph { self.proxy.deleteBackward() }
             return paragraph
         }
         return key
@@ -1741,11 +1792,11 @@ final class KeyboardViewController: UIInputViewController {
         if stepsX != 0 {
             // Clamp to the text actually around the cursor: overshooting
             // the start can wrap the cursor back to the end in some hosts.
-            let before = textDocumentProxy.documentContextBeforeInput?.count ?? 0
-            let after = textDocumentProxy.documentContextAfterInput?.count ?? 0
+            let before = proxy.documentContextBeforeInput?.count ?? 0
+            let after = proxy.documentContextAfterInput?.count ?? 0
             let clamped = min(max(stepsX, -before), after)
             if clamped != 0 {
-                textDocumentProxy.adjustTextPosition(byCharacterOffset: clamped)
+                proxy.adjustTextPosition(byCharacterOffset: clamped)
             }
         }
         cursorDragRemainderY = 0
@@ -1763,13 +1814,13 @@ final class KeyboardViewController: UIInputViewController {
             guard let self else { return }
             self.feedback()
             self.commitBuffer()
-            self.textDocumentProxy.insertText(self.chineseMode ? "，" : ",")
+            self.proxy.insertText(self.chineseMode ? "，" : ",")
         }
         comma.onAlternate = { [weak self] in
             guard let self else { return }
             self.feedback()
             self.commitBuffer()
-            self.textDocumentProxy.insertText("。")
+            self.proxy.insertText("。")
         }
         comma.onLongPress = { [weak self] in
             self?.punctuationBarVisible = true
@@ -1795,7 +1846,25 @@ final class KeyboardViewController: UIInputViewController {
         returnKey.widthAnchor.constraint(equalToConstant: 84).isActive = true
         returnButton = returnKey
 
+        // Next-keyboard key only when the system does not already
+        // provide one (needsInputModeSwitchKey), as Apple requires.
+        lettersBuiltWithGlobe = needsInputModeSwitchKey
+        if needsInputModeSwitchKey {
+            return rowStack([left, makeGlobeKey(), comma, space, toggle, returnKey])
+        }
         return rowStack([left, comma, space, toggle, returnKey])
+    }
+
+    private func makeGlobeKey() -> UIButton {
+        let button = UIButton(type: .system)
+        button.setImage(UIImage(systemName: "globe"), for: .normal)
+        button.tintColor = .label
+        button.backgroundColor = functionKeyColor
+        button.layer.cornerRadius = 11
+        button.addTarget(self, action: #selector(handleInputModeList(from:with:)),
+                         for: .allTouchEvents)
+        button.widthAnchor.constraint(equalToConstant: 40).isActive = true
+        return button
     }
 
     private func buildLetters() -> UIView {
@@ -1890,10 +1959,10 @@ final class KeyboardViewController: UIInputViewController {
             key.firesOnTouchDown = true
             key.onUndoTouchDown = { [weak self] in
                 guard let self, self.calcBuffer.hasSuffix(text),
-                      (self.textDocumentProxy.documentContextBeforeInput
+                      (self.proxy.documentContextBeforeInput
                         ?? "").hasSuffix(text) else { return }
                 self.calcBuffer.removeLast(text.count)
-                self.textDocumentProxy.deleteBackward()
+                self.proxy.deleteBackward()
                 self.refreshTopBar()
             }
             return key
@@ -1932,7 +2001,7 @@ final class KeyboardViewController: UIInputViewController {
                     guard let self else { return }
                     self.commitBuffer()
                     self.pendingPaste = nil
-                    self.textDocumentProxy.insertText("@")
+                    self.proxy.insertText("@")
                     self.refreshTopBar()
                 }
             } else {
@@ -2076,7 +2145,7 @@ final class KeyboardViewController: UIInputViewController {
             guard let self else { return }
             self.feedback()
             self.commitBuffer()
-            self.textDocumentProxy.insertText(emoji)
+            self.proxy.insertText(emoji)
         }
         return panelView
     }
@@ -2087,13 +2156,13 @@ final class KeyboardViewController: UIInputViewController {
         panelView.onPick = { [weak self] text in
             guard let self else { return }
             self.commitBuffer()
-            self.textDocumentProxy.insertText(text)
+            self.proxy.insertText(text)
             ClipboardStore.shared.add(text)
         }
         panelView.onPickWord = { [weak self] text in
             guard let self else { return }
             self.commitBuffer()
-            self.textDocumentProxy.insertText(text)
+            self.proxy.insertText(text)
         }
         panelView.onBack = { [weak self] in self?.showPanel(.letters) }
         clipboardPanel = panelView
@@ -2158,22 +2227,36 @@ final class KeyboardViewController: UIInputViewController {
     /// left half inserts both halves with the cursor in the middle.
     private func insertPairedSymbol(_ symbol: String) {
         let closing: [String: String] = [
-            "\"": "\"", "'": "'", "“": "”", "‘": "’",
+            "\"": "\"", "“": "”", "‘": "’",
             "《": "》", "「": "」", "『": "』", "（": "）",
             "(": ")", "[": "]", "{": "}", "<": ">",
             "【": "】", "〈": "〉", "〔": "〕", "〖": "〗",
             "［": "］", "｛": "｝"]
-        if let right = closing[symbol] {
-            textDocumentProxy.insertText(symbol + right)
-            textDocumentProxy.adjustTextPosition(byCharacterOffset: -1)
+        // Typing a closing half right before an identical character
+        // (usually the half we auto-inserted) steps over it instead
+        // of doubling it: ( abc ) no longer yields "(abc))".
+        let closers = Set(closing.values)
+        if closers.contains(symbol),
+           let next = textDocumentProxy.documentContextAfterInput?.first,
+           String(next) == symbol {
+            proxy.adjustTextPosition(byCharacterOffset: symbol.utf16.count)
             return
         }
-        textDocumentProxy.insertText(symbol)
+        // Auto-pairing only in Chinese mode (like WeChat/Sogou);
+        // English mode inserts exactly what was typed, so "don't"
+        // and plain quotes behave like the system keyboard.
+        // The apostrophe is never paired.
+        if chineseMode, let right = closing[symbol] {
+            proxy.insertText(symbol + right)
+            proxy.adjustTextPosition(byCharacterOffset: -right.utf16.count)
+            return
+        }
+        proxy.insertText(symbol)
         let pairs = ["（）", "【】", "《》", "〈〉", "「」", "『』",
                      "〔〕", "〖〗", "［］", "｛｝", "()", "[]", "{}",
                      "<>", "\"\"", "''", "“”", "‘’"]
         if pairs.contains(symbol) {
-            textDocumentProxy.adjustTextPosition(byCharacterOffset: -1)
+            proxy.adjustTextPosition(byCharacterOffset: -1)
         }
     }
 
@@ -2205,12 +2288,14 @@ final class KeyboardViewController: UIInputViewController {
             if buffer.count < 24 {
                 buffer += letter.lowercased()
                 scheduleCandidateRefresh()
+            } else {
+                flash("最多 24 个编码，请先选词")
             }
         } else {
             commitBuffer()
             var autoCap = false
             if !chineseMode {
-                let before = textDocumentProxy.documentContextBeforeInput ?? ""
+                let before = proxy.documentContextBeforeInput ?? ""
                 let trimmed = before.trimmingCharacters(in: .whitespaces)
                 autoCap = trimmed.isEmpty
                     || trimmed.hasSuffix(".") || trimmed.hasSuffix("!")
@@ -2218,7 +2303,7 @@ final class KeyboardViewController: UIInputViewController {
             }
             let text = (shiftOn || capsLock || autoCap)
                 ? letter : letter.lowercased()
-            textDocumentProxy.insertText(text)
+            proxy.insertText(text)
             if shiftOn && !capsLock {
                 shiftOn = false
                 shiftButton?.setTitle("⇧")
@@ -2246,7 +2331,7 @@ final class KeyboardViewController: UIInputViewController {
     /// candidate-bar calculation.
     private func appendCalc(_ text: String) {
         commitBuffer(clearCalc: false)
-        textDocumentProxy.insertText(text)
+        proxy.insertText(text)
         calcBuffer += text
         // Pure digit entry with no calculation result and no strip
         // currently shown needs no top-bar rebuild per key.
@@ -2273,15 +2358,15 @@ final class KeyboardViewController: UIInputViewController {
         } else {
             calcBuffer = ""
             let now = Date()
-            let before = textDocumentProxy.documentContextBeforeInput ?? ""
+            let before = proxy.documentContextBeforeInput ?? ""
             if let last = lastSpaceTapAt, now.timeIntervalSince(last) < 0.35,
                before.hasSuffix(" ") {
                 // Double-space inserts a period, WeChat/system style.
-                textDocumentProxy.deleteBackward()
-                textDocumentProxy.insertText(chineseMode ? "。" : ". ")
+                proxy.deleteBackward()
+                proxy.insertText(chineseMode ? "。" : ". ")
                 lastSpaceTapAt = nil
             } else {
-                textDocumentProxy.insertText(" ")
+                proxy.insertText(" ")
                 lastSpaceTapAt = now
             }
             refreshTopBar()
@@ -2300,7 +2385,7 @@ final class KeyboardViewController: UIInputViewController {
         commitBuffer()
         calcBuffer = ""
         clearLLMSuggestions()
-        textDocumentProxy.insertText("\n")
+        proxy.insertText("\n")
         refreshTopBar()
     }
 
@@ -2313,7 +2398,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         commitBuffer()
         calcBuffer = ""
-        textDocumentProxy.insertText("\n")
+        proxy.insertText("\n")
         refreshTopBar()
     }
 
@@ -2406,7 +2491,7 @@ final class KeyboardViewController: UIInputViewController {
         if pendingTouchDownCount > 0 { return }
         if buffer.isEmpty {
             if markedTextActive {
-                textDocumentProxy.setMarkedText(
+                proxy.setMarkedText(
                     "", selectedRange: NSRange(location: 0, length: 0))
                 markedTextActive = false
             }
@@ -2414,7 +2499,7 @@ final class KeyboardViewController: UIInputViewController {
             let display = PinyinDisplay.fullPinyin(for: buffer)
             // setMarkedText is IPC to the host app; skip repeats.
             if !markedTextActive || display != lastMarkedDisplay {
-                textDocumentProxy.setMarkedText(
+                proxy.setMarkedText(
                     display,
                     selectedRange: NSRange(
                         location: display.utf16.count, length: 0))
@@ -2426,7 +2511,7 @@ final class KeyboardViewController: UIInputViewController {
 
     /// Commit the buffer as displayed full pinyin, replacing marked text.
     private func insertRawLetters() {
-        textDocumentProxy.insertText(buffer)
+        proxy.insertText(buffer)
         markedTextActive = false
         buffer = ""
         resetComposingPicks()
@@ -2435,7 +2520,9 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func insertRawBuffer() {
-        textDocumentProxy.insertText(PinyinDisplay.fullPinyin(for: buffer))
+        // Raw keys, same as return (WeChat/Sogou behaviour): space
+        // and return must not commit different text for one buffer.
+        proxy.insertText(buffer)
         markedTextActive = false
         buffer = ""
         resetComposingPicks()
@@ -2449,7 +2536,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func selectCandidate(_ candidate: Candidate) {
-        textDocumentProxy.insertText(candidate.text)
+        proxy.insertText(candidate.text)
         markedTextActive = false
         Engine.shared.learn(candidate.text)
         let pickedCode = String(buffer.prefix(
@@ -2481,7 +2568,7 @@ final class KeyboardViewController: UIInputViewController {
     private func selectAssoc(_ title: String) {
         Engine.shared.learnBigram(previous: lastCommittedWord, next: title)
         lastCommittedWord = title
-        textDocumentProxy.insertText(title)
+        proxy.insertText(title)
         showLocalAssociations()
         scheduleLLMPrediction()
     }
@@ -2527,7 +2614,7 @@ final class KeyboardViewController: UIInputViewController {
         let config = currentLLMConfig()
         guard config.isReady, panel == .letters, chineseMode,
               buffer.isEmpty,
-              let before = textDocumentProxy.documentContextBeforeInput,
+              let before = proxy.documentContextBeforeInput,
               !before.isEmpty else { return }
         // Up to 64 chars of context: tone and topic often live in
         // the previous clause/sentence, and 32 chars cut real
@@ -2564,7 +2651,7 @@ final class KeyboardViewController: UIInputViewController {
             await MainActor.run {
                 guard let self, generation == self.llmGeneration,
                       self.buffer.isEmpty, self.panel == .letters,
-                      self.textDocumentProxy.documentContextBeforeInput?
+                      self.proxy.documentContextBeforeInput?
                         .hasSuffix(context) == true else { return }
                 self.llmCache[context] = suggestions
                 if self.llmCache.count > 60 { self.llmCache.removeAll() }
@@ -2603,30 +2690,30 @@ final class KeyboardViewController: UIInputViewController {
             refreshCandidates()
             return String(letter)
         }
-        if let selected = textDocumentProxy.selectedText, !selected.isEmpty {
+        if let selected = proxy.selectedText, !selected.isEmpty {
             calcBuffer = ""
-            textDocumentProxy.deleteBackward()
+            proxy.deleteBackward()
             deleteRestoreStack.append(.text(selected))
             refreshTopBar()
             return selected
         }
         if let last = calcBuffer.last {
             calcBuffer.removeLast()
-            textDocumentProxy.deleteBackward()
+            proxy.deleteBackward()
             deleteRestoreStack.append(.calcChar(last))
             refreshTopBar()
             return String(last)
         }
         clearLLMSuggestions()
-        if let before = textDocumentProxy.documentContextBeforeInput,
+        if let before = proxy.documentContextBeforeInput,
            let last = before.last {
-            textDocumentProxy.deleteBackward()
+            proxy.deleteBackward()
             deleteRestoreStack.append(.text(String(last)))
             return String(last)
         }
         // No context available (some apps hide it): delete anyway,
         // but this unit cannot be restored.
-        textDocumentProxy.deleteBackward()
+        proxy.deleteBackward()
         return nil
     }
 
@@ -2637,11 +2724,11 @@ final class KeyboardViewController: UIInputViewController {
             buffer.append(letter)
             refreshCandidates()
         case .calcChar(let character):
-            textDocumentProxy.insertText(String(character))
+            proxy.insertText(String(character))
             calcBuffer.append(character)
             refreshTopBar()
         case .text(let text):
-            textDocumentProxy.insertText(text)
+            proxy.insertText(text)
         }
     }
 
@@ -2659,7 +2746,7 @@ final class KeyboardViewController: UIInputViewController {
         commitBuffer()
         let config = LLMConfig.load()
         guard config.enabled,
-              let before = textDocumentProxy.documentContextBeforeInput,
+              let before = proxy.documentContextBeforeInput,
               !before.isEmpty else { return }
         let original = String(before.suffix(300))
         Task { [weak self] in
@@ -2668,10 +2755,10 @@ final class KeyboardViewController: UIInputViewController {
                   fixed != original else { return }
             await MainActor.run {
                 guard let self,
-                      self.textDocumentProxy.documentContextBeforeInput?
+                      self.proxy.documentContextBeforeInput?
                         .hasSuffix(original) == true else { return }
-                for _ in original { self.textDocumentProxy.deleteBackward() }
-                self.textDocumentProxy.insertText(fixed)
+                for _ in original { self.proxy.deleteBackward() }
+                self.proxy.insertText(fixed)
             }
         }
     }
