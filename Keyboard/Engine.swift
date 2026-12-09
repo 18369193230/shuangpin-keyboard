@@ -859,11 +859,25 @@ final class Engine {
     /// Beam-search segmentation: keep several paths per position so
     /// a slightly lower-frequency word can still win in context
     /// (白日依山尽 beats 百日一闪进 only as a whole).
+    /// Is `word` a dictionary entry? Cached; beam context bonus
+    /// asks this for adjacent word pairs.
+    private func isDictionaryWord(_ word: String) -> Bool {
+        !cachedRows("w|\(word)") {
+            query(sql: "SELECT word, score FROM entries "
+                      + "WHERE word = ? LIMIT ?",
+                  bind: word, limit: 1)
+        }.isEmpty
+    }
+
     private func bestSentences(_ buffer: String) -> [(String, Int)] {
         let syllables = buffer.count / 2
-        var dp: [[(Int, String)]] = Array(
+        // State carries the last word: adjacent-word context is
+        // what separates homophone segmentations the raw scores
+        // cannot (下班回家 vs 下半回家, where an addon-inflated
+        // 下半 outscores 下班 on its own).
+        var dp: [[(Int, String, String)]] = Array(
             repeating: [], count: syllables + 1)
-        dp[0] = [(0, "")]
+        dp[0] = [(0, "", "")]
         let chars = Array(buffer)
         for i in 0..<syllables {
             // Rows per word length are path-independent: fetch once,
@@ -880,8 +894,23 @@ final class Engine {
                     let j = i + length
                     if j > syllables { break }
                     for row in rowsByLength[length] ?? [] {
-                        dp[j].append((current.0 + row.1,
-                                      current.1 + row.0))
+                        var bonus = 0
+                        if !current.2.isEmpty {
+                            // The pair itself is a dictionary phrase
+                            // (offline: 2500 lifted a 47-sentence
+                            // common set 43 -> 44 first-place, larger
+                            // values started breaking other rows).
+                            if isDictionaryWord(current.2 + row.0) {
+                                bonus += 2500
+                            }
+                            // Pairs the user actually committed
+                            // together before.
+                            if let count = bigrams[current.2]?[row.0] {
+                                bonus += min(count, 4) * 700
+                            }
+                        }
+                        dp[j].append((current.0 + row.1 + bonus,
+                                      current.1 + row.0, row.0))
                     }
                 }
             }
@@ -1005,9 +1034,12 @@ final class Engine {
     private func userBoost(_ word: String) -> Int {
         let count = min(userCounts[word] ?? 0, 30)
         guard count > 0 else { return 0 }
-        // One pick should visibly move a word up; a few picks put it
-        // first. 900/use for the first ten, then taper.
-        let base = min(count, 10) * 900 + max(0, count - 10) * 200
+        // One pick should visibly move a word up; two or three put
+        // it first. Front-load the first picks (1400, then 700),
+        // then taper so one accidental pick cannot pin a word.
+        let base = min(count, 3) * 1400
+            + min(max(0, count - 3), 7) * 700
+            + max(0, count - 10) * 200
         let last = lastLearned[word] ?? 0
         let ageDays = (boostNow - last) / 86400
         let factor = ageDays < 7 ? 1.0 : (ageDays < 30 ? 0.6 : 0.3)
@@ -1088,6 +1120,7 @@ final class Engine {
     func learnSentence(_ text: String) {
         guard text.count >= 3 else { return }
         let chars = Array(text)
+        var previousWord = ""
         var i = 0
         while i < chars.count {
             var matched: String?
@@ -1103,6 +1136,13 @@ final class Engine {
             }
             if let matched {
                 if matched != text { learn(matched) }
+                // Train the pair too: beam context and association
+                // both read bigrams, and a picked sentence is the
+                // clearest signal its words belong together.
+                if !previousWord.isEmpty {
+                    learnBigram(previous: previousWord, next: matched)
+                }
+                previousWord = matched
                 i += matched.count
             } else {
                 i += 1
