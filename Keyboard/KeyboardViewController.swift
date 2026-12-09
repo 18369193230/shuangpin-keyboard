@@ -312,7 +312,6 @@ final class KeyboardViewController: UIInputViewController {
         llmTask?.cancel()
         sentenceTask?.cancel()
         Engine.shared.flushLearning()
-        Engine.shared.clearCaches()
         pendingPaste = nil
         super.viewWillDisappear(animated)
         clipboardTimer?.invalidate()

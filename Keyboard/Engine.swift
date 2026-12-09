@@ -49,6 +49,84 @@ private struct DictionaryCatalog: Codable {
     let dictionaries: [CloudDictionary]
 }
 
+/// Bounded memo cache keyed by string. When full it drops the oldest
+/// half of its entries instead of being wiped completely, so a busy
+/// session never falls off a cliff back to all-cold lookups. Purely a
+/// memo: eviction can only cost time, never change a result.
+private struct HalfEvictingCache<Value> {
+    private var storage: [String: Value] = [:]
+    /// Insertion order. May hold stale or duplicate keys (after
+    /// removals); eviction and compaction tolerate that.
+    private var order: [String] = []
+    private let limit: Int
+
+    init(limit: Int) { self.limit = limit }
+
+    var count: Int { storage.count }
+
+    subscript(key: String) -> Value? {
+        get { storage[key] }
+        set {
+            guard let newValue else {
+                storage.removeValue(forKey: key)
+                return
+            }
+            if storage[key] == nil {
+                if storage.count >= limit { evictOldestHalf() }
+                order.append(key)
+                if order.count > limit * 2 { compactOrder() }
+            }
+            storage[key] = newValue
+        }
+    }
+
+    mutating func removeAll() {
+        storage.removeAll()
+        order.removeAll()
+    }
+
+    mutating func removeAll(where shouldRemove: (Value) -> Bool) {
+        let doomed = storage.filter { shouldRemove($0.value) }.map { $0.key }
+        for key in doomed { storage.removeValue(forKey: key) }
+    }
+
+    private mutating func evictOldestHalf() {
+        let target = limit / 2
+        var consumed = 0
+        while storage.count > target, consumed < order.count {
+            storage.removeValue(forKey: order[consumed])
+            consumed += 1
+        }
+        order.removeFirst(consumed)
+    }
+
+    private mutating func compactOrder() {
+        var seen = Set<String>()
+        var kept: [String] = []
+        for key in order.reversed()
+        where storage[key] != nil && seen.insert(key).inserted {
+            kept.append(key)
+        }
+        order = kept.reversed()
+    }
+}
+
+/// A memoized candidate list plus everything its computation read from
+/// the user's learning state, so learning a word only drops the entries
+/// that could actually have changed (hash values; a collision can only
+/// cause an unneeded recompute, never a stale result).
+private struct CachedCandidates {
+    let result: [Candidate]
+    /// Words whose personal boost was consulted.
+    let words: Set<Int>
+    /// Previous words whose bigram row was consulted.
+    let prevs: Set<Int>
+    /// Codes whose learned phrases were consulted.
+    let codes: Set<Int>
+    /// Earliest time a consulted word's recency factor changes.
+    let expiry: TimeInterval
+}
+
 /// Natural-code double pinyin engine backed by an imported SQLite dictionary.
 /// Codes are two letters per syllable, so a buffer splits cleanly into pairs.
 final class Engine {
@@ -544,9 +622,9 @@ final class Engine {
 
     // MARK: - Dictionary queries
 
-    /// Drop memoization caches (keyboard hidden / memory warning).
-    /// They rebuild lazily; keeping them across a long session only
-    /// holds memory the extension cannot spare.
+    /// Drop memoization caches (memory warning). They rebuild lazily.
+    /// Not called on keyboard hide any more: the dictionary-derived
+    /// caches stay valid, and learning invalidates only what it affects.
     func clearCaches() {
         candidateCache.removeAll()
         queryCache.removeAll()
@@ -558,13 +636,12 @@ final class Engine {
     /// Raw dictionary rows (pre user-boost) memoized by query: the beam
     /// search and fuzzy correction re-ask for the same codes many times
     /// per keystroke, and prefix scans sort thousands of rows.
-    private var queryCache: [String: [(String, Int)]] = [:]
+    private var queryCache = HalfEvictingCache<[(String, Int)]>(limit: 800)
 
     private func cachedRows(_ key: String,
                             _ fetch: () -> [(String, Int)]) -> [(String, Int)] {
         if let hit = queryCache[key] { return hit }
         let rows = fetch()
-        if queryCache.count > 800 { queryCache.removeAll() }
         queryCache[key] = rows
         return rows
     }
@@ -664,15 +741,61 @@ final class Engine {
 
     // MARK: - Candidates
 
-    private var candidateCache: [String: [Candidate]] = [:]
-    private var fuzzyCache: [String: [(String, Int)]] = [:]
+    private var candidateCache = HalfEvictingCache<CachedCandidates>(limit: 250)
+    private var fuzzyCache = HalfEvictingCache<[(String, Int)]>(limit: 250)
+
+    // What the computation in flight has read from the learning state
+    // (see CachedCandidates). Nested candidates(for:) calls (odd
+    // buffers reuse the even prefix) fold their reads into the outer one.
+    private var trackDepth = 0
+    private var trackWords = Set<Int>()
+    private var trackPrevs = Set<Int>()
+    private var trackCodes = Set<Int>()
+    private var trackExpiry = TimeInterval.infinity
 
     func candidates(for buffer: String) -> [Candidate] {
-        if let cached = candidateCache[buffer] { return cached }
-        boostNow = Date().timeIntervalSince1970
+        let now = Date().timeIntervalSince1970
+        if let cached = candidateCache[buffer] {
+            // Still valid unless a consulted word's age bracket
+            // (7d / 30d recency factor) has rolled over since.
+            if now < cached.expiry {
+                if trackDepth > 0 {
+                    trackWords.formUnion(cached.words)
+                    trackPrevs.formUnion(cached.prevs)
+                    trackCodes.formUnion(cached.codes)
+                    trackExpiry = min(trackExpiry, cached.expiry)
+                }
+                return cached.result
+            }
+            candidateCache[buffer] = nil
+        }
+        boostNow = now
+        let outerWords = trackWords
+        let outerPrevs = trackPrevs
+        let outerCodes = trackCodes
+        let outerExpiry = trackExpiry
+        trackWords = []
+        trackPrevs = []
+        trackCodes = []
+        trackExpiry = .infinity
+        trackDepth += 1
         let result = computeCandidates(for: buffer)
-        if candidateCache.count > 250 { candidateCache.removeAll() }
-        candidateCache[buffer] = result
+        trackDepth -= 1
+        let entry = CachedCandidates(
+            result: result, words: trackWords, prevs: trackPrevs,
+            codes: trackCodes, expiry: trackExpiry)
+        candidateCache[buffer] = entry
+        if trackDepth > 0 {
+            trackWords = outerWords.union(entry.words)
+            trackPrevs = outerPrevs.union(entry.prevs)
+            trackCodes = outerCodes.union(entry.codes)
+            trackExpiry = min(outerExpiry, entry.expiry)
+        } else {
+            trackWords = []
+            trackPrevs = []
+            trackCodes = []
+            trackExpiry = .infinity
+        }
         return result
     }
 
@@ -695,6 +818,7 @@ final class Engine {
         // first: it is the strongest signal there is, and for a
         // picked sentence that is not a dictionary entry it is the
         // only path by which the pick can ever resurface.
+        trackCodes.insert(buffer.hashValue)
         if let phrases = userPhrases[buffer] {
             for (text, count) in phrases
                 .sorted(by: { $0.value > $1.value }).prefix(3) {
@@ -858,7 +982,6 @@ final class Engine {
     private func fuzzy(_ buffer: String) -> [(String, Int)] {
         if let hit = fuzzyCache[buffer] { return hit }
         let result = fuzzyUncached(buffer)
-        if fuzzyCache.count > 250 { fuzzyCache.removeAll() }
         fuzzyCache[buffer] = result
         return result
     }
@@ -913,14 +1036,13 @@ final class Engine {
     /// evicting the exact-code rows the beam itself needs, so
     /// every keystroke re-ran SQL for both (typing lag since the
     /// pair bonus landed). Separate bounded cache instead.
-    private var pairWordCache: [String: Bool] = [:]
+    private var pairWordCache = HalfEvictingCache<Bool>(limit: 4000)
     private func isDictionaryWord(_ word: String) -> Bool {
         if let hit = pairWordCache[word] { return hit }
         let found = !query(
             sql: "SELECT word, score FROM entries "
                 + "WHERE word = ? LIMIT ?",
             bind: word, limit: 1).isEmpty
-        if pairWordCache.count > 4000 { pairWordCache.removeAll() }
         pairWordCache[word] = found
         return found
     }
@@ -970,6 +1092,7 @@ final class Engine {
                                 }
                                 // Pairs the user actually committed
                                 // together before.
+                                trackPrevs.insert(current.2.hashValue)
                                 if let count = bigrams[current.2]?[row.0] {
                                     bonus += min(count, 4) * 700
                                 }
@@ -1026,10 +1149,15 @@ final class Engine {
                 row.sorted { $0.value > $1.value }.prefix(32).map { ($0.key, $0.value) })
         }
         bigrams[previous] = row
+        // Beam scoring read bigrams[previous]; drop just those results.
+        let previousHash = previous.hashValue
+        candidateCache.removeAll { $0.prevs.contains(previousHash) }
         if bigrams.count > 2200 {
             bigrams = Dictionary(uniqueKeysWithValues:
                 bigrams.sorted { ($0.value.values.max() ?? 0) > ($1.value.values.max() ?? 0) }
                     .prefix(1800).map { ($0.key, $0.value) })
+            // Many rows dropped at once: forget everything derived.
+            candidateCache.removeAll()
         }
         schedulePersist()
     }
@@ -1097,6 +1225,7 @@ final class Engine {
     private var boostNow: TimeInterval = 0
 
     private func userBoost(_ word: String) -> Int {
+        if trackDepth > 0 { trackWords.insert(word.hashValue) }
         let count = min(userCounts[word] ?? 0, 30)
         guard count > 0 else { return 0 }
         // One pick should visibly move a word up; two or three put
@@ -1107,6 +1236,15 @@ final class Engine {
             + max(0, count - 10) * 200
         let last = lastLearned[word] ?? 0
         let ageDays = (boostNow - last) / 86400
+        if trackDepth > 0 {
+            // The factor below changes when the word turns 7 / 30
+            // days old; a cached result must not outlive that.
+            if ageDays < 7 {
+                trackExpiry = min(trackExpiry, last + 7 * 86400)
+            } else if ageDays < 30 {
+                trackExpiry = min(trackExpiry, last + 30 * 86400)
+            }
+        }
         let factor = ageDays < 7 ? 1.0 : (ageDays < 30 ? 0.6 : 0.3)
         return Int(Double(base) * factor)
     }
@@ -1178,6 +1316,8 @@ final class Engine {
             .prefix(3000).map { $0.key })
         userCounts = userCounts.filter { keep.contains($0.key) }
         lastLearned = lastLearned.filter { keep.contains($0.key) }
+        // Pruned words lose their boost: cached results are stale.
+        candidateCache.removeAll()
     }
 
     /// Learn the words inside a committed sentence (greedy longest
@@ -1218,7 +1358,9 @@ final class Engine {
     func learn(_ word: String) {
         userCounts[word, default: 0] += 1
         lastLearned[word] = Date().timeIntervalSince1970
-        candidateCache.removeAll()
+        // Only results that consulted this word's boost can change.
+        let wordHash = word.hashValue
+        candidateCache.removeAll { $0.words.contains(wordHash) }
         schedulePersist()
     }
 
@@ -1228,7 +1370,9 @@ final class Engine {
     func learnPhrase(code: String, text: String) {
         guard code.count >= 2, !text.isEmpty, text != code else { return }
         userPhrases[code, default: [:]][text, default: 0] += 1
-        candidateCache.removeAll()
+        // Only results that consulted this code's phrases can change.
+        let codeHash = code.hashValue
+        candidateCache.removeAll { $0.codes.contains(codeHash) }
         schedulePersist()
     }
 
