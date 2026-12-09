@@ -31,7 +31,7 @@ jobs:
       - name: Generate project
         run: xcodegen generate
 
-      - name: Read version (single source: project.yml settings)
+      - name: Read version from project.yml
         id: version
         run: |
           VERSION=$(awk '/MARKETING_VERSION:/ {print $2; exit}' project.yml)
