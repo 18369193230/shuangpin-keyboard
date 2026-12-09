@@ -156,13 +156,18 @@ final class FallingLeavesView: UIView {
         if isRunning { seedPositions(distributed: true) }
     }
 
+    deinit {
+        displayLink?.invalidate()
+    }
+
     func start() {
         isRunning = true
         isHidden = false
         seedPositions(distributed: true)
         guard displayLink == nil else { return }
         lastTimestamp = 0
-        let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+        let link = CADisplayLink(target: DisplayLinkProxy(self),
+                                 selector: #selector(DisplayLinkProxy.tick(_:)))
         link.preferredFramesPerSecond = 20
         link.add(to: .main, forMode: .common)
         displayLink = link
@@ -234,7 +239,7 @@ final class FallingLeavesView: UIView {
         applyTransforms(time: 0)
     }
 
-    @objc private func tick(_ link: CADisplayLink) {
+    @objc fileprivate func tick(_ link: CADisplayLink) {
         guard isRunning, !isPaused, bounds.width > 0 else { return }
         if lastTimestamp == 0 { lastTimestamp = link.timestamp; return }
         let dt = CGFloat(min(link.timestamp - lastTimestamp, 0.05))
@@ -425,6 +430,24 @@ final class FallingLeavesView: UIView {
             color.withAlphaComponent(0.55).setStroke()
             vein.lineWidth = 1.2
             vein.stroke()
+        }
+    }
+}
+
+/// CADisplayLink retains its target; this weak proxy keeps the link from
+/// holding the leaves view alive.
+private final class DisplayLinkProxy: NSObject {
+    private weak var target: FallingLeavesView?
+
+    init(_ target: FallingLeavesView) {
+        self.target = target
+    }
+
+    @objc func tick(_ link: CADisplayLink) {
+        if let target {
+            target.tick(link)
+        } else {
+            link.invalidate()
         }
     }
 }
