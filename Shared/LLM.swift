@@ -115,10 +115,18 @@ enum LLMError: LocalizedError {
 enum LLMClient {
     /// Role lock: the model is an input-method association engine, not a
     /// chat assistant. Short, strict output keeps it fast and on-task.
-    // Short on purpose: the prompt is re-sent on every commit, so
-    // its length is latency. Same contract, fewer input tokens.
+    // Few-shot examples are load-bearing, not decoration: with a
+    // bare "next word" instruction the model answers generic
+    // fillers (…也不过这样 → 就好) instead of continuations that
+    // collocate with the ending and match the tone (而已/罢了).
+    // Examples teach ending-collocation, tone-matching and
+    // sentence-closing; keep them short, prompt length is latency.
     static let systemPrompt = """
-    输入法联想引擎：根据上文预测紧接着的下一个词。只输出 JSON 字符串数组，如 ["明天","下午"]。最多5个，每词≤6字，按可能性排序，不重复，不含上文结尾已有的词，无标点，不解释。无法预测输出 []。
+    输入法联想引擎：续写上文光标处紧接着的下一个词或短语，像真人打字一样自然，必须贴合上文话题、语气和结尾搭配；上文已成句时给收尾词，不要硬接无关的通用词；上文以句号结尾时给下一句的开头；上文是歌词、诗句、名言或固定搭配时，优先按原文往下接。只输出 JSON 字符串数组，最多5个，每项1-8字，按可能性排序，不重复上文结尾已有的词，无标点，不解释。无法预测输出 []。
+    例：上文「折腾半天也就这样」→["而已","罢了","没什么意思"]
+    例：上文「我明天上午去」→["公司","医院","机场","学校"]
+    例：上文「这件事我觉得」→["没问题","可以","不太行","再想想"]
+    例：上文「你这话说的」→["太见外了","我可不爱听","什么意思"]
     """
 
     /// Fetch the model list from an OpenAI-compatible /models endpoint.
@@ -174,10 +182,10 @@ enum LLMClient {
                 "model": config.model.trimmingCharacters(in: .whitespaces),
                 "messages": [
                     ["role": "system", "content": systemPrompt],
-                    ["role": "user", "content": "上文：\(context)"]
+                    ["role": "user", "content": "上文「\(context)」"]
                 ],
-                "temperature": 0.1,
-                "max_tokens": 32,
+                "temperature": 0.3,
+                "max_tokens": 48,
                 "stream": false
             ]
             if includeSafetyID {
@@ -319,10 +327,10 @@ enum LLMClient {
             "model": config.model.trimmingCharacters(in: .whitespaces),
             "messages": [
                 ["role": "system", "content": systemPrompt],
-                ["role": "user", "content": "上文：\(context)"]
+                ["role": "user", "content": "上文「\(context)」"]
             ],
-            "temperature": 0.1,
-            "max_tokens": 32,
+            "temperature": 0.3,
+            "max_tokens": 48,
             "stream": true,
             // No thinking: association needs reflexes, not reasoning.
             "reasoning_effort": "minimal",
@@ -417,7 +425,7 @@ enum LLMClient {
         return items
             .map { $0.trimmingCharacters(in: junk) }
             .filter {
-                !$0.isEmpty && $0.count <= 6
+                !$0.isEmpty && $0.count <= 8
                     && $0.rangeOfCharacter(from: junk) == nil
                     && seen.insert($0).inserted
             }
