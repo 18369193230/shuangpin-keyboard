@@ -76,7 +76,6 @@ final class KeyboardViewController: UIInputViewController {
     private let toolbarStack = UIStackView()
     private let candidateContainer = UIStackView()
     private let candidateScroll = UIScrollView()
-    private let candidateStack = UIStackView()
     private let expandButton = UIButton(type: .system)
     private let clearAssocButton = UIButton(type: .system)
     private let expandOverlay = UIView()
@@ -84,7 +83,7 @@ final class KeyboardViewController: UIInputViewController {
     private let expandStack = UIStackView()
     private let expandCodeLabel = UILabel()
     private let expandSegment = UISegmentedControl(items: ["词频", "单字"])
-    private let expandSidebar = UIStackView()
+    private let expandSidebar = UIScrollView()
     private let contentView = UIView()
     private let leavesView = FallingLeavesView()
     private let flashLabel = UILabel()
@@ -253,10 +252,8 @@ final class KeyboardViewController: UIInputViewController {
             toolbarStack.addArrangedSubview($0)
         }
 
-        candidateStack.axis = .horizontal
-        candidateStack.spacing = 2
-        candidateStack.alignment = .center
         candidateScroll.showsHorizontalScrollIndicator = false
+        candidateScroll.showsVerticalScrollIndicator = false
         candidateScroll.delaysContentTouches = false
         // Must stay true: with canCancelContentTouches = false the
         // strip buttons keep the touch and the pan never takes over,
@@ -264,24 +261,13 @@ final class KeyboardViewController: UIInputViewController {
         // Taps still fire on touch-up when no pan happens.
         candidateScroll.canCancelContentTouches = true
         candidateScroll.alwaysBounceHorizontal = true
-        candidateScroll.addSubview(candidateStack)
-        candidateStack.translatesAutoresizingMaskIntoConstraints = false
-        // Pin to the content guide (defines scrollable width from the
-        // buttons' intrinsic widths) and fix only the height to the
-        // frame guide. Pinning the width to the frame would make the
-        // content exactly frame-wide and unscrollable.
-        NSLayoutConstraint.activate([
-            candidateStack.topAnchor.constraint(
-                equalTo: candidateScroll.contentLayoutGuide.topAnchor),
-            candidateStack.bottomAnchor.constraint(
-                equalTo: candidateScroll.contentLayoutGuide.bottomAnchor),
-            candidateStack.leadingAnchor.constraint(
-                equalTo: candidateScroll.contentLayoutGuide.leadingAnchor),
-            candidateStack.trailingAnchor.constraint(
-                equalTo: candidateScroll.contentLayoutGuide.trailingAnchor),
-            candidateStack.heightAnchor.constraint(
-                equalTo: candidateScroll.frameLayoutGuide.heightAnchor)
-        ])
+        candidateScroll.alwaysBounceVertical = false
+        // Strip buttons are frame-laid-out directly in the scroll
+        // view with an explicit contentSize (see setStrip). The
+        // previous UIStackView pinned to contentLayoutGuide left
+        // the content width ambiguous: Auto Layout resolved it to
+        // the visible frame width, so there was nothing to scroll
+        // even though candidates overflowed and were clipped.
         candidateContainer.axis = .horizontal
         candidateContainer.spacing = 8
         // .fill, not .center: with .center the expand button's height
@@ -294,7 +280,13 @@ final class KeyboardViewController: UIInputViewController {
             UIImage(systemName: "chevron.down", withConfiguration: expandConfig),
             for: .normal)
         expandButton.tintColor = .secondaryLabel
-        expandButton.contentHorizontalAlignment = .center
+        // Chevron hugs the right edge (16pt margin); centering it in
+        // the 120pt hit area left it ~60pt from the edge, looking
+        // misplaced. The action below is on the whole button, so
+        // the full 120pt area is tappable, not just the chevron.
+        expandButton.contentHorizontalAlignment = .right
+        expandButton.contentEdgeInsets = UIEdgeInsets(
+            top: 0, left: 0, bottom: 0, right: 16)
         // Big fixed hit area: 120pt wide x full top-bar height, to the right edge. The
         // button is a sibling of (not inside) the candidate scroll
         // view, and required compression resistance keeps the scroll
@@ -411,10 +403,15 @@ final class KeyboardViewController: UIInputViewController {
             expandDelete.widthAnchor.constraint(equalToConstant: 72),
             expandDelete.heightAnchor.constraint(equalToConstant: 50)
         ])
-        expandSidebar.axis = .vertical
-        expandSidebar.spacing = 0
-        expandSidebar.alignment = .fill
+        // Scrollable sidebar: with many syllables the items exceed
+        // the overlay height, and a fixed-height stack squeezed the
+        // bottom items into each other. Buttons are laid out by
+        // frame below with an explicit contentSize instead.
         expandSidebar.backgroundColor = UIColor.systemGray5
+        expandSidebar.showsVerticalScrollIndicator = false
+        expandSidebar.showsHorizontalScrollIndicator = false
+        expandSidebar.canCancelContentTouches = true
+        expandSidebar.delaysContentTouches = false
         expandSidebar.translatesAutoresizingMaskIntoConstraints = false
         expandOverlay.addSubview(expandSidebar)
         NSLayoutConstraint.activate([
@@ -520,9 +517,10 @@ final class KeyboardViewController: UIInputViewController {
         expandStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         // Left sidebar: 全部 + one entry per syllable; tapping a syllable
         // filters to candidates covering up to that syllable.
-        expandSidebar.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        expandSidebar.subviews.forEach { $0.removeFromSuperview() }
         let syllables = pairs.map { PinyinDisplay.fullPinyin(for: $0) }
         let sidebarItems = ["全部"] + syllables
+        let sidebarItemHeight: CGFloat = 42
         for (itemIndex, title) in sidebarItems.enumerated() {
             let consumed = itemIndex * 2
             let button = UIButton(type: .system)
@@ -531,16 +529,27 @@ final class KeyboardViewController: UIInputViewController {
             button.setTitleColor(.label, for: .normal)
             button.backgroundColor = expandFilterConsumed == consumed
                 ? UIColor.systemGray4 : .clear
-            button.heightAnchor.constraint(equalToConstant: 42).isActive = true
             button.titleLabel?.adjustsFontSizeToFitWidth = true
+            button.frame = CGRect(
+                x: 0, y: CGFloat(itemIndex) * sidebarItemHeight,
+                width: 64, height: sidebarItemHeight)
             button.addAction(UIAction { [weak self] _ in
                 self?.expandFilterConsumed = consumed
                 self?.refreshTopBar()
             }, for: .touchUpInside)
-            expandSidebar.addArrangedSubview(button)
+            expandSidebar.addSubview(button)
         }
-        let sidebarSpacer = UIView()
-        expandSidebar.addArrangedSubview(sidebarSpacer)
+        expandSidebar.contentSize = CGSize(
+            width: 64,
+            height: CGFloat(sidebarItems.count) * sidebarItemHeight)
+        // Keep the scroll position across rebuilds (e.g. after
+        // tapping a syllable filter), clamped to the new content.
+        let maxSidebarOffset = max(
+            0, expandSidebar.contentSize.height
+                - expandSidebar.bounds.height)
+        if expandSidebar.contentOffset.y > maxSidebarOffset {
+            expandSidebar.contentOffset.y = maxSidebarOffset
+        }
         // A syllable filter queries that prefix directly, so it always
         // has words even when the full buffer is odd-length.
         let baseCandidates = expandFilterConsumed == 0
@@ -553,14 +562,14 @@ final class KeyboardViewController: UIInputViewController {
             : baseCandidates.enumerated().map { ($0.offset, $0.element) }
         // WeChat-style variable cell widths at a fixed 20pt font:
         // long candidates take a wider cell instead of shrinking.
-        // Widths are counted in half-columns (10 per row): 1-2 chars
-        // take one column, 3 chars 1.5, 4 chars 2, longer ones grow
-        // in proportion, capped at the full row width. Cells are
-        // packed greedily and wrap to the next row when full.
+        // Cell width is the measured text width plus moderate
+        // padding (not rounded up to column multiples, which made
+        // a six-character candidate take over half the row and
+        // wrap alone). Cells are packed greedily and wrap to the
+        // next row only when they genuinely do not fit.
         let gridWidth = max(view.bounds.width - 64, 200)
-        let halfColumn = gridWidth / 10
         var currentRow: UIStackView?
-        var usedHalfColumns = 0
+        var usedWidth: CGFloat = 0
         func flushRow() {
             guard let row = currentRow else { return }
             self.expandStack.addArrangedSubview(row)
@@ -572,11 +581,20 @@ final class KeyboardViewController: UIInputViewController {
                 equalToConstant: gridWidth).isActive = true
             self.expandStack.addArrangedSubview(separator)
             currentRow = nil
-            usedHalfColumns = 0
+            usedWidth = 0
         }
         for (offset, candidate) in shown {
-            let halfColumns = max(2, min(10, candidate.text.count))
-            if currentRow != nil, usedHalfColumns + halfColumns > 10 {
+            let font = UIFont.systemFont(
+                ofSize: 20,
+                weight: offset == 0 && !expandSingleOnly
+                    ? .semibold : .regular)
+            let textWidth = (candidate.text as NSString).size(
+                withAttributes: [.font: font]).width
+            // 14pt padding each side; a small minimum keeps
+            // single-character cells comfortably tappable.
+            let cellWidth = min(
+                gridWidth, max(52, ceil(textWidth) + 28))
+            if currentRow != nil, usedWidth + cellWidth > gridWidth {
                 flushRow()
             }
             if currentRow == nil {
@@ -589,16 +607,11 @@ final class KeyboardViewController: UIInputViewController {
             let button = candidateButton(title: candidate.text)
             button.contentEdgeInsets = UIEdgeInsets(
                 top: 11, left: 2, bottom: 11, right: 2)
-            button.titleLabel?.font = .systemFont(
-                ofSize: 20,
-                weight: offset == 0 && !expandSingleOnly
-                    ? .semibold : .regular)
+            button.titleLabel?.font = font
             // No font shrinking: the cell is wide enough. Only a
             // candidate wider than the whole row may shrink to fit.
-            let textWidth = (candidate.text as NSString).size(
-                withAttributes: [.font: UIFont.systemFont(ofSize: 20)]).width
             button.titleLabel?.adjustsFontSizeToFitWidth =
-                textWidth > gridWidth - 4
+                textWidth > gridWidth - 28
             if offset == 0, !expandSingleOnly {
                 button.setTitleColor(UIColor.systemGreen, for: .normal)
             }
@@ -609,11 +622,11 @@ final class KeyboardViewController: UIInputViewController {
                 self.selectCandidate(candidate)
             }, for: .touchUpInside)
             button.widthAnchor.constraint(
-                equalToConstant: halfColumn * CGFloat(halfColumns)).isActive = true
+                equalToConstant: cellWidth).isActive = true
             button.heightAnchor.constraint(
                 equalToConstant: 50).isActive = true
             currentRow?.addArrangedSubview(button)
-            usedHalfColumns += halfColumns
+            usedWidth += cellWidth
         }
         flushRow()
         expandScroll.setContentOffset(.zero, animated: false)
@@ -829,16 +842,37 @@ final class KeyboardViewController: UIInputViewController {
         while stripButtons.count < count {
             let button = makeCandidateButton()
             stripButtons.append(button)
-            candidateStack.addArrangedSubview(button)
+            candidateScroll.addSubview(button)
         }
+        // Manual frame layout with an explicit contentSize: the
+        // scrollable width is exactly the sum of the buttons'
+        // intrinsic widths, never left to Auto Layout to guess.
+        var x: CGFloat = 0
         for (index, button) in stripButtons.enumerated() {
             if index < count {
                 configure(button, index)
                 if button.isHidden { button.isHidden = false }
+                var width = ceil(button.intrinsicContentSize.width)
+                // A single very long item (paste candidate) fits the
+                // visible width and shrinks its font instead of
+                // becoming an endless scroll; long sentence
+                // candidates are capped per button.
+                if count == 1, candidateScroll.bounds.width > 0 {
+                    width = min(width, candidateScroll.bounds.width)
+                } else {
+                    width = min(width, 500)
+                }
+                button.frame = CGRect(x: x, y: 0, width: width, height: 46)
+                x += width + 2
             } else {
                 if !button.isHidden { button.isHidden = true }
                 button.onTap = nil
             }
+        }
+        let contentWidth = count > 0 ? x - 2 : 0
+        let contentSize = CGSize(width: contentWidth, height: 46)
+        if candidateScroll.contentSize != contentSize {
+            candidateScroll.contentSize = contentSize
         }
         // Reset to the first candidate only when the strip content
         // actually changed (new buffer), never on a same-content
@@ -893,6 +927,11 @@ final class KeyboardViewController: UIInputViewController {
         let longPress = UILongPressGestureRecognizer(
             target: self, action: #selector(candidateLongPressed(_:)))
         longPress.delaysTouchesEnded = false
+        // Never hold the touch back from the strip's scroll pan:
+        // sliding past allowableMovement fails the long press and
+        // the pan takes over; a stationary hold still resets.
+        longPress.delaysTouchesBegan = false
+        longPress.allowableMovement = 10
         button.addGestureRecognizer(longPress)
         button.titleLabel?.font = Self.stripFont
         button.setTitleColor(.label, for: .normal)
@@ -2005,7 +2044,9 @@ extension KeyboardViewController: UIGestureRecognizerDelegate {
         // there as cursor sliding.
         if !expandOverlay.isHidden,
            expandOverlay.frame.contains(point) { return false }
-        if candidateScroll.frame.contains(point)
+        let stripFrame = candidateScroll.convert(
+            candidateScroll.bounds, to: view)
+        if stripFrame.contains(point)
             || topBar.frame.contains(point) { return false }
         let hit = view.hitTest(point, with: nil)
         return !(hit is KeyButton) && !(hit is DeleteKey)
