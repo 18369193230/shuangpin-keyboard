@@ -205,6 +205,7 @@ final class KeyboardViewController: UIInputViewController {
         candidateStack.spacing = 2
         candidateStack.alignment = .center
         candidateScroll.showsHorizontalScrollIndicator = false
+        candidateScroll.delaysContentTouches = false
         candidateScroll.addSubview(candidateStack)
         candidateStack.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
@@ -240,7 +241,13 @@ final class KeyboardViewController: UIInputViewController {
         clearAssocButton.widthAnchor.constraint(equalToConstant: 48).isActive = true
         clearAssocButton.isHidden = true
         clearAssocButton.addAction(UIAction { [weak self] _ in
-            self?.clearLLMSuggestions()
+            guard let self else { return }
+            if self.pendingPaste != nil {
+                self.pendingPaste = nil
+                self.refreshTopBar()
+            } else {
+                self.clearLLMSuggestions()
+            }
         }, for: .touchUpInside)
         candidateContainer.addArrangedSubview(clearAssocButton)
         topBar.addSubview(candidateContainer)
@@ -383,7 +390,8 @@ final class KeyboardViewController: UIInputViewController {
         candidateScroll.isUserInteractionEnabled = !show
         expandButton.isHidden = buffer.isEmpty || candidates.count <= 6
         clearAssocButton.isHidden = !(buffer.isEmpty && calcCandidates.isEmpty
-                                      && !assocSuggestions.isEmpty)
+                                      && (!assocSuggestions.isEmpty
+                                          || pendingPaste != nil))
         let config = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
         expandButton.setImage(
             UIImage(systemName: candidateExpanded ? "chevron.up" : "chevron.down",
