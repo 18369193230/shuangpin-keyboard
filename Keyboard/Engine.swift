@@ -115,14 +115,41 @@ final class Engine {
         for stmt in stmtCache.values { sqlite3_finalize(stmt) }
         stmtCache.removeAll()
         candidateCache.removeAll()
+        queryCache.removeAll()
         if let db { sqlite3_close(db) }
         db = nil
         let path = dictionaryURL(id: id).path
+        Self.ensureWordIndex(atPath: path)
         guard FileManager.default.fileExists(atPath: path),
               sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK
         else { return false }
         UserDefaults.standard.set(id, forKey: "active_dict_id")
         return true
+    }
+
+    /// Associations and sentence learning look entries up by word, but
+    /// shipped dictionaries only index code: those queries were full
+    /// table scans (tens of ms) on every commit. Add the word index to
+    /// the imported DB once; later opens see it and skip.
+    private static func ensureWordIndex(atPath path: String) {
+        guard FileManager.default.fileExists(atPath: path) else { return }
+        var handle: OpaquePointer?
+        guard sqlite3_open_v2(path, &handle, SQLITE_OPEN_READWRITE, nil)
+                == SQLITE_OK, let handle else { return }
+        defer { sqlite3_close(handle) }
+        var stmt: OpaquePointer?
+        var exists = false
+        if sqlite3_prepare_v2(handle,
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_word'",
+            -1, &stmt, nil) == SQLITE_OK {
+            exists = sqlite3_step(stmt) == SQLITE_ROW
+        }
+        sqlite3_finalize(stmt)
+        if !exists {
+            sqlite3_exec(handle,
+                "CREATE INDEX idx_word ON entries (word, score DESC)",
+                nil, nil, nil)
+        }
     }
 
     func fetchCatalog(completion: @escaping (Result<[CloudDictionary], Error>) -> Void) {
@@ -474,6 +501,19 @@ final class Engine {
     // MARK: - Dictionary queries
 
     private var stmtCache: [String: OpaquePointer] = [:]
+    /// Raw dictionary rows (pre user-boost) memoized by query: the beam
+    /// search and fuzzy correction re-ask for the same codes many times
+    /// per keystroke, and prefix scans sort thousands of rows.
+    private var queryCache: [String: [(String, Int)]] = [:]
+
+    private func cachedRows(_ key: String,
+                            _ fetch: () -> [(String, Int)]) -> [(String, Int)] {
+        if let hit = queryCache[key] { return hit }
+        let rows = fetch()
+        if queryCache.count > 2000 { queryCache.removeAll() }
+        queryCache[key] = rows
+        return rows
+    }
 
     private func query(sql: String, bind: String, limit: Int) -> [(String, Int)] {
         guard let db else { return [] }
@@ -509,11 +549,17 @@ final class Engine {
     }
 
     private func exact(_ code: String, limit: Int) -> [(String, Int)] {
-        query(sql: "SELECT word, score FROM entries WHERE code = ? ORDER BY score DESC LIMIT ?",
-              bind: code, limit: limit)
+        cachedRows("e|\(code)|\(limit)") {
+            query(sql: "SELECT word, score FROM entries WHERE code = ? ORDER BY score DESC LIMIT ?",
+                  bind: code, limit: limit)
+        }
     }
 
     private func prefix(_ code: String, limit: Int) -> [(String, Int)] {
+        cachedRows("p|\(code)|\(limit)") { prefixUncached(code, limit: limit) }
+    }
+
+    private func prefixUncached(_ code: String, limit: Int) -> [(String, Int)] {
         // Range scan on the code index: [code, code + "{") covers all completions.
         guard let db else { return [] }
         let sql = """
@@ -555,6 +601,7 @@ final class Engine {
 
     func candidates(for buffer: String) -> [Candidate] {
         if let cached = candidateCache[buffer] { return cached }
+        boostNow = Date().timeIntervalSince1970
         let result = computeCandidates(for: buffer)
         if candidateCache.count > 500 { candidateCache.removeAll() }
         candidateCache[buffer] = result
@@ -626,7 +673,7 @@ final class Engine {
                     added += 1
                 }
             }
-            for candidate in computeCandidates(for: evenPart) {
+            for candidate in candidates(for: evenPart) {
                 add(candidate.text, candidate.consumed, candidate.score)
             }
             for row in fuzzy(buffer) {
@@ -719,12 +766,18 @@ final class Engine {
         dp[0] = [(0, "")]
         let chars = Array(buffer)
         for i in 0..<syllables {
+            // Rows per word length are path-independent: fetch once,
+            // not once per beam path (was up to 40x redundant queries).
+            var rowsByLength: [Int: [(String, Int)]] = [:]
+            for length in 1...4 where i + length <= syllables {
+                let code = String(chars[(i * 2)..<((i + length) * 2)])
+                rowsByLength[length] = exact(code, limit: 8)
+            }
             for current in dp[i] {
                 for length in 1...4 {
                     let j = i + length
                     if j > syllables { break }
-                    let code = String(chars[(i * 2)..<(j * 2)])
-                    for row in exact(code, limit: 8) {
+                    for row in rowsByLength[length] ?? [] {
                         let value = current.0 + row.1
                             + userBoost(row.0) - 8500
                         dp[j].append((value, current.1 + row.0))
@@ -751,13 +804,12 @@ final class Engine {
 
     // MARK: - Local association (primary; LLM only supplements)
 
-    private var bigrams: [String: [String: Int]] {
-        get {
-            (UserDefaults.standard.dictionary(forKey: "bigram_counts")
-                as? [String: [String: Int]]) ?? [:]
-        }
-        set { UserDefaults.standard.set(newValue, forKey: "bigram_counts") }
-    }
+    /// Loaded once and kept in memory: reading/writing the whole
+    /// bigram dictionary in UserDefaults on every commit was a
+    /// per-word hitch. Persistence is debounced (see schedulePersist).
+    private lazy var bigrams: [String: [String: Int]] =
+        (UserDefaults.standard.dictionary(forKey: "bigram_counts")
+            as? [String: [String: Int]]) ?? [:]
 
     func learnBigram(previous: String, next: String) {
         guard !previous.isEmpty, !next.isEmpty, previous != next else { return }
@@ -775,6 +827,7 @@ final class Engine {
                     .prefix(2000).map { ($0.key, $0.value) })
         }
         bigrams = all
+        schedulePersist()
     }
 
     /// Instant next-word suggestions after `word` is committed:
@@ -822,6 +875,10 @@ final class Engine {
 
     /// Personal frequency on top of the imported dictionary:
     /// recently used words count full, older habits fade.
+    /// Refreshed once per candidate computation; userBoost runs per
+    /// row and Date() per row was pure overhead.
+    private var boostNow: TimeInterval = 0
+
     private func userBoost(_ word: String) -> Int {
         let count = min(userCounts[word] ?? 0, 30)
         guard count > 0 else { return 0 }
@@ -829,7 +886,7 @@ final class Engine {
         // first. 900/use for the first ten, then taper.
         let base = min(count, 10) * 900 + max(0, count - 10) * 200
         let last = lastLearned[word] ?? 0
-        let ageDays = (Date().timeIntervalSince1970 - last) / 86400
+        let ageDays = (boostNow - last) / 86400
         let factor = ageDays < 7 ? 1.0 : (ageDays < 30 ? 0.6 : 0.3)
         return Int(Double(base) * factor)
     }
@@ -838,8 +895,27 @@ final class Engine {
     func resetFrequency(_ word: String) {
         userCounts.removeValue(forKey: word)
         lastLearned.removeValue(forKey: word)
-        UserDefaults.standard.set(lastLearned, forKey: "user_last_learned")
         candidateCache.removeAll()
+        persistNow()
+    }
+
+    private var persistWork: DispatchWorkItem?
+
+    /// Learning fires several times per commit (word + sentence parts
+    /// + bigram); writing JSON + two UserDefaults dictionaries each
+    /// time blocked the main thread. Coalesce into one write.
+    private func schedulePersist() {
+        persistWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.persistNow() }
+        persistWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
+    }
+
+    private func persistNow() {
+        persistWork?.cancel()
+        persistWork = nil
+        UserDefaults.standard.set(lastLearned, forKey: "user_last_learned")
+        UserDefaults.standard.set(bigrams, forKey: "bigram_counts")
         if let data = try? JSONEncoder().encode(userCounts) {
             try? data.write(to: userCountsURL, options: .atomic)
         }
@@ -872,11 +948,8 @@ final class Engine {
     func learn(_ word: String) {
         userCounts[word, default: 0] += 1
         lastLearned[word] = Date().timeIntervalSince1970
-        UserDefaults.standard.set(lastLearned, forKey: "user_last_learned")
         candidateCache.removeAll()
-        if let data = try? JSONEncoder().encode(userCounts) {
-            try? data.write(to: userCountsURL, options: .atomic)
-        }
+        schedulePersist()
     }
 }
 
