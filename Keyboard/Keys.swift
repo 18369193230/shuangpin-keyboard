@@ -234,6 +234,17 @@ final class KeyButton: UIControl {
         optionLabels = []
     }
 
+    // Popups live in the window: if the key leaves the window mid-press
+    // (keyboard hidden, panel rebuilt) touchesEnded may never arrive.
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        guard newWindow == nil else { return }
+        longPressTimer?.invalidate()
+        longPressTimer = nil
+        hidePopup()
+        hideOptions()
+    }
+
     /// Slightly larger hit area than the visible key, like system
     /// keyboards: gaps between keys still register the nearest key.
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
@@ -601,5 +612,13 @@ final class DeleteKey: UIControl {
         repeatTimer?.invalidate()
         setHighlighted(false)
         onTouchEnded?()
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil {
+            repeatTimer?.invalidate()
+            repeatTimer = nil
+        }
     }
 }
