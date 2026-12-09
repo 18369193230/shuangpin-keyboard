@@ -336,6 +336,8 @@ final class KeyboardViewController: UIInputViewController {
     override func viewWillDisappear(_ animated: Bool) {
         leavesView.stop()
         llmCache.removeAll()
+        llmTask?.cancel()
+        sentenceTask?.cancel()
         Engine.shared.flushLearning()
         Engine.shared.clearCaches()
         pendingPaste = nil
