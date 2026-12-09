@@ -132,6 +132,7 @@ final class Engine {
         candidateCache.removeAll()
         queryCache.removeAll()
         fuzzyCache.removeAll()
+        pairWordCache.removeAll()
         if let db { sqlite3_close(db) }
         db = nil
         let path = dictionaryURL(id: id).path
@@ -539,6 +540,7 @@ final class Engine {
         candidateCache.removeAll()
         queryCache.removeAll()
         fuzzyCache.removeAll()
+        pairWordCache.removeAll()
     }
 
     private var stmtCache: [String: OpaquePointer] = [:]
@@ -859,14 +861,23 @@ final class Engine {
     /// Beam-search segmentation: keep several paths per position so
     /// a slightly lower-frequency word can still win in context
     /// (白日依山尽 beats 百日一闪进 only as a whole).
-    /// Is `word` a dictionary entry? Cached; beam context bonus
-    /// asks this for adjacent word pairs.
+    /// Is `word` a dictionary entry? Beam context bonus asks this
+    /// for adjacent word pairs -- up to ~1000 pair checks per
+    /// keystroke across beam paths. It must NOT go through
+    /// queryCache: pair entries flooded that 800-entry cache,
+    /// evicting the exact-code rows the beam itself needs, so
+    /// every keystroke re-ran SQL for both (typing lag since the
+    /// pair bonus landed). Separate bounded cache instead.
+    private var pairWordCache: [String: Bool] = [:]
     private func isDictionaryWord(_ word: String) -> Bool {
-        !cachedRows("w|\(word)") {
-            query(sql: "SELECT word, score FROM entries "
-                      + "WHERE word = ? LIMIT ?",
-                  bind: word, limit: 1)
-        }.isEmpty
+        if let hit = pairWordCache[word] { return hit }
+        let found = !query(
+            sql: "SELECT word, score FROM entries "
+                + "WHERE word = ? LIMIT ?",
+            bind: word, limit: 1).isEmpty
+        if pairWordCache.count > 4000 { pairWordCache.removeAll() }
+        pairWordCache[word] = found
+        return found
     }
 
     private func bestSentences(_ buffer: String) -> [(String, Int)] {
@@ -879,6 +890,10 @@ final class Engine {
             repeating: [], count: syllables + 1)
         dp[0] = [(0, "", "")]
         let chars = Array(buffer)
+        // Pair-bonus memo for this call: dozens of beam paths share
+        // the same last word, so the same pair was re-checked (and
+        // re-concatenated) for every path.
+        var pairMemo: [String: Int] = [:]
         for i in 0..<syllables {
             // Rows per word length are path-independent: fetch once,
             // not once per beam path (was up to 40x redundant queries).
@@ -896,17 +911,24 @@ final class Engine {
                     for row in rowsByLength[length] ?? [] {
                         var bonus = 0
                         if !current.2.isEmpty {
-                            // The pair itself is a dictionary phrase
-                            // (offline: 2500 lifted a 47-sentence
-                            // common set 43 -> 44 first-place, larger
-                            // values started breaking other rows).
-                            if isDictionaryWord(current.2 + row.0) {
-                                bonus += 2500
-                            }
-                            // Pairs the user actually committed
-                            // together before.
-                            if let count = bigrams[current.2]?[row.0] {
-                                bonus += min(count, 4) * 700
+                            let pairKey = current.2 + "\u{1}" + row.0
+                            if let memo = pairMemo[pairKey] {
+                                bonus = memo
+                            } else {
+                                // The pair itself is a dictionary
+                                // phrase (offline: 2500 lifted a
+                                // 47-sentence common set 43 -> 44
+                                // first-place, larger values started
+                                // breaking other rows).
+                                if isDictionaryWord(current.2 + row.0) {
+                                    bonus += 2500
+                                }
+                                // Pairs the user actually committed
+                                // together before.
+                                if let count = bigrams[current.2]?[row.0] {
+                                    bonus += min(count, 4) * 700
+                                }
+                                pairMemo[pairKey] = bonus
                             }
                         }
                         dp[j].append((current.0 + row.1 + bonus,
