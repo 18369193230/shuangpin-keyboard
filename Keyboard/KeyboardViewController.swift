@@ -311,6 +311,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         applyLeavesSetting()
         hapticGenerator.prepare()
+        Engine.shared.reloadIfDictionaryChanged()
         ClipboardStore.shared.captureIfChanged(hasFullAccess: hasFullAccess)
         checkPendingPaste()
         clipboardTimer?.invalidate()
@@ -339,7 +340,7 @@ final class KeyboardViewController: UIInputViewController {
         leavesView.stop()
         llmCache.removeAll()
         Engine.shared.flushLearning()
-        Engine.shared.clearCaches()
+        ClipboardStore.shared.flush()
         pendingPaste = nil
         super.viewWillDisappear(animated)
         clipboardTimer?.invalidate()
@@ -1054,10 +1055,14 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func checkPendingPaste() {
+        // Without Full Access nothing is read and the count is left
+        // alone, so enabling access later still offers what was copied.
+        guard hasFullAccess else { return }
         let count = UIPasteboard.general.changeCount
         guard count != lastPasteboardCount else { return }
         lastPasteboardCount = count
-        guard hasFullAccess,
+        // hasStrings does not read the content; only then read it.
+        guard UIPasteboard.general.hasStrings,
               let text = UIPasteboard.general.string,
               !text.isEmpty else { return }
         pendingPaste = text

@@ -58,6 +58,8 @@ private struct HomeView: View {
                 }
                 .font(.subheadline)
 
+                DictionarySection()
+
                 Section {
                     Toggle("大模型联想", isOn: $config.enabled)
                     TextField("接口地址，如 https://api.deepseek.com/v1",
@@ -200,6 +202,95 @@ private struct HomeView: View {
                     testing = false
                     testStatus = "连接失败：\(error.localizedDescription)"
                 }
+            }
+        }
+    }
+}
+
+/// Dictionary import in the container app: downloads, verification,
+/// patch merging and index building run here instead of inside the
+/// memory-limited keyboard extension. Only possible when the App Group
+/// really works (files land in the shared container); otherwise the
+/// keyboard's own import (gear -> 检查更新) remains the fallback.
+private struct DictionarySection: View {
+    @State private var catalog: [CloudDictionary] = []
+    @State private var status = ""
+    @State private var busy = false
+    @State private var refreshToken = 0
+
+    var body: some View {
+        Section {
+            Text(SharedStore.statusText)
+                .font(.footnote)
+                .foregroundStyle(SharedStore.isGroupAvailable ? Color.secondary : Color.orange)
+            if SharedStore.isGroupAvailable {
+                Button {
+                    loadCatalog()
+                } label: {
+                    if busy { ProgressView() } else { Text("获取云端词库列表") }
+                }
+                .disabled(busy)
+                ForEach(catalog, id: \.id) { dictionary in
+                    row(dictionary)
+                }
+            }
+            if !status.isEmpty {
+                Text(status)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("词库")
+        }
+    }
+
+    private func row(_ dictionary: CloudDictionary) -> some View {
+        let imported = Engine.shared.importedVersion(dictionary)
+        let upToDate = imported == dictionary.version
+        return HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(dictionary.name)
+                Text("\(dictionary.version) · \(dictionary.entries) 条")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button(upToDate ? "已最新" : (imported == nil ? "导入" : "更新")) {
+                importDictionary(dictionary)
+            }
+            .disabled(busy || upToDate)
+        }
+        .id("\(dictionary.id)-\(refreshToken)")
+    }
+
+    private func loadCatalog() {
+        busy = true
+        status = "正在读取词库目录…"
+        Engine.shared.fetchCatalog { result in
+            busy = false
+            switch result {
+            case .success(let dictionaries):
+                // Base dictionaries first: addons merge into the base.
+                catalog = dictionaries.filter { !$0.isAddon }
+                    + dictionaries.filter { $0.isAddon }
+                status = "共 \(dictionaries.count) 个词库"
+            case .failure(let error):
+                status = "读取失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func importDictionary(_ dictionary: CloudDictionary) {
+        busy = true
+        status = "正在导入「\(dictionary.name)」…"
+        Engine.shared.importDictionary(dictionary) { result in
+            busy = false
+            refreshToken += 1
+            switch result {
+            case .success:
+                status = "「\(dictionary.name)」已导入，键盘下次弹出时生效"
+            case .failure(let error):
+                status = "导入失败：\(error.localizedDescription)"
             }
         }
     }

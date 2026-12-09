@@ -254,8 +254,7 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
         // shut. Only reload when content actually changed.
         let signature = showingPhrases
             ? phrases.joined(separator: "\u{1}")
-            : ClipboardStore.shared.items
-                .map { $0.text }.joined(separator: "\u{1}")
+            : "v\(ClipboardStore.shared.version)"
         guard signature != lastSignature else { return }
         lastSignature = signature
         tableView.reloadData()
@@ -271,7 +270,21 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
     }
 
     // Sections by day, WeChat style.
+    private var sectionsCacheKey = ""
+    private var sectionsCache: [(title: String, items: [ClipboardItem])] = []
+    /// Cached per store version and day: numberOfRows/cellForRow ask
+    /// for this constantly, and rebuilding walked all 5000 items.
     private var sections: [(title: String, items: [ClipboardItem])] {
+        let day = Calendar.current.startOfDay(for: Date()).timeIntervalSince1970
+        let key = "\(ClipboardStore.shared.version)|\(day)"
+        if key != sectionsCacheKey {
+            sectionsCache = buildSections()
+            sectionsCacheKey = key
+        }
+        return sectionsCache
+    }
+
+    private func buildSections() -> [(title: String, items: [ClipboardItem])] {
         let calendar = Calendar.current
         var today: [ClipboardItem] = []
         var yesterday: [ClipboardItem] = []
@@ -918,9 +931,7 @@ final class SettingsPanelView: UIView {
                 bulkButton.setTitle("剪贴板是空的", for: .normal)
                 return
             }
-            for line in lines {
-                ClipboardStore.shared.add(line)
-            }
+            ClipboardStore.shared.add(contentsOf: lines)
             bulkButton.setTitle("已导入 \(lines.count) 条", for: .normal)
         }, for: .touchUpInside)
 
@@ -955,9 +966,14 @@ final class SettingsPanelView: UIView {
         leavesRow.axis = .horizontal
         leavesRow.alignment = .center
 
+        let groupStatusLabel = UILabel()
+        groupStatusLabel.text = SharedStore.statusText
+        groupStatusLabel.font = .systemFont(ofSize: 12)
+        groupStatusLabel.textColor = .secondaryLabel
+        groupStatusLabel.numberOfLines = 0
         let stack = UIStackView(arrangedSubviews: [
             titleRow, slider, leavesRow, leavesStyleSegment,
-            dictionaryRow, dictionaryStack,
+            dictionaryRow, dictionaryStack, groupStatusLabel,
             heightTitle, heightSlider, llmRow, importButton, bulkButton
         ])
         stack.axis = .vertical
