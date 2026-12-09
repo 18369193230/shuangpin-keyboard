@@ -1,5 +1,18 @@
 import UIKit
 
+/// Candidate strip button with a replaceable tap handler, so strip
+/// buttons can be pooled and reused instead of allocating up to 20
+/// UIButtons + gesture recognizers on every keystroke.
+private final class CandidateButton: UIButton {
+    var onTap: (() -> Void)?
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        addAction(UIAction { [weak self] _ in self?.onTap?() },
+                  for: .touchUpInside)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+}
+
 final class KeyboardViewController: UIInputViewController {
     private enum Panel { case letters, numbers, symbols, emoji, clipboard, settings }
     private enum DeletedUnit {
@@ -81,6 +94,12 @@ final class KeyboardViewController: UIInputViewController {
     private weak var spaceButton: KeyButton?
     private weak var returnButton: KeyButton?
     private weak var clipboardPanel: ClipboardPanelView?
+    private var candidateButtonPool: [CandidateButton] = []
+    private var chevronDownImage: UIImage?
+    private var chevronUpImage: UIImage?
+    private var calcCacheKey: String?
+    private var calcCacheValue: [String] = []
+    private var llmConfigCache: (at: Date, config: LLMConfig)?
 
     // Liquid Glass style: translucent material backdrop, glass keys.
     private var backgroundColor: UIColor {
@@ -202,13 +221,13 @@ final class KeyboardViewController: UIInputViewController {
             ClipboardStore.shared.captureIfChanged(hasFullAccess: self.hasFullAccess, force: true)
             self.showPanel(.clipboard)
         }
-        let settings = toolbarButton(systemImage: "gearshape", size: 28) { [weak self] in
+        let settings = toolbarButton(systemImage: "gearshape", size: 33.6) { [weak self] in
             guard let self else { return }
             self.showPanel(self.panel == .settings ? .letters : .settings)
         }
         // Settings entry is our own logo in a circle, like WeChat's.
         settingsButton = settings
-        settings.layer.cornerRadius = 14
+        settings.layer.cornerRadius = 16.8
         updateSettingsLogo()
         let spacer = UIView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -417,10 +436,16 @@ final class KeyboardViewController: UIInputViewController {
         clearAssocButton.isHidden = !(buffer.isEmpty && calcCandidates.isEmpty
                                       && (!assocSuggestions.isEmpty
                                           || pendingPaste != nil))
-        let config = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        if chevronDownImage == nil {
+            let config = UIImage.SymbolConfiguration(
+                pointSize: 15, weight: .semibold)
+            chevronDownImage = UIImage(systemName: "chevron.down",
+                                       withConfiguration: config)
+            chevronUpImage = UIImage(systemName: "chevron.up",
+                                     withConfiguration: config)
+        }
         expandButton.setImage(
-            UIImage(systemName: candidateExpanded ? "chevron.up" : "chevron.down",
-                    withConfiguration: config),
+            candidateExpanded ? chevronUpImage : chevronDownImage,
             for: .normal)
         topBar.isHidden = show
         leavesView.setPaused(show)
@@ -525,11 +550,11 @@ final class KeyboardViewController: UIInputViewController {
         guard let settingsButton else { return }
         let dark = traitCollection.userInterfaceStyle == .dark
         if let raw = UIImage(named: dark ? "logo-dark" : "logo-light") {
-            let size = CGSize(width: 28, height: 28)
+            let size = CGSize(width: 33.6, height: 33.6)
             let image = UIGraphicsImageRenderer(size: size).image { context in
                 // Logo sits inside the circle with padding, WeChat style,
                 // clipped round so its square background does not show.
-                let rect = CGRect(x: 5, y: 5, width: 18, height: 18)
+                let rect = CGRect(x: 6, y: 6, width: 21.6, height: 21.6)
                 context.cgContext.addEllipse(in: rect)
                 context.cgContext.clip()
                 raw.draw(in: rect)
@@ -549,10 +574,10 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    private func toolbarButton(systemImage: String, size: CGFloat = 26,
+    private func toolbarButton(systemImage: String, size: CGFloat = 31.2,
                                action: @escaping () -> Void) -> UIButton {
         let button = UIButton(type: .system)
-        let config = UIImage.SymbolConfiguration(pointSize: 9.3, weight: .regular)
+        let config = UIImage.SymbolConfiguration(pointSize: 11.2, weight: .regular)
         button.setImage(UIImage(systemName: systemImage, withConfiguration: config),
                         for: .normal)
         button.tintColor = .label
@@ -570,6 +595,15 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private var calcCandidates: [String] {
+        // Evaluated several times per top-bar refresh; cache by input.
+        if calcCacheKey == calcBuffer { return calcCacheValue }
+        let value = computeCalcCandidates()
+        calcCacheKey = calcBuffer
+        calcCacheValue = value
+        return value
+    }
+
+    private func computeCalcCandidates() -> [String] {
         let expression = calcBuffer.hasSuffix("=")
             ? String(calcBuffer.dropLast()) : calcBuffer
         let operators: Set<Character> = ["+", "-", "×", "÷", "%", "*", "/"]
@@ -601,17 +635,24 @@ final class KeyboardViewController: UIInputViewController {
             || !assocSuggestions.isEmpty || pendingPaste != nil
         toolbarStack.isHidden = composing || punctuationBarVisible
         candidateContainer.isHidden = !composing && !punctuationBarVisible
-        candidateStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        for subview in candidateStack.arrangedSubviews {
+            if let button = subview as? CandidateButton,
+               candidateButtonPool.count < 24 {
+                button.onTap = nil
+                candidateButtonPool.append(button)
+            }
+            subview.removeFromSuperview()
+        }
         if punctuationBarVisible {
             for mark in ["。", "？", "！", "、", "；", "：", "…", "—", "《", "》", "「", "」", "（", "）"] {
-                let button = candidateButton(title: mark)
-                button.addAction(UIAction { [weak self] _ in
+                let button = candidateButton(pooled: true, title: mark)
+                button.onTap = { [weak self] in
                     guard let self else { return }
                     self.punctuationBarVisible = false
                     self.commitBuffer()
                     self.insertPairedSymbol(mark)
                     self.refreshTopBar()
-                }, for: .touchUpInside)
+                }
                 candidateStack.addArrangedSubview(button)
             }
             candidateScroll.setContentOffset(.zero, animated: false)
@@ -619,22 +660,22 @@ final class KeyboardViewController: UIInputViewController {
         }
         guard composing else { return }
         if buffer.isEmpty, let paste = pendingPaste {
-            let button = candidateButton(title: paste)
+            let button = candidateButton(pooled: true, title: paste)
             button.setTitleColor(UIColor.systemGreen, for: .normal)
-            button.addAction(UIAction { [weak self] _ in
+            button.onTap = { [weak self] in
                 guard let self else { return }
                 self.feedback()
                 self.pendingPaste = nil
                 self.textDocumentProxy.insertText(paste)
                 self.refreshTopBar()
-            }, for: .touchUpInside)
+            }
             candidateStack.addArrangedSubview(button)
             candidateScroll.setContentOffset(.zero, animated: false)
             return
         }
         if buffer.isEmpty, calcCandidates.isEmpty, !assocSuggestions.isEmpty {
             for title in assocSuggestions {
-                let button = candidateButton(title: title)
+                let button = candidateButton(pooled: true, title: title)
                 if llmMarkedWords.contains(title) {
                     // Small sparkle marker for large-model suggestions.
                     let text = NSMutableAttributedString(
@@ -648,11 +689,11 @@ final class KeyboardViewController: UIInputViewController {
                                      .baselineOffset: 8]))
                     button.setAttributedTitle(text, for: .normal)
                 }
-                button.addAction(UIAction { [weak self] _ in
+                button.onTap = { [weak self] in
                     guard let self else { return }
                     self.feedback()
                     self.selectAssoc(title)
-                }, for: .touchUpInside)
+                }
                 candidateStack.addArrangedSubview(button)
             }
             candidateScroll.setContentOffset(.zero, animated: false)
@@ -660,55 +701,70 @@ final class KeyboardViewController: UIInputViewController {
         }
         if buffer.isEmpty, !calcCandidates.isEmpty {
             for (offset, title) in calcCandidates.enumerated() {
-                let button = candidateButton(title: title)
+                let button = candidateButton(pooled: true, title: title)
                 if offset == 0 {
                     button.setTitleColor(UIColor.systemGreen, for: .normal)
                     button.titleLabel?.font = .systemFont(ofSize: 20, weight: .semibold)
                 }
                 button.tag = offset
-                button.addTarget(self, action: #selector(calcCandidateTapped(_:)),
-                                 for: .touchUpInside)
+                button.onTap = { [weak self, weak button] in
+                    guard let button else { return }
+                    self?.calcCandidateTapped(button)
+                }
                 candidateStack.addArrangedSubview(button)
             }
             candidateScroll.setContentOffset(.zero, animated: false)
             return
         }
         if !Engine.shared.hasDictionary {
-            let button = candidateButton(title: "未导入词库，点此一键导入")
+            let button = candidateButton(pooled: true, title: "未导入词库，点此一键导入")
             button.setTitleColor(UIColor.systemGreen, for: .normal)
-            button.addAction(UIAction { [weak self] _ in
+            button.onTap = { [weak self] in
                 self?.showPanel(.settings)
-            }, for: .touchUpInside)
+            }
             candidateStack.addArrangedSubview(button)
             candidateScroll.setContentOffset(.zero, animated: false)
             return
         }
         for (offset, candidate) in candidates.prefix(20).enumerated() {
-            let button = candidateButton(title: candidate.text)
+            let button = candidateButton(pooled: true, title: candidate.text)
             if offset == 0 {
                 button.setTitleColor(UIColor.systemGreen, for: .normal)
                 button.titleLabel?.font = .systemFont(ofSize: 20, weight: .semibold)
             }
             button.tag = offset
-            button.addTarget(self, action: #selector(candidateTapped(_:)), for: .touchUpInside)
+            button.onTap = { [weak self, weak button] in
+                guard let button else { return }
+                self?.candidateTapped(button)
+            }
             candidateStack.addArrangedSubview(button)
         }
         candidateScroll.setContentOffset(.zero, animated: false)
     }
 
-    private func candidateButton(title: String) -> UIButton {
-        let button = UIButton(type: .system)
+    private func candidateButton(pooled: Bool = false,
+                                 title: String) -> CandidateButton {
+        let button: CandidateButton
+        if pooled, let reused = candidateButtonPool.popLast() {
+            button = reused
+        } else {
+            button = CandidateButton(frame: .zero)
+            let longPress = UILongPressGestureRecognizer(
+                target: self, action: #selector(candidateLongPressed(_:)))
+            longPress.delaysTouchesEnded = false
+            button.addGestureRecognizer(longPress)
+        }
+        button.onTap = nil
+        button.tag = 0
+        button.setAttributedTitle(nil, for: .normal)
         button.setTitle(title, for: .normal)
         button.titleLabel?.font = .systemFont(ofSize: 20)
         button.setTitleColor(.label, for: .normal)
         button.contentEdgeInsets = UIEdgeInsets(top: 11, left: 12, bottom: 11, right: 12)
-        button.titleLabel?.adjustsFontSizeToFitWidth = true
+        // Font shrinking measurement only for long titles.
+        button.titleLabel?.adjustsFontSizeToFitWidth = title.count > 8
         button.titleLabel?.minimumScaleFactor = 0.55
         button.titleLabel?.lineBreakMode = .byClipping
-        let longPress = UILongPressGestureRecognizer(
-            target: self, action: #selector(candidateLongPressed(_:)))
-        longPress.delaysTouchesEnded = false
-        button.addGestureRecognizer(longPress)
         return button
     }
 
@@ -1015,7 +1071,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         // Vertical line jumps only on clearly vertical drags, so a
         // diagonal horizontal slide does not throw the cursor lines away.
-        let stepsY = abs(dy) > abs(dx) * 1.5 ? Int(dy / 45) : 0
+        let stepsY = 0 // vertical line jumps disabled: cursor only moves horizontally
         cursorDragRemainderY = stepsY == 0 ? 0 : dy - CGFloat(stepsY) * 45
         if stepsY != 0 {
             for _ in 0..<abs(stepsY) {
@@ -1358,6 +1414,7 @@ final class KeyboardViewController: UIInputViewController {
     private let hapticGenerator = UIImpactFeedbackGenerator(style: .rigid)
 
     private func feedback(scale: Double = 1) {
+        leavesView.pauseBriefly()
         guard hasFullAccess, hapticIntensity > 0.01 else { return }
         hapticGenerator.impactOccurred(
             intensity: CGFloat(min(1, hapticIntensity * scale)))
@@ -1368,7 +1425,7 @@ final class KeyboardViewController: UIInputViewController {
         pendingPaste = nil
         feedback()
         calcBuffer = ""
-        clearLLMSuggestions()
+        clearLLMSuggestions(refresh: false)
         if chineseMode && !shiftOn && !capsLock {
             if buffer.count < 24 {
                 buffer += letter.lowercased()
@@ -1489,11 +1546,23 @@ final class KeyboardViewController: UIInputViewController {
     /// Long buffers: ask the model for the most likely sentence and
     /// put it first when it returns (dictionary alone cannot know
     /// phrases like 白日依山尽).
+    /// LLMConfig.load reads two defaults suites; cache briefly so
+    /// per-keystroke paths do not pay that on every letter.
+    private func currentLLMConfig() -> LLMConfig {
+        if let cache = llmConfigCache,
+           Date().timeIntervalSince(cache.at) < 5 {
+            return cache.config
+        }
+        let config = LLMConfig.load()
+        llmConfigCache = (Date(), config)
+        return config
+    }
+
     private func requestLLMSentence() {
         sentenceTask?.cancel()
         let snapshot = buffer
         guard snapshot.count >= 8, snapshot.count % 2 == 0 else { return }
-        let config = LLMConfig.load()
+        let config = currentLLMConfig()
         guard config.enabled else { return }
         sentenceTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 500_000_000)
@@ -1582,14 +1651,14 @@ final class KeyboardViewController: UIInputViewController {
         refreshTopBar()
     }
 
-    private func clearLLMSuggestions() {
+    private func clearLLMSuggestions(refresh: Bool = true) {
         llmGeneration += 1
         llmTask?.cancel()
         llmTask = nil
         llmMarkedWords = []
         if !assocSuggestions.isEmpty {
             assocSuggestions = []
-            refreshTopBar()
+            if refresh { refreshTopBar() }
         }
     }
 
@@ -1607,7 +1676,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func scheduleLLMPrediction() {
-        let config = LLMConfig.load()
+        let config = currentLLMConfig()
         guard config.isReady, panel == .letters, chineseMode,
               buffer.isEmpty,
               let before = textDocumentProxy.documentContextBeforeInput,
