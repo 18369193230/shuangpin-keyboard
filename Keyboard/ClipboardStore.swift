@@ -84,6 +84,31 @@ final class ClipboardStore {
         save()
     }
 
+    /// Add several texts at once, equivalent to calling add() for each
+    /// text in order (later duplicates win, newest first, same cap), but
+    /// the history is rewritten and saved a single time instead of once
+    /// per line.
+    func addMany(_ texts: [String]) {
+        guard !texts.isEmpty else { return }
+        revision &+= 1
+        // Sequential add() leaves the last text added at the front, so
+        // walk the input backwards and keep the first sighting of each.
+        let now = Date()
+        var seen = Set<String>()
+        var added: [ClipboardItem] = []
+        added.reserveCapacity(texts.count)
+        for text in texts.reversed() where seen.insert(text).inserted {
+            added.append(ClipboardItem(text: text, date: now))
+        }
+        items.removeAll { seen.contains($0.text) }
+        items.insert(contentsOf: added, at: 0)
+        if items.count > maxItems {
+            items = Array(items.prefix(maxItems))
+        }
+        lastChangeCount = UIPasteboard.general.changeCount
+        save()
+    }
+
     func remove(at index: Int) {
         guard items.indices.contains(index) else { return }
         revision &+= 1

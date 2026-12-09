@@ -963,9 +963,7 @@ final class SettingsPanelView: UIView {
                 bulkButton.setTitle("剪贴板是空的", for: .normal)
                 return
             }
-            for line in lines {
-                ClipboardStore.shared.add(line)
-            }
+            ClipboardStore.shared.addMany(lines)
             bulkButton.setTitle("已导入 \(lines.count) 条", for: .normal)
         }, for: .touchUpInside)
 
