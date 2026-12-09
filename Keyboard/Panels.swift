@@ -847,6 +847,7 @@ final class SettingsPanelView: UIView {
     private let slider = UISlider()
     private let valueLabel = UILabel()
     private let dictionaryStatusLabel = UILabel()
+    private let checkUpdateButton = UIButton(type: .system)
     private let dictionaryStack = UIStackView()
     private let hasFullAccess: Bool
     private var catalog: [CloudDictionary] = []
@@ -875,9 +876,22 @@ final class SettingsPanelView: UIView {
         dictionaryStatusLabel.font = .systemFont(ofSize: 14)
         dictionaryStatusLabel.textColor = .secondaryLabel
         dictionaryStatusLabel.textAlignment = .right
+        checkUpdateButton.setTitle("检查更新", for: .normal)
+        checkUpdateButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
+        checkUpdateButton.setTitleColor(.white, for: .normal)
+        checkUpdateButton.backgroundColor = .systemGreen
+        checkUpdateButton.layer.cornerRadius = 12
+        checkUpdateButton.contentEdgeInsets = UIEdgeInsets(
+            top: 4, left: 12, bottom: 4, right: 12)
+        checkUpdateButton.addAction(UIAction { [weak self] _ in
+            self?.checkForUpdates()
+        }, for: .touchUpInside)
         let dictionaryRow = UIStackView(
-            arrangedSubviews: [dictionaryTitle, dictionaryStatusLabel])
+            arrangedSubviews: [dictionaryTitle, dictionaryStatusLabel,
+                               checkUpdateButton])
         dictionaryRow.axis = .horizontal
+        dictionaryRow.spacing = 10
+        dictionaryRow.alignment = .center
 
         dictionaryStack.axis = .vertical
         dictionaryStack.spacing = 6
@@ -976,7 +990,13 @@ final class SettingsPanelView: UIView {
                 equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -40)
         ])
         updateValueLabel()
-        loadCatalog()
+        // Catalog is only fetched when the user taps 检查更新.
+        dictionaryStatusLabel.text = Engine.shared.hasDictionary ? "" : "未导入"
+        let hint = UILabel()
+        hint.text = "点「检查更新」查看并导入云端词库更新"
+        hint.font = .systemFont(ofSize: 14)
+        hint.textColor = .secondaryLabel
+        dictionaryStack.addArrangedSubview(hint)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -992,28 +1012,68 @@ final class SettingsPanelView: UIView {
 
     // MARK: Dictionary import
 
-    private func loadCatalog() {
-        dictionaryStatusLabel.text = Engine.shared.hasDictionary ? "" : "未导入"
-        dictionaryStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        let message = UILabel()
-        message.font = .systemFont(ofSize: 14)
-        message.textColor = .secondaryLabel
-        message.numberOfLines = 0
+    /// Manual update check: fetch the catalog, then sequentially
+    /// import/merge everything with a newer version — base dictionary
+    /// updates first (only if already imported), then addon packs.
+    private func checkForUpdates() {
         guard hasFullAccess else {
-            message.text = "导入词库需要开启「完全访问」：设置 → 通用 → 键盘 → 键盘 → 自然双拼"
-            dictionaryStack.addArrangedSubview(message)
+            dictionaryStatusLabel.text = "需开启完全访问"
             return
         }
-        message.text = "正在读取云端词库目录…"
-        dictionaryStack.addArrangedSubview(message)
+        checkUpdateButton.isEnabled = false
+        checkUpdateButton.setTitle("检查中…", for: .normal)
+        dictionaryStatusLabel.text = ""
         Engine.shared.fetchCatalog { [weak self] result in
             guard let self else { return }
             switch result {
+            case .failure(let error):
+                self.checkUpdateButton.isEnabled = true
+                self.checkUpdateButton.setTitle("检查更新", for: .normal)
+                self.dictionaryStatusLabel.text =
+                    "读取失败：\(error.localizedDescription)"
             case .success(let dictionaries):
                 self.catalog = dictionaries
+                let pendingBases = dictionaries.filter {
+                    !$0.isAddon
+                        && Engine.shared.importedVersion($0) != nil
+                        && Engine.shared.importedVersion($0) != $0.version
+                }
+                let pendingAddons = dictionaries.filter {
+                    $0.isAddon
+                        && Engine.shared.importedVersion($0) != $0.version
+                }
+                let pending = pendingBases + pendingAddons
                 self.reloadDictionaryRows()
-            case .failure(let error):
-                message.text = "读取失败：\(error.localizedDescription)"
+                guard !pending.isEmpty else {
+                    self.checkUpdateButton.isEnabled = true
+                    self.checkUpdateButton.setTitle("检查更新", for: .normal)
+                    self.dictionaryStatusLabel.text = "已是最新"
+                    return
+                }
+                var updated = 0
+                var firstError: Error?
+                func step(_ index: Int) {
+                    guard index < pending.count else {
+                        self.checkUpdateButton.isEnabled = true
+                        self.checkUpdateButton.setTitle("检查更新", for: .normal)
+                        self.reloadDictionaryRows()
+                        self.dictionaryStatusLabel.text = firstError.map {
+                            "更新失败：\($0.localizedDescription)"
+                        } ?? "已更新 \(updated) 个词库"
+                        return
+                    }
+                    self.dictionaryStatusLabel.text =
+                        "更新中 \(index + 1)/\(pending.count)…"
+                    Engine.shared.importDictionary(pending[index]) { result in
+                        switch result {
+                        case .success: updated += 1
+                        case .failure(let error):
+                            if firstError == nil { firstError = error }
+                        }
+                        step(index + 1)
+                    }
+                }
+                step(0)
             }
         }
     }
@@ -1037,9 +1097,14 @@ final class SettingsPanelView: UIView {
             labels.spacing = 1
 
             let button = UIButton(type: .system)
-            let imported = Engine.shared.importedVersion(id: dictionary.id)
-            let isActive = Engine.shared.activeDictionaryID == dictionary.id
-                && Engine.shared.hasDictionary
+            let imported = Engine.shared.importedVersion(dictionary)
+            // Addon packs take effect by merging into the base DB, so
+            // "merged at this version" counts as active for them.
+            let isActive = dictionary.isAddon
+                ? (imported == dictionary.version
+                   && Engine.shared.hasDictionary)
+                : (Engine.shared.activeDictionaryID == dictionary.id
+                   && Engine.shared.hasDictionary)
             if isActive && imported == dictionary.version {
                 button.setTitle("已最新", for: .normal)
                 button.isEnabled = false
