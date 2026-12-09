@@ -480,7 +480,11 @@ final class KeyboardViewController: UIInputViewController {
         // depends only on topBar, never on strip trailing
         // constraints. Starts hidden; refreshExpandOverlay shows it
         // only when candidates > 6.
-        expandTouchOverlay.backgroundColor = .clear
+        // Not fully transparent: the block's only drawn pixels used to
+        // be the 15pt chevron, so only touches exactly on it registered
+        // on device. 1% black is invisible but makes the whole 56x46
+        // block a real touch target.
+        expandTouchOverlay.backgroundColor = UIColor(white: 0, alpha: 0.01)
         expandTouchOverlay.isHidden = true
         expandTouchOverlay.isUserInteractionEnabled = true
         expandTouchOverlay.isExclusiveTouch = false
