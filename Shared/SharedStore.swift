@@ -43,10 +43,4 @@ enum SharedStore {
         groupDefaults?.set(value, forKey: key)
         UserDefaults.standard.set(value, forKey: key)
     }
-
-    static var statusText: String {
-        isGroupAvailable
-            ? "App Group 已连通：App 里导入的词库和配置，键盘会直接使用"
-            : "App Group 未连通（侧载重签常见）：App 和键盘不共享文件。词库请在键盘齿轮里导入，大模型配置请用「从剪贴板导入」"
-    }
 }

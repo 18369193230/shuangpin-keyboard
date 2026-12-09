@@ -176,7 +176,6 @@ final class KeyboardViewController: UIInputViewController {
     private var expandSignature = ""
     private var markedTextActive = false
     private var lastProxyEditAt: CFTimeInterval = 0
-    private var lettersBuiltWithGlobe = false
     private var pendingTouchDownCount = 0
     private var candidateRefreshScheduled = false
     private var heightConstraint: NSLayoutConstraint?
@@ -341,10 +340,6 @@ final class KeyboardViewController: UIInputViewController {
         // and read as dropped letters.
         pendingTouchDownCount = 0
         if !buffer.isEmpty || markedTextActive { resetComposition() }
-        // needsInputModeSwitchKey is only reliable once presented.
-        if panel == .letters, lettersBuiltWithGlobe != needsInputModeSwitchKey {
-            showPanel(.letters)
-        }
         applyLeavesSetting()
         hapticGenerator.prepare()
         Engine.shared.reloadIfDictionaryChanged()
@@ -792,12 +787,10 @@ final class KeyboardViewController: UIInputViewController {
         flushCandidateRefresh()
         guard !buffer.isEmpty else {
             refreshTopBar()
-            flash("没有正在输入的拼音")
             return
         }
         guard !candidates.isEmpty else {
             refreshTopBar()
-            flash("暂无候选")
             return
         }
         feedback()
@@ -1898,25 +1891,7 @@ final class KeyboardViewController: UIInputViewController {
         returnKey.widthAnchor.constraint(equalToConstant: 84).isActive = true
         returnButton = returnKey
 
-        // Next-keyboard key only when the system does not already
-        // provide one (needsInputModeSwitchKey), as Apple requires.
-        lettersBuiltWithGlobe = needsInputModeSwitchKey
-        if needsInputModeSwitchKey {
-            return rowStack([left, makeGlobeKey(), comma, space, toggle, returnKey])
-        }
         return rowStack([left, comma, space, toggle, returnKey])
-    }
-
-    private func makeGlobeKey() -> UIButton {
-        let button = UIButton(type: .system)
-        button.setImage(UIImage(systemName: "globe"), for: .normal)
-        button.tintColor = .label
-        button.backgroundColor = functionKeyColor
-        button.layer.cornerRadius = 11
-        button.addTarget(self, action: #selector(handleInputModeList(from:with:)),
-                         for: .allTouchEvents)
-        button.widthAnchor.constraint(equalToConstant: 40).isActive = true
-        return button
     }
 
     private func buildLetters() -> UIView {

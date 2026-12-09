@@ -969,14 +969,9 @@ final class SettingsPanelView: UIView {
         leavesRow.axis = .horizontal
         leavesRow.alignment = .center
 
-        let groupStatusLabel = UILabel()
-        groupStatusLabel.text = SharedStore.statusText
-        groupStatusLabel.font = .systemFont(ofSize: 12)
-        groupStatusLabel.textColor = .secondaryLabel
-        groupStatusLabel.numberOfLines = 0
         let stack = UIStackView(arrangedSubviews: [
             titleRow, slider, leavesRow, leavesStyleSegment,
-            dictionaryRow, dictionaryStack, groupStatusLabel,
+            dictionaryRow, dictionaryStack,
             heightTitle, heightSlider, llmRow, importButton, bulkButton
         ])
         stack.axis = .vertical
