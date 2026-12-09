@@ -1012,8 +1012,7 @@ final class Engine {
 
     func learnBigram(previous: String, next: String) {
         guard !previous.isEmpty, !next.isEmpty, previous != next else { return }
-        var all = bigrams
-        var row = all[previous] ?? [:]
+        var row = bigrams[previous] ?? [:]
         row[next, default: 0] += 1
         // Prune with hysteresis (48 -> 32, 2200 -> 1800): pruning
         // exactly at the cap re-sorted the whole table on every
@@ -1023,13 +1022,12 @@ final class Engine {
             row = Dictionary(uniqueKeysWithValues:
                 row.sorted { $0.value > $1.value }.prefix(32).map { ($0.key, $0.value) })
         }
-        all[previous] = row
-        if all.count > 2200 {
-            all = Dictionary(uniqueKeysWithValues:
-                all.sorted { ($0.value.values.max() ?? 0) > ($1.value.values.max() ?? 0) }
+        bigrams[previous] = row
+        if bigrams.count > 2200 {
+            bigrams = Dictionary(uniqueKeysWithValues:
+                bigrams.sorted { ($0.value.values.max() ?? 0) > ($1.value.values.max() ?? 0) }
                     .prefix(1800).map { ($0.key, $0.value) })
         }
-        bigrams = all
         schedulePersist()
     }
 
