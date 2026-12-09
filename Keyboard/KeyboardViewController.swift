@@ -285,6 +285,13 @@ final class KeyboardViewController: UIInputViewController {
         pendingTouchDownCount = 0
         applyLeavesSetting()
         hapticGenerator.prepare()
+        // History is decoded off the main thread; captures made before
+        // it lands are queued inside the store and applied afterwards.
+        ClipboardStore.shared.loadIfNeeded { [weak self] in
+            guard let self, self.panel == .clipboard else { return }
+            self.clipboardPanel?.hasFullAccess = self.hasFullAccess
+            self.clipboardPanel?.reload()
+        }
         ClipboardStore.shared.captureIfChanged(hasFullAccess: hasFullAccess)
         checkPendingPaste()
         clipboardTimer?.invalidate()
