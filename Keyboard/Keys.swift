@@ -185,6 +185,17 @@ final class KeyButton: UIControl {
         popup?.removeFromSuperview()
     }
 
+    // Popups/option bars live in the window, not in this view: when the
+    // keyboard hides mid-press they must not linger or keep a timer.
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        guard newWindow == nil else { return }
+        longPressTimer?.invalidate()
+        longPressTimer = nil
+        hidePopup()
+        hideOptions()
+    }
+
     private func showOptions() {
         guard let window else { return }
         hideOptions()
@@ -601,5 +612,13 @@ final class DeleteKey: UIControl {
         repeatTimer?.invalidate()
         setHighlighted(false)
         onTouchEnded?()
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil {
+            repeatTimer?.invalidate()
+            repeatTimer = nil
+        }
     }
 }

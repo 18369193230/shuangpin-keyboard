@@ -857,8 +857,8 @@ final class SettingsPanelView: UIView {
         checkUpdateButton.setTitleColor(.white, for: .normal)
         checkUpdateButton.backgroundColor = .systemGreen
         checkUpdateButton.layer.cornerRadius = 12
-        checkUpdateButton.contentEdgeInsets = UIEdgeInsets(
-            top: 4, left: 12, bottom: 4, right: 12)
+        checkUpdateButton.setLegacyContentInsets(UIEdgeInsets(
+            top: 4, left: 12, bottom: 4, right: 12))
         checkUpdateButton.addAction(UIAction { [weak self] _ in
             self?.checkForUpdates()
         }, for: .touchUpInside)
@@ -905,6 +905,9 @@ final class SettingsPanelView: UIView {
         let heightSlider = UISlider()
         heightSlider.minimumValue = 260
         heightSlider.maximumValue = 360
+        // Apply on release only: live updates resize the whole keyboard
+        // (and the host app's layout) on every slider tick.
+        heightSlider.isContinuous = false
         let savedHeight = UserDefaults.standard.double(forKey: "kb_height")
         heightSlider.value = Float(savedHeight > 0 ? savedHeight : 302)
         heightSlider.addAction(UIAction { [weak self] action in
@@ -1135,8 +1138,8 @@ final class SettingsPanelView: UIView {
             button.backgroundColor = button.isEnabled
                 ? .systemGreen : .systemGray
             button.layer.cornerRadius = 14
-            button.contentEdgeInsets = UIEdgeInsets(
-                top: 6, left: 14, bottom: 6, right: 14)
+            button.setLegacyContentInsets(UIEdgeInsets(
+                top: 6, left: 14, bottom: 6, right: 14))
             button.addAction(UIAction { [weak self] _ in
                 self?.importDictionary(dictionary, button: button)
             }, for: .touchUpInside)
@@ -1519,4 +1522,25 @@ extension ClipboardPanelView: UIGestureRecognizerDelegate {
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
     ) -> Bool { false }
+}
+
+/// contentEdgeInsets/imageEdgeInsets are deprecated (iOS 15) in favour of
+/// UIButton.Configuration, which would change these buttons' look and
+/// layout. Setting them through a protocol existential keeps the exact
+/// behaviour without a deprecation warning at every call site.
+private protocol LegacyButtonInsets: AnyObject {
+    var contentEdgeInsets: UIEdgeInsets { get set }
+    var imageEdgeInsets: UIEdgeInsets { get set }
+}
+
+extension UIButton: LegacyButtonInsets {}
+
+extension UIButton {
+    func setLegacyContentInsets(_ insets: UIEdgeInsets) {
+        (self as LegacyButtonInsets).contentEdgeInsets = insets
+    }
+
+    func setLegacyImageInsets(_ insets: UIEdgeInsets) {
+        (self as LegacyButtonInsets).imageEdgeInsets = insets
+    }
 }

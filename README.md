@@ -10,7 +10,7 @@
 - 剪贴板历史，点条目上屏（需要开启完全访问）
 - 表情面板
 - 数字键盘输入算式，候选栏直接出算式和结果（如 1+1 → 1+1=2 / 2）
-- 双/英切换
+- 双/英切换；回车上屏原始按键；需要时显示地球键切换输入法
 - 大模型联想（可选）：App 里填 OpenAI 兼容接口地址、Key、模型名，上屏后候选栏出模型预测的下个词；配置经 App Group 共享给键盘
 - 震动反馈强度可调（键盘工具栏齿轮里），无键盘音效
 - 在整个键盘上滑动移动光标（删除键除外），无光标提示；删除键滑动无黑条提示
@@ -19,8 +19,13 @@
 
 安装包不带词库。词库放在云端（https://jtcdm.xyz/shuangpin/manifest.json
 目录 + SQLite 文件），键盘设置（齿轮）里一键导入，可维护多个词库、
-服务端更新后重新导入即可，不用更新 App。词库来自雾凇拼音 rime-ice
+服务端更新后重新导入即可，不用更新 App。
+导入可以在主 App 的「词库」区做（下载、校验、合并在主 App 里进行，不占键盘内存），
+前提是 App Group 真实可用；侧载重签后 App Group 常常失效，这时主 App 会显示原因，
+改用键盘齿轮里的导入（词库存在键盘自己的沙盒里）。词库来自雾凇拼音 rime-ice
 （GPL-3.0），由 tools/build_dict.py --cloud 转成自然码双拼编码。
 
-工程由 XcodeGen 生成（project.yml），GitHub Actions 手动触发打包未签名 IPA，
+工程由 XcodeGen 生成（project.yml），版本号只在 project.yml 顶层 settings
+（MARKETING_VERSION / CURRENT_PROJECT_VERSION）改一处。GitHub Actions（macos-26 +
+Xcode 26.6，iOS 26 SDK）手动触发打包未签名 IPA（Shuangpin-版本号.ipa），
 BariStore 侧载安装。LiveContainer 不行，键盘扩展必须被系统注册。

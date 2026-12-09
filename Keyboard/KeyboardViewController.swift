@@ -263,17 +263,18 @@ final class KeyboardViewController: UIInputViewController {
         super.viewDidLoad()
         view.backgroundColor = .clear
         view.isMultipleTouchEnabled = true
-        let savedHeight = UserDefaults.standard.double(forKey: "kb_height")
-        let clamped = savedHeight > 0 ? min(max(savedHeight, 260), 360) : 302
+        let clamped = targetKeyboardHeight()
         let height = view.heightAnchor.constraint(equalToConstant: clamped)
         heightConstraint = height
         height.priority = UILayoutPriority(999)
         height.isActive = true
-        // Hard cap: panels' intrinsic heights must never stretch the
-        // keyboard past the user's chosen height.
+        // Cap: panels' intrinsic heights must never stretch the keyboard
+        // past the chosen height. 999, not required: during rotation the
+        // system's own height constraint may briefly disagree, and a
+        // required cap would then log/break a constraint conflict.
         let cap = view.heightAnchor.constraint(
             lessThanOrEqualToConstant: clamped)
-        cap.priority = .required
+        cap.priority = UILayoutPriority(999)
         cap.isActive = true
         maxHeightConstraint = cap
         leavesView.translatesAutoresizingMaskIntoConstraints = false
@@ -296,10 +297,45 @@ final class KeyboardViewController: UIInputViewController {
         setupOverlays()
         showPanel(.letters)
         refreshTopBar()
+        if #available(iOS 17.0, *) {
+            _ = registerForTraitChanges(
+                [UITraitUserInterfaceStyle.self, UITraitVerticalSizeClass.self]
+            ) { (controller: KeyboardViewController, previous: UITraitCollection) in
+                controller.handleTraitChange(previous: previous)
+            }
+        }
+    }
+
+    /// User height (260–360, default 302). On a landscape iPhone
+    /// (compact vertical size class) the keyboard is capped at 200pt so
+    /// the host app keeps usable space, like the system keyboard.
+    private func targetKeyboardHeight() -> CGFloat {
+        let saved = UserDefaults.standard.double(forKey: "kb_height")
+        var target = saved > 0 ? min(max(saved, 260), 360) : 302
+        if traitCollection.verticalSizeClass == .compact {
+            target = min(target, 200)
+        }
+        return target
+    }
+
+    private func applyKeyboardHeight() {
+        let target = targetKeyboardHeight()
+        if heightConstraint?.constant != target { heightConstraint?.constant = target }
+        if maxHeightConstraint?.constant != target { maxHeightConstraint?.constant = target }
+    }
+
+    private func handleTraitChange(previous: UITraitCollection?) {
+        if previous?.userInterfaceStyle != traitCollection.userInterfaceStyle {
+            updateSettingsLogo()
+        }
+        if previous?.verticalSizeClass != traitCollection.verticalSizeClass {
+            applyKeyboardHeight()
+        }
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        applyKeyboardHeight()
         // A touch lost across hide/panel switch must not leave the
         // count stuck > 0, which would freeze marked text forever
         // and read as dropped letters.
@@ -330,6 +366,8 @@ final class KeyboardViewController: UIInputViewController {
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
         llmCache.removeAll()
+        llmSentenceCache.removeAll()
+        stripWidthCache.removeAll()
         Engine.shared.clearCaches()
     }
 
@@ -487,7 +525,7 @@ final class KeyboardViewController: UIInputViewController {
             for: .normal)
         expandButton.tintColor = .secondaryLabel
         expandButton.contentHorizontalAlignment = .center
-        expandButton.contentEdgeInsets = .zero
+        expandButton.setLegacyContentInsets(.zero)
         // Chevron is display-only (15pt): touches in the right 56pt
         // of the top bar go to expandZone via TopBarView.hitTest.
         expandButton.isUserInteractionEnabled = false
@@ -958,8 +996,8 @@ final class KeyboardViewController: UIInputViewController {
                 currentRow = row
             }
             let button = candidateButton(title: candidate.text)
-            button.contentEdgeInsets = UIEdgeInsets(
-                top: 11, left: 2, bottom: 11, right: 2)
+            button.setLegacyContentInsets(UIEdgeInsets(
+                top: 11, left: 2, bottom: 11, right: 2))
             button.titleLabel?.font = font
             // No font shrinking: the cell is wide enough. Only a
             // candidate wider than the whole row may shrink to fit.
@@ -1002,14 +1040,15 @@ final class KeyboardViewController: UIInputViewController {
                 image.withRenderingMode(.alwaysOriginal), for: .normal)
             settingsButton.imageView?.contentMode = .scaleAspectFill
             settingsButton.clipsToBounds = true
-            settingsButton.imageEdgeInsets = .zero
+            settingsButton.setLegacyImageInsets(.zero)
         }
     }
 
+    // iOS 16 only; iOS 17+ uses registerForTraitChanges (viewDidLoad).
     override func traitCollectionDidChange(_ previous: UITraitCollection?) {
         super.traitCollectionDidChange(previous)
-        if previous?.userInterfaceStyle != traitCollection.userInterfaceStyle {
-            updateSettingsLogo()
+        if #unavailable(iOS 17.0) {
+            handleTraitChange(previous: previous)
         }
     }
 
@@ -1377,8 +1416,8 @@ final class KeyboardViewController: UIInputViewController {
         button.addGestureRecognizer(longPress)
         button.titleLabel?.font = Self.stripFont
         button.setTitleColor(.label, for: .normal)
-        button.contentEdgeInsets = UIEdgeInsets(
-            top: 11, left: 12, bottom: 11, right: 12)
+        button.setLegacyContentInsets(UIEdgeInsets(
+            top: 11, left: 12, bottom: 11, right: 12))
         // Never let the stack squeeze buttons to fit the frame:
         // intrinsic widths must overflow into scrollable content.
         button.setContentCompressionResistancePriority(
@@ -1433,7 +1472,14 @@ final class KeyboardViewController: UIInputViewController {
         view.addSubview(flashLabel)
     }
 
+    private var flashGeneration = 0
+
     private func flash(_ message: String) {
+        // A newer flash must not be hidden by an older one's completion.
+        flashGeneration += 1
+        let generation = flashGeneration
+        flashLabel.layer.removeAllAnimations()
+        view.bringSubviewToFront(flashLabel)
         flashLabel.text = message
         flashLabel.sizeToFit()
         let width = flashLabel.bounds.width + 28
@@ -1442,7 +1488,8 @@ final class KeyboardViewController: UIInputViewController {
         flashLabel.alpha = 1
         UIView.animate(withDuration: 0.3, delay: 1.1, options: []) {
             self.flashLabel.alpha = 0
-        } completion: { _ in
+        } completion: { [weak self] _ in
+            guard let self, self.flashGeneration == generation else { return }
             self.flashLabel.isHidden = true
         }
     }
@@ -2214,10 +2261,10 @@ final class KeyboardViewController: UIInputViewController {
             UserDefaults.standard.set(value, forKey: "haptic_intensity")
             self.feedback()
         }
-        panelView.onHeightChanged = { [weak self] value in
-            let clamped = min(max(value, 260), 360)
-            self?.heightConstraint?.constant = clamped
-            self?.maxHeightConstraint?.constant = clamped
+        panelView.onHeightChanged = { [weak self] _ in
+            // The slider already saved the value; this also keeps the
+            // landscape cap in effect.
+            self?.applyKeyboardHeight()
         }
         panelView.onLeavesChanged = { [weak self] _ in
             self?.applyLeavesSetting()
