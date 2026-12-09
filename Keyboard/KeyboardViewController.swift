@@ -95,6 +95,7 @@ final class KeyboardViewController: UIInputViewController {
     private weak var returnButton: KeyButton?
     private weak var clipboardPanel: ClipboardPanelView?
     private var stripButtons: [CandidateButton] = []
+    private var stripSignature = ""
     private var lastMarkedDisplay: String?
     private var chevronDownImage: UIImage?
     private var chevronUpImage: UIImage?
@@ -179,8 +180,16 @@ final class KeyboardViewController: UIInputViewController {
         updateReturnKeyTitle()
     }
 
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        llmCache.removeAll()
+        Engine.shared.clearCaches()
+    }
+
     override func viewWillDisappear(_ animated: Bool) {
         leavesView.stop()
+        llmCache.removeAll()
+        Engine.shared.clearCaches()
         pendingPaste = nil
         super.viewWillDisappear(animated)
         clipboardTimer?.invalidate()
@@ -249,15 +258,29 @@ final class KeyboardViewController: UIInputViewController {
         candidateStack.alignment = .center
         candidateScroll.showsHorizontalScrollIndicator = false
         candidateScroll.delaysContentTouches = false
-        candidateScroll.canCancelContentTouches = false
+        // Must stay true: with canCancelContentTouches = false the
+        // strip buttons keep the touch and the pan never takes over,
+        // so the candidate strip could not be slid horizontally.
+        // Taps still fire on touch-up when no pan happens.
+        candidateScroll.canCancelContentTouches = true
+        candidateScroll.alwaysBounceHorizontal = true
         candidateScroll.addSubview(candidateStack)
         candidateStack.translatesAutoresizingMaskIntoConstraints = false
+        // Pin to the content guide (defines scrollable width from the
+        // buttons' intrinsic widths) and fix only the height to the
+        // frame guide. Pinning the width to the frame would make the
+        // content exactly frame-wide and unscrollable.
         NSLayoutConstraint.activate([
-            candidateStack.topAnchor.constraint(equalTo: candidateScroll.topAnchor),
-            candidateStack.bottomAnchor.constraint(equalTo: candidateScroll.bottomAnchor),
-            candidateStack.leadingAnchor.constraint(equalTo: candidateScroll.leadingAnchor),
-            candidateStack.trailingAnchor.constraint(equalTo: candidateScroll.trailingAnchor),
-            candidateStack.heightAnchor.constraint(equalTo: candidateScroll.heightAnchor)
+            candidateStack.topAnchor.constraint(
+                equalTo: candidateScroll.contentLayoutGuide.topAnchor),
+            candidateStack.bottomAnchor.constraint(
+                equalTo: candidateScroll.contentLayoutGuide.bottomAnchor),
+            candidateStack.leadingAnchor.constraint(
+                equalTo: candidateScroll.contentLayoutGuide.leadingAnchor),
+            candidateStack.trailingAnchor.constraint(
+                equalTo: candidateScroll.contentLayoutGuide.trailingAnchor),
+            candidateStack.heightAnchor.constraint(
+                equalTo: candidateScroll.frameLayoutGuide.heightAnchor)
         ])
         candidateContainer.axis = .horizontal
         candidateContainer.spacing = 8
@@ -271,11 +294,12 @@ final class KeyboardViewController: UIInputViewController {
             UIImage(systemName: "chevron.down", withConfiguration: expandConfig),
             for: .normal)
         expandButton.tintColor = .secondaryLabel
-        // Big fixed hit area: 80pt wide x full top-bar height. The
+        expandButton.contentHorizontalAlignment = .center
+        // Big fixed hit area: 120pt wide x full top-bar height, to the right edge. The
         // button is a sibling of (not inside) the candidate scroll
         // view, and required compression resistance keeps the scroll
         // view from squeezing it, so touches here never scroll.
-        expandButton.widthAnchor.constraint(equalToConstant: 80).isActive = true
+        expandButton.widthAnchor.constraint(equalToConstant: 120).isActive = true
         expandButton.heightAnchor.constraint(equalToConstant: 46).isActive = true
         expandButton.setContentCompressionResistancePriority(
             .required, for: .horizontal)
@@ -311,7 +335,7 @@ final class KeyboardViewController: UIInputViewController {
             candidateContainer.topAnchor.constraint(equalTo: topBar.topAnchor),
             candidateContainer.bottomAnchor.constraint(equalTo: topBar.bottomAnchor),
             candidateContainer.leadingAnchor.constraint(equalTo: topBar.leadingAnchor, constant: 12),
-            candidateContainer.trailingAnchor.constraint(equalTo: topBar.trailingAnchor, constant: -8)
+            candidateContainer.trailingAnchor.constraint(equalTo: topBar.trailingAnchor)
         ])
 
         // Nearly opaque: the expanded grid must hide the keys under it.
@@ -331,6 +355,7 @@ final class KeyboardViewController: UIInputViewController {
         ])
         expandCodeLabel.font = .systemFont(ofSize: 15)
         expandCodeLabel.textColor = .secondaryLabel
+        expandCodeLabel.lineBreakMode = .byTruncatingTail
         expandCodeLabel.translatesAutoresizingMaskIntoConstraints = false
         expandOverlay.addSubview(expandCodeLabel)
         expandSegment.selectedSegmentIndex = 0
@@ -372,11 +397,12 @@ final class KeyboardViewController: UIInputViewController {
             expandCodeLabel.leadingAnchor.constraint(
                 equalTo: expandOverlay.leadingAnchor, constant: 12),
             expandCodeLabel.topAnchor.constraint(
-                equalTo: expandOverlay.topAnchor, constant: 10),
+                equalTo: expandOverlay.topAnchor, constant: 4),
+            expandCodeLabel.trailingAnchor.constraint(equalTo: expandOverlay.trailingAnchor, constant: -90),
             expandSegment.centerXAnchor.constraint(
-                equalTo: expandOverlay.centerXAnchor, constant: -46),
+                equalTo: expandOverlay.centerXAnchor),
             expandSegment.topAnchor.constraint(
-                equalTo: expandOverlay.topAnchor, constant: 6),
+                equalTo: expandOverlay.topAnchor, constant: 28),
             expandSegment.widthAnchor.constraint(equalToConstant: 180),
             expandDelete.trailingAnchor.constraint(
                 equalTo: expandOverlay.trailingAnchor),
@@ -395,7 +421,7 @@ final class KeyboardViewController: UIInputViewController {
             expandSidebar.leadingAnchor.constraint(
                 equalTo: expandOverlay.leadingAnchor),
             expandSidebar.topAnchor.constraint(
-                equalTo: expandOverlay.topAnchor, constant: 42),
+                equalTo: expandOverlay.topAnchor, constant: 72),
             expandSidebar.bottomAnchor.constraint(
                 equalTo: expandOverlay.bottomAnchor),
             expandSidebar.widthAnchor.constraint(equalToConstant: 64)
@@ -408,7 +434,7 @@ final class KeyboardViewController: UIInputViewController {
         expandOverlay.addSubview(expandScroll)
         NSLayoutConstraint.activate([
             expandScroll.topAnchor.constraint(
-                equalTo: expandOverlay.topAnchor, constant: 42),
+                equalTo: expandOverlay.topAnchor, constant: 72),
             expandScroll.bottomAnchor.constraint(
                 equalTo: expandOverlay.bottomAnchor, constant: -50),
             expandScroll.leadingAnchor.constraint(
@@ -505,7 +531,8 @@ final class KeyboardViewController: UIInputViewController {
             button.setTitleColor(.label, for: .normal)
             button.backgroundColor = expandFilterConsumed == consumed
                 ? UIColor.systemGray4 : .clear
-            button.heightAnchor.constraint(equalToConstant: 50).isActive = true
+            button.heightAnchor.constraint(equalToConstant: 42).isActive = true
+            button.titleLabel?.adjustsFontSizeToFitWidth = true
             button.addAction(UIAction { [weak self] _ in
                 self?.expandFilterConsumed = consumed
                 self?.refreshTopBar()
@@ -524,50 +551,71 @@ final class KeyboardViewController: UIInputViewController {
             ? Engine.shared.singleCharacters(for: buffer).enumerated()
                 .map { ($0.offset, $0.element) }
             : baseCandidates.enumerated().map { ($0.offset, $0.element) }
-        let columns = 5
-        let cellWidth = max(view.bounds.width - 64, 200) / CGFloat(columns)
-        var index = 0
-        while index < shown.count {
-            let row = UIStackView()
-            row.axis = .horizontal
-            row.spacing = 0
-            row.alignment = .center
-            for _ in 0..<columns {
-                if index < shown.count {
-                    let (offset, candidate) = shown[index]
-                    let button = candidateButton(title: candidate.text)
-                    if offset == 0, !expandSingleOnly {
-                        button.setTitleColor(UIColor.systemGreen, for: .normal)
-                        button.titleLabel?.font = .systemFont(
-                            ofSize: 20, weight: .semibold)
-                    }
-                    button.addAction(UIAction { [weak self] _ in
-                        guard let self, self.expandDragDistance < 10
-                        else { return }
-                        self.feedback()
-                        self.selectCandidate(candidate)
-                    }, for: .touchUpInside)
-                    button.widthAnchor.constraint(
-                        equalToConstant: cellWidth).isActive = true
-                    button.heightAnchor.constraint(
-                        equalToConstant: 50).isActive = true
-                    row.addArrangedSubview(button)
-                    index += 1
-                } else {
-                    let spacer = UIView()
-                    spacer.widthAnchor.constraint(
-                        equalToConstant: cellWidth).isActive = true
-                    row.addArrangedSubview(spacer)
-                }
-            }
-            expandStack.addArrangedSubview(row)
+        // WeChat-style variable cell widths at a fixed 20pt font:
+        // long candidates take a wider cell instead of shrinking.
+        // Widths are counted in half-columns (10 per row): 1-2 chars
+        // take one column, 3 chars 1.5, 4 chars 2, longer ones grow
+        // in proportion, capped at the full row width. Cells are
+        // packed greedily and wrap to the next row when full.
+        let gridWidth = max(view.bounds.width - 64, 200)
+        let halfColumn = gridWidth / 10
+        var currentRow: UIStackView?
+        var usedHalfColumns = 0
+        func flushRow() {
+            guard let row = currentRow else { return }
+            self.expandStack.addArrangedSubview(row)
             let separator = UIView()
             separator.backgroundColor = UIColor.separator
-            separator.heightAnchor.constraint(equalToConstant: 0.5).isActive = true
+            separator.heightAnchor.constraint(
+                equalToConstant: 0.5).isActive = true
             separator.widthAnchor.constraint(
-                equalToConstant: max(view.bounds.width - 64, 200)).isActive = true
-            expandStack.addArrangedSubview(separator)
+                equalToConstant: gridWidth).isActive = true
+            self.expandStack.addArrangedSubview(separator)
+            currentRow = nil
+            usedHalfColumns = 0
         }
+        for (offset, candidate) in shown {
+            let halfColumns = max(2, min(10, candidate.text.count))
+            if currentRow != nil, usedHalfColumns + halfColumns > 10 {
+                flushRow()
+            }
+            if currentRow == nil {
+                let row = UIStackView()
+                row.axis = .horizontal
+                row.spacing = 0
+                row.alignment = .center
+                currentRow = row
+            }
+            let button = candidateButton(title: candidate.text)
+            button.contentEdgeInsets = UIEdgeInsets(
+                top: 11, left: 2, bottom: 11, right: 2)
+            button.titleLabel?.font = .systemFont(
+                ofSize: 20,
+                weight: offset == 0 && !expandSingleOnly
+                    ? .semibold : .regular)
+            // No font shrinking: the cell is wide enough. Only a
+            // candidate wider than the whole row may shrink to fit.
+            let textWidth = (candidate.text as NSString).size(
+                withAttributes: [.font: UIFont.systemFont(ofSize: 20)]).width
+            button.titleLabel?.adjustsFontSizeToFitWidth =
+                textWidth > gridWidth - 4
+            if offset == 0, !expandSingleOnly {
+                button.setTitleColor(UIColor.systemGreen, for: .normal)
+            }
+            button.addAction(UIAction { [weak self] _ in
+                guard let self, self.expandDragDistance < 10
+                else { return }
+                self.feedback()
+                self.selectCandidate(candidate)
+            }, for: .touchUpInside)
+            button.widthAnchor.constraint(
+                equalToConstant: halfColumn * CGFloat(halfColumns)).isActive = true
+            button.heightAnchor.constraint(
+                equalToConstant: 50).isActive = true
+            currentRow?.addArrangedSubview(button)
+            usedHalfColumns += halfColumns
+        }
+        flushRow()
         expandScroll.setContentOffset(.zero, animated: false)
     }
 
@@ -792,8 +840,22 @@ final class KeyboardViewController: UIInputViewController {
                 button.onTap = nil
             }
         }
-        if candidateScroll.contentOffset != .zero {
-            candidateScroll.setContentOffset(.zero, animated: false)
+        // Reset to the first candidate only when the strip content
+        // actually changed (new buffer), never on a same-content
+        // refresh (LLM streaming, pasteboard timer) and never while
+        // the user is sliding the strip: resetting on every refresh
+        // snapped the strip back and read as "cannot slide".
+        let signature = stripButtons.prefix(count)
+            .map { $0.currentAttributedTitle?.string
+                ?? $0.currentTitle ?? "" }
+            .joined(separator: "\u{1}")
+        if signature != stripSignature {
+            stripSignature = signature
+            if !candidateScroll.isDragging,
+               !candidateScroll.isDecelerating,
+               candidateScroll.contentOffset != .zero {
+                candidateScroll.setContentOffset(.zero, animated: false)
+            }
         }
     }
 
@@ -836,6 +898,11 @@ final class KeyboardViewController: UIInputViewController {
         button.setTitleColor(.label, for: .normal)
         button.contentEdgeInsets = UIEdgeInsets(
             top: 11, left: 12, bottom: 11, right: 12)
+        // Never let the stack squeeze buttons to fit the frame:
+        // intrinsic widths must overflow into scrollable content.
+        button.setContentCompressionResistancePriority(
+            .required, for: .horizontal)
+        button.setContentHuggingPriority(.required, for: .horizontal)
         button.titleLabel?.minimumScaleFactor = 0.55
         button.titleLabel?.lineBreakMode = .byClipping
         return button
@@ -1790,7 +1857,7 @@ final class KeyboardViewController: UIInputViewController {
                       self.textDocumentProxy.documentContextBeforeInput?
                         .hasSuffix(context) == true else { return }
                 self.llmCache[context] = suggestions
-                if self.llmCache.count > 200 { self.llmCache.removeAll() }
+                if self.llmCache.count > 60 { self.llmCache.removeAll() }
                 for suggestion in suggestions {
                     self.insertLLMWord(suggestion)
                 }
@@ -1812,6 +1879,12 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func deleteStep() -> String? {
+        // Restore stack only serves one delete-key hold (cleared on
+        // touch end); cap it so a long hold cannot grow it forever.
+        if deleteRestoreStack.count > 200 {
+            deleteRestoreStack.removeFirst(
+                deleteRestoreStack.count - 200)
+        }
         // No haptic on delete (user request 2026-12-08).
         if !buffer.isEmpty {
             let letter = buffer.removeLast()
