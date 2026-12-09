@@ -701,13 +701,17 @@ final class Engine {
         if buffer.count % 2 == 1, buffer.count >= 3 {
             let evenPart = String(buffer.dropLast())
             // Predictive sentence completions: best sentence so far plus
-            // likely next words starting with the letter just typed
-            // (更准确一 + x -> 更准确一些 / 更准确一下).
+            // the likely next single character starting with the letter
+            // just typed (nihk + a -> 你好啊). Only single characters:
+            // a lone letter has not committed to a syllable, and the
+            // generic prefix scan lets high-scored multi-character
+            // addon words in (a -> 爱液 from aiye, nihka -> 你好爱液).
             if evenPart.count >= 2, let sentence = bestSentence(evenPart),
                let initial = buffer.last {
                 var added = 0
-                for row in boosted(prefix(String(initial), limit: 60)) {
-                    guard row.0.count <= 2, added < 8 else { continue }
+                for row in boosted(prefix(String(initial), limit: 60,
+                                          singleCharacterOnly: true)) {
+                    guard row.0.count == 1, added < 8 else { continue }
                     add(sentence.0 + row.0, buffer.count + 1,
                         sentence.1 + row.1)
                     added += 1
