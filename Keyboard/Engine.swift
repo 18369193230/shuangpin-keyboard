@@ -517,6 +517,15 @@ final class Engine {
 
     // MARK: - Dictionary queries
 
+    /// Drop memoization caches (keyboard hidden / memory warning).
+    /// They rebuild lazily; keeping them across a long session only
+    /// holds memory the extension cannot spare.
+    func clearCaches() {
+        candidateCache.removeAll()
+        queryCache.removeAll()
+        fuzzyCache.removeAll()
+    }
+
     private var stmtCache: [String: OpaquePointer] = [:]
     /// Raw dictionary rows (pre user-boost) memoized by query: the beam
     /// search and fuzzy correction re-ask for the same codes many times
@@ -527,7 +536,7 @@ final class Engine {
                             _ fetch: () -> [(String, Int)]) -> [(String, Int)] {
         if let hit = queryCache[key] { return hit }
         let rows = fetch()
-        if queryCache.count > 2000 { queryCache.removeAll() }
+        if queryCache.count > 800 { queryCache.removeAll() }
         queryCache[key] = rows
         return rows
     }
@@ -572,14 +581,27 @@ final class Engine {
         }
     }
 
-    private func prefix(_ code: String, limit: Int) -> [(String, Int)] {
-        cachedRows("p|\(code)|\(limit)") { prefixUncached(code, limit: limit) }
+    private func prefix(_ code: String, limit: Int,
+                        singleCharacterOnly: Bool = false) -> [(String, Int)] {
+        cachedRows("p|\(code)|\(limit)|\(singleCharacterOnly)") {
+            prefixUncached(code, limit: limit,
+                           singleCharacterOnly: singleCharacterOnly)
+        }
     }
 
-    private func prefixUncached(_ code: String, limit: Int) -> [(String, Int)] {
+    private func prefixUncached(_ code: String, limit: Int,
+                                singleCharacterOnly: Bool = false) -> [(String, Int)] {
         // Range scan on the code index: [code, code + "{") covers all completions.
         guard let db else { return [] }
-        let sql = """
+        // The single-character variant filters in SQL, not after LIMIT:
+        // high-scored multi-character addon words (aiye 爱液) would
+        // otherwise fill the whole page and leave nothing to show.
+        let sql = singleCharacterOnly ? """
+            SELECT word, score FROM entries
+            WHERE code >= ? AND code < ? AND code != ?
+              AND length(code) = 2 AND length(word) = 1
+            ORDER BY score DESC LIMIT ?
+            """ : """
             SELECT word, score FROM entries
             WHERE code >= ? AND code < ? AND code != ?
             ORDER BY score DESC LIMIT ?
@@ -621,7 +643,7 @@ final class Engine {
         if let cached = candidateCache[buffer] { return cached }
         boostNow = Date().timeIntervalSince1970
         let result = computeCandidates(for: buffer)
-        if candidateCache.count > 500 { candidateCache.removeAll() }
+        if candidateCache.count > 250 { candidateCache.removeAll() }
         candidateCache[buffer] = result
         return result
     }
@@ -698,8 +720,13 @@ final class Engine {
                 add(row.0, buffer.count, row.1)
             }
         }
-        // Completions for an unfinished buffer.
-        for row in boosted(prefix(buffer, limit: 30)) {
+        // Completions for an unfinished buffer. A single letter has
+        // not committed to a syllable yet, so only offer the single
+        // characters of its two-code syllables (a -> 啊/按/爱), never
+        // multi-character words that merely start with that letter
+        // (a -> 爱液 from aiye).
+        for row in boosted(prefix(buffer, limit: 30,
+                                  singleCharacterOnly: buffer.count == 1)) {
             add(row.0, buffer.count, row.1)
         }
         // Mixed Chinese/English: offer the raw letters as a candidate
@@ -737,7 +764,7 @@ final class Engine {
     private func fuzzy(_ buffer: String) -> [(String, Int)] {
         if let hit = fuzzyCache[buffer] { return hit }
         let result = fuzzyUncached(buffer)
-        if fuzzyCache.count > 500 { fuzzyCache.removeAll() }
+        if fuzzyCache.count > 250 { fuzzyCache.removeAll() }
         fuzzyCache[buffer] = result
         return result
     }
@@ -843,15 +870,19 @@ final class Engine {
         var all = bigrams
         var row = all[previous] ?? [:]
         row[next, default: 0] += 1
-        if row.count > 40 {
+        // Prune with hysteresis (48 -> 32, 2200 -> 1800): pruning
+        // exactly at the cap re-sorted the whole table on every
+        // commit once it filled up, which read as "gets laggier the
+        // longer I type".
+        if row.count > 48 {
             row = Dictionary(uniqueKeysWithValues:
-                row.sorted { $0.value > $1.value }.prefix(40).map { ($0.key, $0.value) })
+                row.sorted { $0.value > $1.value }.prefix(32).map { ($0.key, $0.value) })
         }
         all[previous] = row
-        if all.count > 2000 {
+        if all.count > 2200 {
             all = Dictionary(uniqueKeysWithValues:
                 all.sorted { ($0.value.values.max() ?? 0) > ($1.value.values.max() ?? 0) }
-                    .prefix(2000).map { ($0.key, $0.value) })
+                    .prefix(1800).map { ($0.key, $0.value) })
         }
         bigrams = all
         schedulePersist()
@@ -951,14 +982,42 @@ final class Engine {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
     }
 
+    /// Serial queue for learning-table persistence: encoding and
+    /// writing the (ever-growing) tables on the main thread 1s after
+    /// every pause was a recurring hitch that worsened with use.
+    private static let persistQueue =
+        DispatchQueue(label: "shuangpin.persist", qos: .utility)
+
     private func persistNow() {
         persistWork?.cancel()
         persistWork = nil
-        UserDefaults.standard.set(lastLearned, forKey: "user_last_learned")
-        UserDefaults.standard.set(bigrams, forKey: "bigram_counts")
-        if let data = try? JSONEncoder().encode(userCounts) {
-            try? data.write(to: userCountsURL, options: .atomic)
+        pruneLearningTables()
+        // Snapshot value types, then encode/write off the main thread.
+        let learnedSnapshot = lastLearned
+        let bigramSnapshot = bigrams
+        let countsSnapshot = userCounts
+        let countsURL = userCountsURL
+        Self.persistQueue.async {
+            UserDefaults.standard.set(
+                learnedSnapshot, forKey: "user_last_learned")
+            UserDefaults.standard.set(
+                bigramSnapshot, forKey: "bigram_counts")
+            if let data = try? JSONEncoder().encode(countsSnapshot) {
+                try? data.write(to: countsURL, options: .atomic)
+            }
         }
+    }
+
+    /// userCounts/lastLearned grew without bound (every distinct
+    /// word ever picked), inflating every persist and lookup table.
+    /// Keep the 3000 most recently learned words.
+    private func pruneLearningTables() {
+        guard userCounts.count > 4000 else { return }
+        let keep = Set(lastLearned
+            .sorted { $0.value > $1.value }
+            .prefix(3000).map { $0.key })
+        userCounts = userCounts.filter { keep.contains($0.key) }
+        lastLearned = lastLearned.filter { keep.contains($0.key) }
     }
 
     /// Learn the words inside a committed sentence (greedy longest
