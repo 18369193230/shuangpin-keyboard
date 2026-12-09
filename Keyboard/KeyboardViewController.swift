@@ -43,6 +43,7 @@ final class KeyboardViewController: UIInputViewController {
     private var markedTextActive = false
     private var pendingTouchDownCount = 0
     private var heightConstraint: NSLayoutConstraint?
+    private var maxHeightConstraint: NSLayoutConstraint?
     private var contentTopConstraint: NSLayoutConstraint?
     private var settingsButton: UIButton?
     private var lastSpaceTapAt: Date?
@@ -105,11 +106,18 @@ final class KeyboardViewController: UIInputViewController {
         view.backgroundColor = .clear
         view.isMultipleTouchEnabled = true
         let savedHeight = UserDefaults.standard.double(forKey: "kb_height")
-        let height = view.heightAnchor.constraint(
-            equalToConstant: savedHeight > 0 ? savedHeight : 302)
+        let clamped = savedHeight > 0 ? min(max(savedHeight, 260), 360) : 302
+        let height = view.heightAnchor.constraint(equalToConstant: clamped)
         heightConstraint = height
         height.priority = UILayoutPriority(999)
         height.isActive = true
+        // Hard cap: panels' intrinsic heights must never stretch the
+        // keyboard past the user's chosen height.
+        let cap = view.heightAnchor.constraint(
+            lessThanOrEqualToConstant: clamped)
+        cap.priority = .required
+        cap.isActive = true
+        maxHeightConstraint = cap
         leavesView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(leavesView)
         NSLayoutConstraint.activate([
@@ -674,7 +682,7 @@ final class KeyboardViewController: UIInputViewController {
             candidateScroll.setContentOffset(.zero, animated: false)
             return
         }
-        for (offset, candidate) in candidates.prefix(30).enumerated() {
+        for (offset, candidate) in candidates.prefix(20).enumerated() {
             let button = candidateButton(title: candidate.text)
             if offset == 0 {
                 button.setTitleColor(UIColor.systemGreen, for: .normal)
@@ -1303,7 +1311,9 @@ final class KeyboardViewController: UIInputViewController {
             self.feedback()
         }
         panelView.onHeightChanged = { [weak self] value in
-            self?.heightConstraint?.constant = value
+            let clamped = min(max(value, 260), 360)
+            self?.heightConstraint?.constant = clamped
+            self?.maxHeightConstraint?.constant = clamped
         }
         panelView.onLeavesChanged = { [weak self] _ in
             self?.applyLeavesSetting()
