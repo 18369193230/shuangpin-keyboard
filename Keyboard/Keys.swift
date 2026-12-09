@@ -69,6 +69,10 @@ final class KeyButton: UIControl {
     private var longPressTimer: Timer?
     private var isHighlightedKey = false
     private weak var activeTouch: UITouch?
+    /// Additional fingers landing on this same key while the primary
+    /// touch is still down (fast rollover / overlapping hit areas):
+    /// each still counts as a press. Value = fired on touch-down.
+    private var extraTouches: [ObjectIdentifier: Bool] = [:]
     private var optionsView: UIView?
     private var optionLabels: [UILabel] = []
     private var selectedOption = 0
@@ -237,7 +241,26 @@ final class KeyButton: UIControl {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = touches.first else { return }
+        // Process every touch in the set, in timestamp order: taking
+        // only touches.first silently dropped a letter whenever two
+        // touches on this key were delivered in one event.
+        for touch in touches.sorted(by: { $0.timestamp < $1.timestamp }) {
+            if let activeTouch, activeTouch !== touch,
+               activeTouch.phase == .began || activeTouch.phase == .moved
+                || activeTouch.phase == .stationary {
+                // Second finger on the same key while the first is
+                // still down: count the press, but gestures stay with
+                // the primary touch.
+                let fired = firesOnTouchDown
+                extraTouches[ObjectIdentifier(touch)] = fired
+                if fired { onTap?() }
+                continue
+            }
+            beginPrimaryTouch(touch)
+        }
+    }
+
+    private func beginPrimaryTouch(_ touch: UITouch) {
         // Force takeover: a stale touch must never wedge the key.
         if touchDownFired { touchDownFired = false; onTouchUp?() }
         longPressTimer?.invalidate()
@@ -250,11 +273,14 @@ final class KeyButton: UIControl {
         longPressFired = false
         dragging = false
         dragArmed = false
+        // Highlight before the (synchronous) candidate computation in
+        // onTap, so the key visibly responds on touch-down even when
+        // the engine takes a few ms.
+        setHighlighted(true)
         if firesOnTouchDown {
             touchDownFired = true
             onTap?()
         }
-        setHighlighted(true)
         if onLongPress != nil || !longPressOptions.isEmpty {
             longPressTimer = Timer.scheduledTimer(withTimeInterval: 0.38, repeats: false) { [weak self] _ in
                 guard let self, !self.alternateFired, !self.dragging else { return }
@@ -301,20 +327,30 @@ final class KeyButton: UIControl {
         }
         lastPoint = point
         if onDragChanged != nil {
-            let translation = CGPoint(x: point.x - startPoint.x, y: point.y - startPoint.y)
+            var translation = CGPoint(x: point.x - startPoint.x, y: point.y - startPoint.y)
             if !dragging {
                 // A mostly-upward swipe on a key with an alternate keeps
                 // firing the alternate; other directions slide the cursor.
                 let upwardAlternate = onAlternate != nil
                     && translation.y < -10
                     && abs(translation.y) > abs(translation.x) * 1.5
-                // Distance-based detection, no hold wait: a clear slide
-                // (>18pt) starts cursor control immediately; after the
-                // short hold gate, even 6pt counts for fine adjustment.
-                let threshold: CGFloat = dragArmed ? 10 : 34
+                // Distance-based detection: a clear slide starts
+                // cursor control; after the short hold gate, even
+                // 10pt counts for fine adjustment. Unarmed, require
+                // 44pt (more than a key width) and 80ms: fast
+                // rollover typing slides the finger toward the next
+                // key before lifting, and at 34pt that slide was
+                // misread as cursor drag and undid the letter
+                // (occasional dropped letters).
+                let threshold: CGFloat = dragArmed ? 10 : 44
                 if !upwardAlternate,
+                   dragArmed || touch.timestamp - touchBeganAt >= 0.08,
                    hypot(translation.x, translation.y) > threshold {
                     dragging = true
+                    // Anchor at the crossing point so the cursor does
+                    // not jump by the threshold distance at once.
+                    startPoint = point
+                    translation = .zero
                     longPressTimer?.invalidate()
                     hidePopup()
                     if touchDownFired {
@@ -344,7 +380,16 @@ final class KeyButton: UIControl {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let activeTouch, touches.contains(activeTouch) else { return }
+        var primary: UITouch?
+        for touch in touches {
+            if let fired = extraTouches.removeValue(
+                forKey: ObjectIdentifier(touch)) {
+                if fired { onTouchUp?() }
+            } else if touch === activeTouch {
+                primary = touch
+            }
+        }
+        guard let activeTouch = primary else { return }
         self.activeTouch = nil
         longPressTimer?.invalidate()
         setHighlighted(false)
@@ -370,7 +415,16 @@ final class KeyButton: UIControl {
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let activeTouch, touches.contains(activeTouch) else { return }
+        var primaryEnded = false
+        for touch in touches {
+            if let fired = extraTouches.removeValue(
+                forKey: ObjectIdentifier(touch)) {
+                if fired { onTouchUp?() }
+            } else if touch === activeTouch {
+                primaryEnded = true
+            }
+        }
+        guard primaryEnded else { return }
         self.activeTouch = nil
         longPressTimer?.invalidate()
         dragArmed = false
