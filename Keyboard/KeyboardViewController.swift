@@ -45,6 +45,23 @@ private final class ExpandButton: UIButton {
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {}
 }
 
+/// Deterministic expand touch zone: a transparent overlay pinned to
+/// the top bar's right edge (96pt wide, full height), independent of
+/// the candidate strip's constraints and sitting above it in
+/// hit-test order. The chevron button underneath is display-only.
+/// Any touch-down inside the overlay bounds toggles expansion --
+/// the whole block, not just the 15pt chevron. Hidden whenever
+/// candidates <= 6 so it never intercepts strip touches then.
+private final class ExpandTouchOverlay: UIView {
+    var onTouchDown: (() -> Void)?
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        onTouchDown?()
+    }
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {}
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {}
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {}
+}
+
 final class KeyboardViewController: UIInputViewController {
     private enum Panel { case letters, numbers, symbols, emoji, clipboard, settings }
     private enum DeletedUnit {
@@ -96,6 +113,7 @@ final class KeyboardViewController: UIInputViewController {
     private var expandSignature = ""
     private var markedTextActive = false
     private var pendingTouchDownCount = 0
+    private var candidateRefreshScheduled = false
     private var heightConstraint: NSLayoutConstraint?
     private var maxHeightConstraint: NSLayoutConstraint?
     private var contentTopConstraint: NSLayoutConstraint?
@@ -120,6 +138,7 @@ final class KeyboardViewController: UIInputViewController {
     private var emojiReturnPanel: Panel = .letters
     private let candidateScroll = UIScrollView()
     private let expandButton = ExpandButton(type: .system)
+    private let expandTouchOverlay = ExpandTouchOverlay()
     private let clearAssocButton = UIButton(type: .system)
     private let expandOverlay = UIView()
     private let expandScroll = UIScrollView()
@@ -216,6 +235,10 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        // A touch lost across hide/panel switch must not leave the
+        // count stuck > 0, which would freeze marked text forever
+        // and read as dropped letters.
+        pendingTouchDownCount = 0
         applyLeavesSetting()
         hapticGenerator.prepare()
         ClipboardStore.shared.captureIfChanged(hasFullAccess: hasFullAccess)
@@ -348,20 +371,11 @@ final class KeyboardViewController: UIInputViewController {
         expandButton.tintColor = .secondaryLabel
         expandButton.contentHorizontalAlignment = .center
         expandButton.contentEdgeInsets = .zero
-        // Whole-zone touch handling (see ExpandButton): any touch
-        // down inside the 96pt x full-height bounds expands, not
-        // just a tap on the 15pt chevron. No leftward extension --
-        // that overlapped candidateScroll and lost touches to it.
-        // Gap pan's shouldReceive excludes the top bar, so no
-        // gesture competes for touches here.
-        expandButton.onTouchDown = { [weak self] in
-            guard let self else { return }
-            self.feedback()
-            self.candidateExpanded.toggle()
-            self.expandFilterConsumed = 0
-            self.refreshTopBar()
-        }
-        expandButton.isExclusiveTouch = true
+        // Chevron is display-only (15pt, unchanged): touch handling
+        // lives on expandTouchOverlay below, a transparent block
+        // pinned to the top bar itself, so the tappable area cannot
+        // shrink with the strip's constraint state.
+        expandButton.isUserInteractionEnabled = false
         let clearConfig = UIImage.SymbolConfiguration(pointSize: 12, weight: .regular)
         clearAssocButton.setImage(
             UIImage(systemName: "xmark.circle.fill", withConfiguration: clearConfig),
@@ -413,6 +427,34 @@ final class KeyboardViewController: UIInputViewController {
             clearAssocButton.trailingAnchor.constraint(
                 equalTo: candidateContainer.trailingAnchor),
             clearAssocButton.widthAnchor.constraint(equalToConstant: 48)
+        ])
+
+        // Transparent expand touch overlay: right 96pt of the top
+        // bar, full height, above the candidate strip. Its frame
+        // depends only on topBar, never on strip trailing
+        // constraints. Starts hidden; refreshExpandOverlay shows it
+        // only when candidates > 6.
+        expandTouchOverlay.backgroundColor = .clear
+        expandTouchOverlay.isHidden = true
+        expandTouchOverlay.isExclusiveTouch = true
+        expandTouchOverlay.translatesAutoresizingMaskIntoConstraints = false
+        expandTouchOverlay.onTouchDown = { [weak self] in
+            guard let self, !self.buffer.isEmpty,
+                  self.candidates.count > 6 else { return }
+            self.feedback()
+            self.candidateExpanded.toggle()
+            self.expandFilterConsumed = 0
+            self.refreshTopBar()
+        }
+        topBar.addSubview(expandTouchOverlay)
+        NSLayoutConstraint.activate([
+            expandTouchOverlay.topAnchor.constraint(
+                equalTo: topBar.topAnchor),
+            expandTouchOverlay.bottomAnchor.constraint(
+                equalTo: topBar.bottomAnchor),
+            expandTouchOverlay.trailingAnchor.constraint(
+                equalTo: topBar.trailingAnchor),
+            expandTouchOverlay.widthAnchor.constraint(equalToConstant: 96)
         ])
 
         // WeChat number-pad punctuation bar: replaces the toolbar
@@ -621,11 +663,16 @@ final class KeyboardViewController: UIInputViewController {
         let expandHidden = buffer.isEmpty || candidates.count <= 6
         if expandButton.isHidden != expandHidden {
             expandButton.isHidden = expandHidden
-            if !expandHidden {
-                // Keep the whole expand zone in front of the strip
-                // and clear button in hit-test order.
-                candidateContainer.bringSubviewToFront(expandButton)
-            }
+        }
+        // Touch overlay mirrors chevron visibility: candidates <= 6
+        // (or no composition) means hidden, so it intercepts
+        // nothing; when shown it is brought to the very front of
+        // the top bar, above strip/toolbar/punctuation bar.
+        if expandTouchOverlay.isHidden != expandHidden {
+            expandTouchOverlay.isHidden = expandHidden
+        }
+        if !expandHidden, topBar.subviews.last !== expandTouchOverlay {
+            topBar.bringSubviewToFront(expandTouchOverlay)
         }
         let clearHidden = !(buffer.isEmpty && calcCandidates.isEmpty
                             && (!assocSuggestions.isEmpty
@@ -2067,7 +2114,7 @@ final class KeyboardViewController: UIInputViewController {
             if buffer.isEmpty { resetComposingPicks() }
             if buffer.count < 24 {
                 buffer += letter.lowercased()
-                refreshCandidates()
+                scheduleCandidateRefresh()
             }
         } else {
             commitBuffer()
@@ -2119,6 +2166,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func spaceTapped() {
+        flushCandidateRefresh()
         feedback()
         if buffer.isEmpty, let first = assocSuggestions.first {
             // Space commits the first association word; a literal space
@@ -2153,6 +2201,7 @@ final class KeyboardViewController: UIInputViewController {
     /// Tap is send: commit the best candidate, then return. In a
     /// send/search field the host treats the return as send.
     private func returnTapped() {
+        flushCandidateRefresh()
         if !buffer.isEmpty {
             // Return while composing commits the raw letters (nihk).
             insertRawLetters()
@@ -2178,7 +2227,29 @@ final class KeyboardViewController: UIInputViewController {
         refreshTopBar()
     }
 
+    /// Candidate computation + strip rebuild used to run
+    /// synchronously inside touchesBegan, so every key-down paid
+    /// engine + layout before the next touch could be processed
+    /// (不跟手, occasional dropped-feeling letters at speed).
+    /// The letter itself lands in buffer immediately; computation
+    /// coalesces to the next runloop turn, before the next touch
+    /// event is dispatched. Space/return/commit flush first.
+    private func scheduleCandidateRefresh() {
+        guard !candidateRefreshScheduled else { return }
+        candidateRefreshScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.candidateRefreshScheduled else { return }
+            self.candidateRefreshScheduled = false
+            self.refreshCandidates()
+        }
+    }
+
+    private func flushCandidateRefresh() {
+        if candidateRefreshScheduled { refreshCandidates() }
+    }
+
     private func refreshCandidates() {
+        candidateRefreshScheduled = false
         candidates = Engine.shared.candidates(for: buffer)
         updateMarkedText()
         refreshTopBar()
@@ -2417,6 +2488,7 @@ final class KeyboardViewController: UIInputViewController {
 
     /// Commit any composing buffer (best candidate, or raw letters).
     private func commitBuffer(clearCalc: Bool = true) {
+        flushCandidateRefresh()
         if clearCalc { calcBuffer = "" }
         while !buffer.isEmpty {
             if let first = candidates.first {
