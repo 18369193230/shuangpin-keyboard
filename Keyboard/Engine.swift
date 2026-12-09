@@ -67,12 +67,7 @@ final class Engine {
     private var userPhrases: [String: [String: Int]] = [:]
     private let userCountsURL: URL
     private let userPhrasesURL: URL
-    /// The keyboard's own Documents/dicts.
     private let dictsURL: URL
-    private var openedDictionaryStamp: String?
-    private var indexBuildAttempted = Set<String>()
-    private static let indexQueue =
-        DispatchQueue(label: "shuangpin.dict-index", qos: .utility)
 
     static let catalogURL = URL(string: "https://jtcdm.xyz/shuangpin/manifest.json")!
 
@@ -111,18 +106,9 @@ final class Engine {
         dictsURL.appendingPathComponent("\(id).db")
     }
 
-    private static var importedVersions: [String: String]? {
-        UserDefaults.standard.dictionary(forKey: "dict_versions") as? [String: String]
-    }
-
-    private static func setImportedVersion(_ version: String, for id: String) {
-        var versions = importedVersions ?? [:]
-        versions[id] = version
-        UserDefaults.standard.set(versions, forKey: "dict_versions")
-    }
-
     func importedVersion(id: String) -> String? {
-        let versions = Self.importedVersions
+        let versions = UserDefaults.standard
+            .dictionary(forKey: "dict_versions") as? [String: String]
         guard FileManager.default.fileExists(atPath: dictionaryURL(id: id).path)
         else { return nil }
         return versions?[id]
@@ -132,46 +118,15 @@ final class Engine {
     /// their recorded version alone counts as imported.
     func importedVersion(_ dictionary: CloudDictionary) -> String? {
         if dictionary.isAddon {
-            let versions = Self.importedVersions
+            let versions = UserDefaults.standard
+                .dictionary(forKey: "dict_versions") as? [String: String]
             return versions?[dictionary.id]
         }
         return importedVersion(id: dictionary.id)
     }
 
-    /// Open read-only on the calling (main) thread: cheap. Missing
-    /// indexes are built once on a background queue (never on the
-    /// main thread: CREATE INDEX on a large table took seconds and a
-    /// lot of memory inside the keyboard extension), then reopened.
     @discardableResult
     private func openDictionary(id: String) -> Bool {
-        closeDatabase()
-        let path = dictionaryURL(id: id).path
-        guard FileManager.default.fileExists(atPath: path) else { return false }
-        var handle: OpaquePointer?
-        guard sqlite3_open_v2(path, &handle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
-              let handle else {
-            if let handle { sqlite3_close(handle) }
-            return false
-        }
-        db = handle
-        openedDictionaryStamp = Self.stamp(id: id, path: path)
-        UserDefaults.standard.set(id, forKey: "active_dict_id")
-        if !Self.hasWordIndexes(handle), !indexBuildAttempted.contains(path) {
-            indexBuildAttempted.insert(path)
-            Self.indexQueue.async { [weak self] in
-                Self.ensureWordIndex(atPath: path)
-                DispatchQueue.main.async {
-                    guard let self, self.activeDictionaryID == id else { return }
-                    self.openDictionary(id: id)
-                }
-            }
-        }
-        return true
-    }
-
-    /// Finalize every cached statement before closing: sqlite3_close
-    /// with live statements returns SQLITE_BUSY and leaks the handle.
-    private func closeDatabase() {
         for stmt in stmtCache.values { sqlite3_finalize(stmt) }
         stmtCache.removeAll()
         candidateCache.removeAll()
@@ -180,37 +135,13 @@ final class Engine {
         pairWordCache.removeAll()
         if let db { sqlite3_close(db) }
         db = nil
-        openedDictionaryStamp = nil
-    }
-
-    private static func stamp(id: String, path: String) -> String {
-        let attributes = try? FileManager.default.attributesOfItem(atPath: path)
-        let modified = (attributes?[.modificationDate] as? Date)?
-            .timeIntervalSince1970 ?? 0
-        let size = (attributes?[.size] as? NSNumber)?.intValue ?? 0
-        return "\(id)|\(path)|\(modified)|\(size)"
-    }
-
-    /// The container app may have imported or updated the dictionary
-    /// in the shared container; pick that up when the keyboard appears.
-    func reloadIfDictionaryChanged() {
-        guard let id = activeDictionaryID else { return }
         let path = dictionaryURL(id: id).path
-        guard FileManager.default.fileExists(atPath: path) else { return }
-        if Self.stamp(id: id, path: path) != openedDictionaryStamp {
-            openDictionary(id: id)
-        }
-    }
-
-    private static func hasWordIndexes(_ handle: OpaquePointer) -> Bool {
-        var stmt: OpaquePointer?
-        defer { sqlite3_finalize(stmt) }
-        guard sqlite3_prepare_v2(handle,
-            "SELECT count(*) FROM sqlite_master WHERE type='index' "
-                + "AND name IN ('idx_word','idx_code_word')",
-            -1, &stmt, nil) == SQLITE_OK,
-              sqlite3_step(stmt) == SQLITE_ROW else { return true }
-        return sqlite3_column_int(stmt, 0) >= 2
+        Self.ensureWordIndex(atPath: path)
+        guard FileManager.default.fileExists(atPath: path),
+              sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK
+        else { return false }
+        UserDefaults.standard.set(id, forKey: "active_dict_id")
+        return true
     }
 
     /// Associations and sentence learning look entries up by word, but
@@ -225,11 +156,6 @@ final class Engine {
         guard sqlite3_open_v2(path, &handle, SQLITE_OPEN_READWRITE, nil)
                 == SQLITE_OK, let handle else { return }
         defer { sqlite3_close(handle) }
-        // Runs off the main thread while the keyboard may be reading:
-        // wait for readers instead of failing, keep memory small.
-        sqlite3_busy_timeout(handle, 5000)
-        sqlite3_exec(handle, "PRAGMA cache_size=-2048", nil, nil, nil)
-        sqlite3_exec(handle, "PRAGMA temp_store=FILE", nil, nil, nil)
         func indexExists(_ name: String) -> Bool {
             var stmt: OpaquePointer?
             var exists = false
@@ -336,19 +262,19 @@ final class Engine {
             do {
                 try FileManager.default.createDirectory(
                     at: self.dictsURL, withIntermediateDirectories: true)
-                let destination = self.dictsURL
-                    .appendingPathComponent("\(dictionary.id).db")
+                let destination = self.dictionaryURL(id: dictionary.id)
                 if FileManager.default.fileExists(atPath: destination.path) {
                     try FileManager.default.removeItem(at: destination)
                 }
                 try FileManager.default.moveItem(at: tempURL, to: destination)
-                // Indexes now, on this background thread.
-                Self.ensureWordIndex(atPath: destination.path)
             } catch {
                 finish(.failure(error))
                 return
             }
-            Self.setImportedVersion(dictionary.version, for: dictionary.id)
+            var versions = UserDefaults.standard
+                .dictionary(forKey: "dict_versions") as? [String: String] ?? [:]
+            versions[dictionary.id] = dictionary.version
+            UserDefaults.standard.set(versions, forKey: "dict_versions")
             DispatchQueue.main.async {
                 let ok = self.openDictionary(id: dictionary.id)
                 completion(ok ? .success(()) : .failure(EngineError.badDictionary))
@@ -397,13 +323,11 @@ final class Engine {
                 finish(.failure(EngineError.badDictionary))
                 return
             }
-            let baseDir = self.dictionaryURL(id: baseID)
-                .deletingLastPathComponent()
-            let workURL = baseDir
+            let workURL = self.dictsURL
                 .appendingPathComponent("\(baseID).merging.db")
             do {
                 try FileManager.default.createDirectory(
-                    at: baseDir, withIntermediateDirectories: true)
+                    at: self.dictsURL, withIntermediateDirectories: true)
                 if FileManager.default.fileExists(atPath: workURL.path) {
                     try FileManager.default.removeItem(at: workURL)
                 }
@@ -419,11 +343,14 @@ final class Engine {
                 finish(.failure(EngineError.badDictionary))
                 return
             }
-            Self.ensureWordIndex(atPath: workURL.path)
             DispatchQueue.main.async {
                 do {
                     let destination = self.dictionaryURL(id: baseID)
-                    self.closeDatabase()
+                    for stmt in self.stmtCache.values { sqlite3_finalize(stmt) }
+                    self.stmtCache.removeAll()
+                    self.candidateCache.removeAll()
+                    if let db = self.db { sqlite3_close(db) }
+                    self.db = nil
                     if FileManager.default.fileExists(atPath: destination.path) {
                         try FileManager.default.removeItem(at: destination)
                     }
@@ -433,7 +360,10 @@ final class Engine {
                     finish(.failure(error))
                     return
                 }
-                Self.setImportedVersion(dictionary.version, for: dictionary.id)
+                var versions = UserDefaults.standard
+                    .dictionary(forKey: "dict_versions") as? [String: String] ?? [:]
+                versions[dictionary.id] = dictionary.version
+                UserDefaults.standard.set(versions, forKey: "dict_versions")
                 let ok = self.openDictionary(id: baseID)
                 finish(ok ? .success(()) : .failure(EngineError.badDictionary))
             }
@@ -448,11 +378,10 @@ final class Engine {
         let finish: (Result<Void, Error>) -> Void = { result in
             DispatchQueue.main.async { completion(result) }
         }
-        let baseDir = dictionaryURL(id: dictionary.id).deletingLastPathComponent()
-        let workURL = baseDir.appendingPathComponent("\(dictionary.id).patching.db")
+        let workURL = dictsURL.appendingPathComponent("\(dictionary.id).patching.db")
         do {
             try FileManager.default.createDirectory(
-                at: baseDir, withIntermediateDirectories: true)
+                at: dictsURL, withIntermediateDirectories: true)
             if FileManager.default.fileExists(atPath: workURL.path) {
                 try FileManager.default.removeItem(at: workURL)
             }
@@ -468,23 +397,23 @@ final class Engine {
                     finish(.failure(EngineError.badDictionary))
                     return
                 }
-                Self.ensureWordIndex(atPath: workURL.path)
-                // Swap on the main thread: the database handle and the
-                // statement cache are main-thread state.
-                DispatchQueue.main.async {
-                    let destination = self.dictionaryURL(id: dictionary.id)
-                    self.closeDatabase()
-                    do {
-                        if FileManager.default.fileExists(atPath: destination.path) {
-                            try FileManager.default.removeItem(at: destination)
-                        }
-                        try FileManager.default.moveItem(at: workURL, to: destination)
-                    } catch {
-                        _ = self.openDictionary(id: dictionary.id)
-                        completion(.failure(error))
-                        return
+                do {
+                    let destination = dictionaryURL(id: dictionary.id)
+                    if let db { sqlite3_close(db) }
+                    self.db = nil
+                    if FileManager.default.fileExists(atPath: destination.path) {
+                        try FileManager.default.removeItem(at: destination)
                     }
-                    Self.setImportedVersion(dictionary.version, for: dictionary.id)
+                    try FileManager.default.moveItem(at: workURL, to: destination)
+                } catch {
+                    finish(.failure(error))
+                    return
+                }
+                var versions = UserDefaults.standard
+                    .dictionary(forKey: "dict_versions") as? [String: String] ?? [:]
+                versions[dictionary.id] = dictionary.version
+                UserDefaults.standard.set(versions, forKey: "dict_versions")
+                DispatchQueue.main.async {
                     let ok = self.openDictionary(id: dictionary.id)
                     completion(ok ? .success(()) : .failure(EngineError.badDictionary))
                 }
@@ -681,9 +610,6 @@ final class Engine {
                                 singleCharacterOnly: Bool = false) -> [(String, Int)] {
         // Range scan on the code index: [code, code + "{") covers all completions.
         guard let db else { return [] }
-        if singleCharacterOnly, code.count == 1 {
-            return singleCharacterPrefix(code, limit: limit)
-        }
         // The single-character variant filters in SQL, not after LIMIT:
         // high-scored multi-character addon words (aiye 爱液) would
         // otherwise fill the whole page and leave nothing to show.
@@ -723,84 +649,6 @@ final class Engine {
             }
         }
         return rows
-    }
-
-    /// A lone letter: single characters of its 26 two-letter syllable
-    /// codes. An IN list hits the code index for just those codes
-    /// instead of range-scanning and sorting every entry starting
-    /// with the letter on the first keystroke.
-    private func singleCharacterPrefix(_ letter: String, limit: Int) -> [(String, Int)] {
-        guard let db else { return [] }
-        let seconds = "abcdefghijklmnopqrstuvwxyz".map { String($0) }
-        let placeholders = Array(repeating: "?", count: seconds.count)
-            .joined(separator: ",")
-        let sql = "SELECT word, score FROM entries WHERE code IN ("
-            + placeholders + ") AND length(word) = 1 ORDER BY score DESC LIMIT ?"
-        let stmt: OpaquePointer?
-        if let cached = stmtCache[sql] {
-            stmt = cached
-            sqlite3_reset(stmt)
-            sqlite3_clear_bindings(stmt)
-        } else {
-            var prepared: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &prepared, nil) == SQLITE_OK
-            else { return [] }
-            stmt = prepared
-            stmtCache[sql] = prepared
-        }
-        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-        for (index, second) in seconds.enumerated() {
-            sqlite3_bind_text(stmt, Int32(index + 1), letter + second, -1, transient)
-        }
-        sqlite3_bind_int(stmt, Int32(seconds.count + 1), Int32(limit))
-        var rows: [(String, Int)] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            if let cText = sqlite3_column_text(stmt, 0) {
-                rows.append((String(cString: cText), Int(sqlite3_column_int(stmt, 1))))
-            }
-        }
-        sqlite3_reset(stmt)
-        return rows
-    }
-
-    /// Beam pair checks in batches: one IN query per 64 unknown words
-    /// instead of one SQL round trip per pair.
-    private func prefetchDictionaryWords(_ words: Set<String>) {
-        guard let db, !words.isEmpty else { return }
-        let batch = 64
-        let sql = "SELECT word FROM entries WHERE word IN ("
-            + Array(repeating: "?", count: batch).joined(separator: ",") + ")"
-        let stmt: OpaquePointer?
-        if let cached = stmtCache[sql] {
-            stmt = cached
-        } else {
-            var prepared: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &prepared, nil) == SQLITE_OK
-            else { return }
-            stmt = prepared
-            stmtCache[sql] = prepared
-        }
-        if pairWordCache.count + words.count > 4000 { pairWordCache.removeAll() }
-        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-        let list = Array(words)
-        var start = 0
-        while start < list.count {
-            let chunk = Array(list[start..<min(start + batch, list.count)])
-            sqlite3_reset(stmt)
-            sqlite3_clear_bindings(stmt)
-            for slot in 0..<batch {
-                let word = chunk[slot < chunk.count ? slot : 0]
-                sqlite3_bind_text(stmt, Int32(slot + 1), word, -1, transient)
-            }
-            for word in chunk { pairWordCache[word] = false }
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                if let cText = sqlite3_column_text(stmt, 0) {
-                    pairWordCache[String(cString: cText)] = true
-                }
-            }
-            start += batch
-        }
-        sqlite3_reset(stmt)
     }
 
     // MARK: - Candidates
@@ -1076,9 +924,6 @@ final class Engine {
             repeating: [], count: syllables + 1)
         dp[0] = [(0, "", "")]
         let chars = Array(buffer)
-        // Long buffers: narrower beam keeps per-keystroke work bounded
-        // (short codes, where ranking cases live, keep the full 40).
-        let beamWidth = syllables > 6 ? 24 : 40
         // Pair-bonus memo for this call: dozens of beam paths share
         // the same last word, so the same pair was re-checked (and
         // re-concatenated) for every path.
@@ -1093,16 +938,6 @@ final class Engine {
                 rowsByLength[length] = exact(code, limit: 8)
                     .map { ($0.0, $0.1 + userBoost($0.0) - 8500) }
             }
-            var unknownPairs = Set<String>()
-            for current in dp[i] where !current.2.isEmpty {
-                for length in 1...4 where i + length <= syllables {
-                    for row in rowsByLength[length] ?? [] {
-                        let word = current.2 + row.0
-                        if pairWordCache[word] == nil { unknownPairs.insert(word) }
-                    }
-                }
-            }
-            prefetchDictionaryWords(unknownPairs)
             for current in dp[i] {
                 for length in 1...4 {
                     let j = i + length
@@ -1137,7 +972,7 @@ final class Engine {
             }
             if i + 1 <= syllables {
                 dp[i + 1] = Array(dp[i + 1]
-                    .sorted { $0.0 > $1.0 }.prefix(beamWidth))
+                    .sorted { $0.0 > $1.0 }.prefix(40))
             }
         }
         var seen = Set<String>()
@@ -1169,20 +1004,24 @@ final class Engine {
 
     func learnBigram(previous: String, next: String) {
         guard !previous.isEmpty, !next.isEmpty, previous != next else { return }
-        // Mutate in place: copying the whole table (var all = bigrams)
-        // on every commit forced a full copy-on-write duplicate.
-        bigrams[previous, default: [:]][next, default: 0] += 1
-        // Prune with hysteresis (48 -> 32, 2200 -> 1800).
-        if let row = bigrams[previous], row.count > 48 {
-            bigrams[previous] = Dictionary(uniqueKeysWithValues:
-                row.sorted { $0.value > $1.value }.prefix(32)
-                    .map { ($0.key, $0.value) })
+        var all = bigrams
+        var row = all[previous] ?? [:]
+        row[next, default: 0] += 1
+        // Prune with hysteresis (48 -> 32, 2200 -> 1800): pruning
+        // exactly at the cap re-sorted the whole table on every
+        // commit once it filled up, which read as "gets laggier the
+        // longer I type".
+        if row.count > 48 {
+            row = Dictionary(uniqueKeysWithValues:
+                row.sorted { $0.value > $1.value }.prefix(32).map { ($0.key, $0.value) })
         }
-        if bigrams.count > 2200 {
-            bigrams = Dictionary(uniqueKeysWithValues:
-                bigrams.sorted { ($0.value.values.max() ?? 0) > ($1.value.values.max() ?? 0) }
+        all[previous] = row
+        if all.count > 2200 {
+            all = Dictionary(uniqueKeysWithValues:
+                all.sorted { ($0.value.values.max() ?? 0) > ($1.value.values.max() ?? 0) }
                     .prefix(1800).map { ($0.key, $0.value) })
         }
+        bigrams = all
         schedulePersist()
     }
 

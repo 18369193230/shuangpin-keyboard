@@ -3,46 +3,20 @@ name: Build unsigned IPA
 on:
   workflow_dispatch:
 
-concurrency:
-  group: build-ipa-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   build:
-    # Pinned image + Xcode: the code uses iOS 26 SDK APIs (UIGlassEffect),
-    # so an unpinned macos-latest / default Xcode could silently break builds.
-    runs-on: macos-26
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Select Xcode
-        uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: '26.6'
-
-      - name: Show toolchain
-        run: |
-          xcodebuild -version
-          xcodebuild -showsdks | grep -i iphoneos
-
       - name: Install XcodeGen
-        run: brew install xcodegen || brew upgrade xcodegen
+        run: brew install xcodegen
 
       - name: Generate project
         run: xcodegen generate
 
-      - name: Read version from project.yml
-        id: version
-        run: |
-          VERSION=$(awk '/MARKETING_VERSION:/ {print $2; exit}' project.yml)
-          BUILD=$(awk '/CURRENT_PROJECT_VERSION:/ {print $2; exit}' project.yml)
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
-          echo "Building $VERSION ($BUILD)"
-
       - name: Build unsigned
         run: |
-          set -o pipefail
           xcodebuild \
             -project Shuangpin.xcodeproj \
             -scheme Shuangpin \
@@ -57,13 +31,11 @@ jobs:
         run: |
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/Shuangpin.app Payload/
-          test -d Payload/Shuangpin.app/PlugIns/ShuangpinKeyboard.appex
-          IPA="Shuangpin-${{ steps.version.outputs.version }}.ipa"
-          zip -qry "$IPA" Payload
-          ls -la "$IPA"
-          unzip -l "$IPA" | tail -5
+          zip -qry Shuangpin.ipa Payload
+          ls -la Shuangpin.ipa
+          unzip -l Shuangpin.ipa
 
       - uses: actions/upload-artifact@v4
         with:
           name: Shuangpin-ipa
-          path: Shuangpin-*.ipa
+          path: Shuangpin.ipa

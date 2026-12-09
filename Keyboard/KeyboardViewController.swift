@@ -84,21 +84,25 @@ private final class CandidateButton: UIButton {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
-/// The single touch target of the expand-candidates zone (right
-/// 56pt of the top bar, full bar height). TopBarView.hitTest routes
-/// every touch inside that rect here, so z-order, the candidate
-/// strip, the chevron image and constraint state cannot steal it.
-/// Fires on touch-down and consumes the touch (no super calls).
-private final class ExpandZoneView: UIView {
+/// Expand-candidates zone: the chevron image is small (15pt), but
+/// the whole 96pt x full-top-bar-height area around it must be
+/// tappable. Do NOT rely on UIButton's .touchDown action plus a
+/// point(inside:) extension for this: on device only taps landing
+/// on the chevron itself expanded, and the 48pt leftward hit-test
+/// extension overlapped candidateScroll, which won those touches.
+/// Instead the zone handles touches explicitly: hit testing is
+/// exactly its bounds (no leftward extension) and touchesBegan
+/// fires the handler for any touch inside those bounds, so the
+/// entire area -- not just the chevron image -- expands.
+private final class ExpandButton: UIButton {
     var onTouchDown: (() -> Void)?
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        backgroundColor = .clear
-        isExclusiveTouch = false
-        isMultipleTouchEnabled = true
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        bounds.contains(point)
     }
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        // Fire once per touch-down anywhere in the zone; do not call
+        // super, so UIButton's own tracking/highlight cannot swallow
+        // or narrow the touch to the image.
         onTouchDown?()
     }
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {}
@@ -106,24 +110,25 @@ private final class ExpandZoneView: UIView {
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {}
 }
 
-/// Top bar that routes any touch inside the visible expand rect to
-/// the zone view BEFORE normal subview hit-testing. The rect comes
-/// from the bar's own bounds, never from the zone's frame (which is
-/// .zero until Auto Layout runs, e.g. right after a panel switch).
-private final class TopBarView: UIView {
-    static let expandZoneWidth: CGFloat = 56
-    weak var expandZone: ExpandZoneView?
-    var expandZoneRect: CGRect {
-        CGRect(x: bounds.maxX - Self.expandZoneWidth, y: bounds.minY,
-               width: Self.expandZoneWidth, height: bounds.height)
+/// Expand zone marker: transparent 56x46 block at the keyboard's
+/// top-right (WeChat width, user-set). It no longer handles touches
+/// itself: relying on this view winning hit-testing kept failing on
+/// device (any covering view / stale layering stole the tap, only
+/// the chevron itself seemed tappable). Instead a gesture
+/// recognizer on the ROOT view fires for any touch-down inside
+/// this frame (delegate filters by rect + visibility), so hit-test
+/// order cannot defeat the zone. Hidden whenever candidates <= 6.
+private final class ExpandTouchOverlay: UIView {}
+
+/// Fires on touch-down, not touch-up: expand must feel instant.
+private final class TouchDownGestureRecognizer: UIGestureRecognizer {
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        state = .recognized
     }
-    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        if !isHidden, alpha > 0.01, isUserInteractionEnabled,
-           let zone = expandZone, !zone.isHidden,
-           expandZoneRect.contains(point) {
-            return zone
-        }
-        return super.hitTest(point, with: event)
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {}
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {}
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        state = .cancelled
     }
 }
 
@@ -159,6 +164,9 @@ final class KeyboardViewController: UIInputViewController {
     private var llmMarkedWords: Set<String> = []
     private var llmTask: Task<Void, Never>?
     private var sentenceTask: Task<Void, Never>?
+    private var expandDragDistance: CGFloat = 0
+    private var expandPan: UIPanGestureRecognizer?
+    private var expandTapRecognizer: TouchDownGestureRecognizer?
     private var llmGeneration = 0
     private var llmCache: [String: [String]] = [:]
     private var llmSentenceCache: [String: String] = [:]
@@ -175,7 +183,6 @@ final class KeyboardViewController: UIInputViewController {
     private var expandFilterConsumed = 0  // 0 = all
     private var expandSignature = ""
     private var markedTextActive = false
-    private var lastProxyEditAt: CFTimeInterval = 0
     private var pendingTouchDownCount = 0
     private var candidateRefreshScheduled = false
     private var heightConstraint: NSLayoutConstraint?
@@ -195,14 +202,14 @@ final class KeyboardViewController: UIInputViewController {
             ? 0.75 : defaults.double(forKey: "haptic_intensity")
     }()
 
-    private let topBar = TopBarView()
-    private let expandZone = ExpandZoneView()
+    private let topBar = UIView()
     private let toolbarStack = UIStackView()
     private let candidateContainer = UIView()
     private let numberPunctuationStack = UIStackView()
     private var emojiReturnPanel: Panel = .letters
     private let candidateScroll = UIScrollView()
-    private let expandButton = UIButton(type: .system)
+    private let expandButton = ExpandButton(type: .system)
+    private let expandTouchOverlay = ExpandTouchOverlay()
     private let clearAssocButton = UIButton(type: .system)
     private let expandOverlay = UIView()
     private let expandScroll = UIScrollView()
@@ -262,18 +269,17 @@ final class KeyboardViewController: UIInputViewController {
         super.viewDidLoad()
         view.backgroundColor = .clear
         view.isMultipleTouchEnabled = true
-        let clamped = targetKeyboardHeight()
+        let savedHeight = UserDefaults.standard.double(forKey: "kb_height")
+        let clamped = savedHeight > 0 ? min(max(savedHeight, 260), 360) : 302
         let height = view.heightAnchor.constraint(equalToConstant: clamped)
         heightConstraint = height
         height.priority = UILayoutPriority(999)
         height.isActive = true
-        // Cap: panels' intrinsic heights must never stretch the keyboard
-        // past the chosen height. 999, not required: during rotation the
-        // system's own height constraint may briefly disagree, and a
-        // required cap would then log/break a constraint conflict.
+        // Hard cap: panels' intrinsic heights must never stretch the
+        // keyboard past the user's chosen height.
         let cap = view.heightAnchor.constraint(
             lessThanOrEqualToConstant: clamped)
-        cap.priority = UILayoutPriority(999)
+        cap.priority = .required
         cap.isActive = true
         maxHeightConstraint = cap
         leavesView.translatesAutoresizingMaskIntoConstraints = false
@@ -296,53 +302,16 @@ final class KeyboardViewController: UIInputViewController {
         setupOverlays()
         showPanel(.letters)
         refreshTopBar()
-        if #available(iOS 17.0, *) {
-            _ = registerForTraitChanges(
-                [UITraitUserInterfaceStyle.self, UITraitVerticalSizeClass.self]
-            ) { (controller: KeyboardViewController, previous: UITraitCollection) in
-                controller.handleTraitChange(previous: previous)
-            }
-        }
-    }
-
-    /// User height (260–360, default 302). On a landscape iPhone
-    /// (compact vertical size class) the keyboard is capped at 200pt so
-    /// the host app keeps usable space, like the system keyboard.
-    private func targetKeyboardHeight() -> CGFloat {
-        let saved = UserDefaults.standard.double(forKey: "kb_height")
-        var target = saved > 0 ? min(max(saved, 260), 360) : 302
-        if traitCollection.verticalSizeClass == .compact {
-            target = min(target, 200)
-        }
-        return target
-    }
-
-    private func applyKeyboardHeight() {
-        let target = targetKeyboardHeight()
-        if heightConstraint?.constant != target { heightConstraint?.constant = target }
-        if maxHeightConstraint?.constant != target { maxHeightConstraint?.constant = target }
-    }
-
-    private func handleTraitChange(previous: UITraitCollection?) {
-        if previous?.userInterfaceStyle != traitCollection.userInterfaceStyle {
-            updateSettingsLogo()
-        }
-        if previous?.verticalSizeClass != traitCollection.verticalSizeClass {
-            applyKeyboardHeight()
-        }
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        applyKeyboardHeight()
         // A touch lost across hide/panel switch must not leave the
         // count stuck > 0, which would freeze marked text forever
         // and read as dropped letters.
         pendingTouchDownCount = 0
-        if !buffer.isEmpty || markedTextActive { resetComposition() }
         applyLeavesSetting()
         hapticGenerator.prepare()
-        Engine.shared.reloadIfDictionaryChanged()
         ClipboardStore.shared.captureIfChanged(hasFullAccess: hasFullAccess)
         checkPendingPaste()
         clipboardTimer?.invalidate()
@@ -361,69 +330,23 @@ final class KeyboardViewController: UIInputViewController {
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
         llmCache.removeAll()
-        llmSentenceCache.removeAll()
-        stripWidthCache.removeAll()
         Engine.shared.clearCaches()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
-        // The host commits or drops our marked text when the keyboard
-        // goes away; never carry the buffer into the next session.
-        resetComposition()
         leavesView.stop()
         llmCache.removeAll()
         Engine.shared.flushLearning()
-        ClipboardStore.shared.flush()
+        Engine.shared.clearCaches()
         pendingPaste = nil
         super.viewWillDisappear(animated)
         clipboardTimer?.invalidate()
         clipboardTimer = nil
     }
 
-    /// Every keyboard-originated proxy call goes through here and is
-    /// timestamped, so host callbacks caused by our own edits can be
-    /// told apart from changes the host made on its own.
-    private var proxy: UITextDocumentProxy {
-        lastProxyEditAt = CACurrentMediaTime()
-        return textDocumentProxy
-    }
-
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
-        resetCompositionIfHostChanged()
         updateReturnKeyTitle()
-    }
-
-    override func selectionDidChange(_ textInput: UITextInput?) {
-        super.selectionDidChange(textInput)
-        resetCompositionIfHostChanged()
-    }
-
-    /// The host changed text or selection by itself (message sent
-    /// and field cleared, user tapped elsewhere, field switched):
-    /// our marked text is gone, so drop the composition instead of
-    /// letting the next letters extend a stale buffer.
-    private func resetCompositionIfHostChanged() {
-        guard !buffer.isEmpty || markedTextActive else { return }
-        // Our own insert/setMarkedText calls trigger these callbacks
-        // too; only react when the keyboard has been idle.
-        guard CACurrentMediaTime() - lastProxyEditAt > 0.35,
-              pendingTouchDownCount == 0 else { return }
-        resetComposition()
-    }
-
-    /// Forget the current composition without touching the host text.
-    private func resetComposition() {
-        candidateRefreshScheduled = false
-        sentenceTask?.cancel()
-        buffer = ""
-        markedTextActive = false
-        lastMarkedDisplay = nil
-        candidates = []
-        candidateExpanded = false
-        expandFilterConsumed = 0
-        resetComposingPicks()
-        refreshTopBar()
     }
 
     // MARK: - Top bar
@@ -433,10 +356,8 @@ final class KeyboardViewController: UIInputViewController {
         view.addSubview(topBar)
         NSLayoutConstraint.activate([
             topBar.topAnchor.constraint(equalTo: view.topAnchor),
-            topBar.leadingAnchor.constraint(
-                equalTo: view.safeAreaLayoutGuide.leadingAnchor),
-            topBar.trailingAnchor.constraint(
-                equalTo: view.safeAreaLayoutGuide.trailingAnchor),
+            topBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            topBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             topBar.heightAnchor.constraint(equalToConstant: 46)
         ])
 
@@ -506,7 +427,7 @@ final class KeyboardViewController: UIInputViewController {
         // Manual constraints, no UIStackView: stack distribution
         // against a scroll view's intrinsic size left the strip
         // frame ambiguous. Scroll fills everything left of the
-        // 56pt expand chevron; no blank gap on the right.
+        // 96pt expand button; no blank gap on the right.
         candidateContainer.translatesAutoresizingMaskIntoConstraints = false
         candidateScroll.translatesAutoresizingMaskIntoConstraints = false
         expandButton.translatesAutoresizingMaskIntoConstraints = false
@@ -520,9 +441,11 @@ final class KeyboardViewController: UIInputViewController {
             for: .normal)
         expandButton.tintColor = .secondaryLabel
         expandButton.contentHorizontalAlignment = .center
-        expandButton.setLegacyContentInsets(.zero)
-        // Chevron is display-only (15pt): touches in the right 56pt
-        // of the top bar go to expandZone via TopBarView.hitTest.
+        expandButton.contentEdgeInsets = .zero
+        // Chevron is display-only (15pt, unchanged): touch handling
+        // lives on expandTouchOverlay below, a transparent block
+        // pinned to the top bar itself, so the tappable area cannot
+        // shrink with the strip's constraint state.
         expandButton.isUserInteractionEnabled = false
         let clearConfig = UIImage.SymbolConfiguration(pointSize: 12, weight: .regular)
         clearAssocButton.setImage(
@@ -577,19 +500,41 @@ final class KeyboardViewController: UIInputViewController {
             clearAssocButton.widthAnchor.constraint(equalToConstant: 48)
         ])
 
-        // Real touch target: right 56pt, full 46pt bar height, inside
-        // topBar; TopBarView.hitTest routes touches here first.
-        expandZone.translatesAutoresizingMaskIntoConstraints = false
-        expandZone.isHidden = true
-        expandZone.onTouchDown = { [weak self] in self?.expandZoneTapped() }
-        topBar.addSubview(expandZone)
-        topBar.expandZone = expandZone
+        // Transparent expand zone marker: right 56pt of the top
+        // bar, full height, above the candidate strip. Its frame
+        // depends only on topBar, never on strip trailing
+        // constraints. Starts hidden; refreshExpandOverlay shows it
+        // only when candidates > 6.
+        expandTouchOverlay.backgroundColor = .clear
+        expandTouchOverlay.isHidden = true
+        expandTouchOverlay.isUserInteractionEnabled = true
+        expandTouchOverlay.isExclusiveTouch = false
+        expandTouchOverlay.isMultipleTouchEnabled = true
+        expandTouchOverlay.translatesAutoresizingMaskIntoConstraints = false
+        // Root-view recognizer, delegate-filtered to the expand
+        // rect: receives the touch no matter which subview wins
+        // hit-testing there. cancelsTouchesInView so a candidate
+        // button underneath cannot also commit on touch-up.
+        let expandTap = TouchDownGestureRecognizer(
+            target: self, action: #selector(expandZoneTapped))
+        expandTap.cancelsTouchesInView = true
+        expandTap.delaysTouchesBegan = false
+        expandTap.delaysTouchesEnded = false
+        expandTap.delegate = self
+        expandTapRecognizer = expandTap
+        view.addGestureRecognizer(expandTap)
+        // View-level, not topBar subview: topBar subview order /
+        // hidden state kept defeating this zone on device. Pinned
+        // to the keyboard view's top-right 56x46, brought to front
+        // on every refresh while visible.
+        view.addSubview(expandTouchOverlay)
         NSLayoutConstraint.activate([
-            expandZone.topAnchor.constraint(equalTo: topBar.topAnchor),
-            expandZone.bottomAnchor.constraint(equalTo: topBar.bottomAnchor),
-            expandZone.trailingAnchor.constraint(equalTo: topBar.trailingAnchor),
-            expandZone.widthAnchor.constraint(
-                equalToConstant: TopBarView.expandZoneWidth)
+            expandTouchOverlay.topAnchor.constraint(
+                equalTo: view.topAnchor),
+            expandTouchOverlay.heightAnchor.constraint(equalToConstant: 46),
+            expandTouchOverlay.trailingAnchor.constraint(
+                equalTo: view.trailingAnchor),
+            expandTouchOverlay.widthAnchor.constraint(equalToConstant: 56)
         ])
 
         // WeChat number-pad punctuation bar: replaces the toolbar
@@ -616,7 +561,7 @@ final class KeyboardViewController: UIInputViewController {
                 self.pendingPaste = nil
                 // Insert exactly the tapped mark: the bar has both
                 // quote halves as separate keys, so no pair completion.
-                self.proxy.insertText(mark)
+                self.textDocumentProxy.insertText(mark)
                 self.refreshTopBar()
             }, for: .touchUpInside)
             numberPunctuationStack.addArrangedSubview(button)
@@ -682,13 +627,10 @@ final class KeyboardViewController: UIInputViewController {
         collapse.setImage(UIImage(systemName: "chevron.up"), for: .normal)
         collapse.tintColor = .secondaryLabel
         collapse.translatesAutoresizingMaskIntoConstraints = false
-        // Touch-down, mirroring the expand zone: expand and collapse
-        // feel identical and neither waits for touch-up.
         collapse.addAction(UIAction { [weak self] _ in
-            self?.feedback()
             self?.candidateExpanded = false
             self?.refreshTopBar()
-        }, for: .touchDown)
+        }, for: .touchUpInside)
         expandOverlay.addSubview(collapse)
         NSLayoutConstraint.activate([
             collapse.trailingAnchor.constraint(
@@ -696,7 +638,7 @@ final class KeyboardViewController: UIInputViewController {
             collapse.topAnchor.constraint(
                 equalTo: expandOverlay.topAnchor),
             collapse.widthAnchor.constraint(equalToConstant: 80),
-            collapse.heightAnchor.constraint(equalToConstant: 46)
+            collapse.heightAnchor.constraint(equalToConstant: 42)
         ])
         let expandDelete = UIButton(type: .system)
         expandDelete.setTitle("⌫", for: .normal)
@@ -746,6 +688,7 @@ final class KeyboardViewController: UIInputViewController {
                 equalTo: expandOverlay.bottomAnchor),
             expandSidebar.widthAnchor.constraint(equalToConstant: 64)
         ])
+        expandScroll.delegate = self
         expandScroll.showsVerticalScrollIndicator = true
         expandScroll.canCancelContentTouches = true
         expandScroll.delaysContentTouches = true
@@ -781,18 +724,16 @@ final class KeyboardViewController: UIInputViewController {
 
 
 
-    /// Expand/collapse, from ExpandZoneView (the only touch path).
-    /// Never fails silently: a tap that cannot expand says why.
-    private func expandZoneTapped() {
+    /// Expand/collapse from the root recognizer. The chevron was
+    /// visible when the finger landed, so that tap is intent:
+    /// flush deferred candidates for the grid, but do NOT re-check
+    /// count > 6 afterwards -- the old guard swallowed the tap
+    /// whenever the flush recomputed to <= 6 (stale chevron),
+    /// which read as "expand zone hard to tap".
+    @objc private func expandZoneTapped() {
+        guard !buffer.isEmpty else { return }
         flushCandidateRefresh()
-        guard !buffer.isEmpty else {
-            refreshTopBar()
-            return
-        }
-        guard !candidates.isEmpty else {
-            refreshTopBar()
-            return
-        }
+        guard !buffer.isEmpty, !candidates.isEmpty else { return }
         feedback()
         candidateExpanded.toggle()
         expandFilterConsumed = 0
@@ -815,16 +756,19 @@ final class KeyboardViewController: UIInputViewController {
         if candidateScroll.isUserInteractionEnabled == show {
             candidateScroll.isUserInteractionEnabled = !show
         }
-        // Chevron + zone show whenever something is composing and
-        // there are candidates. (Was candidates.count > 6: the count
-        // flapping 6<->7 per keystroke made the zone vanish under the
-        // finger and read as "the arrow does not respond".)
-        let expandHidden = buffer.isEmpty || candidates.isEmpty
+        let expandHidden = buffer.isEmpty || candidates.count <= 6
         if expandButton.isHidden != expandHidden {
             expandButton.isHidden = expandHidden
         }
-        if expandZone.isHidden != expandHidden {
-            expandZone.isHidden = expandHidden
+        // Touch overlay mirrors chevron visibility: candidates <= 6
+        // (or no composition) means hidden, so it intercepts
+        // nothing; when shown it is brought to the very front of
+        // the top bar, above strip/toolbar/punctuation bar.
+        if expandTouchOverlay.isHidden != expandHidden {
+            expandTouchOverlay.isHidden = expandHidden
+        }
+        if !expandHidden, view.subviews.last !== expandTouchOverlay {
+            view.bringSubviewToFront(expandTouchOverlay)
         }
         let clearHidden = !(buffer.isEmpty && calcCandidates.isEmpty
                             && (!assocSuggestions.isEmpty
@@ -833,11 +777,11 @@ final class KeyboardViewController: UIInputViewController {
             clearAssocButton.isHidden = clearHidden
         }
         // Strip fills all width left of the visible right button
-        // (expand 56pt, or clear 48pt, or the edge when neither).
+        // (expand 96pt, or clear 48pt, or the edge when neither).
         // Deactivate the old trailing constraint BEFORE activating
         // the new one: activating first creates a transient
         // unsatisfiable set and Auto Layout may break the expand
-        // button's 56pt width instead (zone shrank to the chevron,
+        // button's 96pt width instead (zone shrank to the chevron,
         // "first time big, then small"). All required priority --
         // 999 trailing constraints (1.0.35) left the scroll width
         // ambiguous and typing froze.
@@ -880,7 +824,9 @@ final class KeyboardViewController: UIInputViewController {
         if topBar.isHidden != topHidden { topBar.isHidden = topHidden }
         leavesView.setPaused(show)
         // Expanded grid must be frontmost on EVERY refresh, not
-        // only when the signature changes.
+        // only when the signature changes: the expand marker was
+        // brought to front above, and leaving it over the collapse
+        // button made layering depend on refresh history.
         if show { view.bringSubviewToFront(expandOverlay) }
         guard show else { expandSignature = ""; return }
         // Rebuilding the whole grid on every keystroke was a major
@@ -989,8 +935,8 @@ final class KeyboardViewController: UIInputViewController {
                 currentRow = row
             }
             let button = candidateButton(title: candidate.text)
-            button.setLegacyContentInsets(UIEdgeInsets(
-                top: 11, left: 2, bottom: 11, right: 2))
+            button.contentEdgeInsets = UIEdgeInsets(
+                top: 11, left: 2, bottom: 11, right: 2)
             button.titleLabel?.font = font
             // No font shrinking: the cell is wide enough. Only a
             // candidate wider than the whole row may shrink to fit.
@@ -1000,7 +946,8 @@ final class KeyboardViewController: UIInputViewController {
                 button.setTitleColor(UIColor.systemGreen, for: .normal)
             }
             button.addAction(UIAction { [weak self] _ in
-                guard let self else { return }
+                guard let self, self.expandDragDistance < 10
+                else { return }
                 self.feedback()
                 self.selectCandidate(candidate)
             }, for: .touchUpInside)
@@ -1033,15 +980,14 @@ final class KeyboardViewController: UIInputViewController {
                 image.withRenderingMode(.alwaysOriginal), for: .normal)
             settingsButton.imageView?.contentMode = .scaleAspectFill
             settingsButton.clipsToBounds = true
-            settingsButton.setLegacyImageInsets(.zero)
+            settingsButton.imageEdgeInsets = .zero
         }
     }
 
-    // iOS 16 only; iOS 17+ uses registerForTraitChanges (viewDidLoad).
     override func traitCollectionDidChange(_ previous: UITraitCollection?) {
         super.traitCollectionDidChange(previous)
-        if #unavailable(iOS 17.0) {
-            handleTraitChange(previous: previous)
+        if previous?.userInterfaceStyle != traitCollection.userInterfaceStyle {
+            updateSettingsLogo()
         }
     }
 
@@ -1100,6 +1046,8 @@ final class KeyboardViewController: UIInputViewController {
     private func refreshTopBar() {
         if buffer.isEmpty { candidateExpanded = false }
         refreshExpandOverlay()
+        // Expanded grid covers the strip; don't rebuild hidden buttons.
+        if candidateExpanded, !buffer.isEmpty, !candidates.isEmpty { return }
         let composing = !buffer.isEmpty || !calcCandidates.isEmpty
             || !assocSuggestions.isEmpty || pendingPaste != nil
         let toolbarHidden = composing || punctuationBarVisible
@@ -1116,9 +1064,6 @@ final class KeyboardViewController: UIInputViewController {
         if candidateContainer.isHidden != containerHidden {
             candidateContainer.isHidden = containerHidden
         }
-        // Expanded grid covers the strip; keep the bar state above in
-        // sync but don't rebuild the hidden strip buttons.
-        if candidateExpanded, !buffer.isEmpty, !candidates.isEmpty { return }
         if punctuationBarVisible {
             let marks = ["。", "？", "！", "、", "；", "：", "…", "—",
                          "《", "》", "「", "」", "（", "）"]
@@ -1154,7 +1099,7 @@ final class KeyboardViewController: UIInputViewController {
                     guard let self else { return }
                     self.feedback()
                     self.pendingPaste = nil
-                    self.proxy.insertText(paste)
+                    self.textDocumentProxy.insertText(paste)
                     self.refreshTopBar()
                 }
             }
@@ -1405,8 +1350,8 @@ final class KeyboardViewController: UIInputViewController {
         button.addGestureRecognizer(longPress)
         button.titleLabel?.font = Self.stripFont
         button.setTitleColor(.label, for: .normal)
-        button.setLegacyContentInsets(UIEdgeInsets(
-            top: 11, left: 12, bottom: 11, right: 12))
+        button.contentEdgeInsets = UIEdgeInsets(
+            top: 11, left: 12, bottom: 11, right: 12)
         // Never let the stack squeeze buttons to fit the frame:
         // intrinsic widths must overflow into scrollable content.
         button.setContentCompressionResistancePriority(
@@ -1423,15 +1368,25 @@ final class KeyboardViewController: UIInputViewController {
         return button
     }
 
+    @objc private func calcCandidateTapped(_ sender: UIButton) {
+        guard calcCandidates.indices.contains(sender.tag) else { return }
+        feedback()
+        selectCalcCandidate(calcCandidates[sender.tag])
+    }
 
     /// Replace the typed expression in the text field with the candidate.
     private func selectCalcCandidate(_ title: String) {
-        for _ in calcBuffer { proxy.deleteBackward() }
-        proxy.insertText(title)
+        for _ in calcBuffer { textDocumentProxy.deleteBackward() }
+        textDocumentProxy.insertText(title)
         calcBuffer = ""
         refreshTopBar()
     }
 
+    @objc private func candidateTapped(_ sender: UIButton) {
+        guard candidates.indices.contains(sender.tag) else { return }
+        feedback()
+        selectCandidate(candidates[sender.tag])
+    }
 
     // MARK: - Content / panels
 
@@ -1443,10 +1398,8 @@ final class KeyboardViewController: UIInputViewController {
         NSLayoutConstraint.activate([
             contentTopConstraint!,
             contentView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            contentView.leadingAnchor.constraint(
-                equalTo: view.safeAreaLayoutGuide.leadingAnchor),
-            contentView.trailingAnchor.constraint(
-                equalTo: view.safeAreaLayoutGuide.trailingAnchor)
+            contentView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            contentView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
         ])
     }
 
@@ -1461,14 +1414,7 @@ final class KeyboardViewController: UIInputViewController {
         view.addSubview(flashLabel)
     }
 
-    private var flashGeneration = 0
-
     private func flash(_ message: String) {
-        // A newer flash must not be hidden by an older one's completion.
-        flashGeneration += 1
-        let generation = flashGeneration
-        flashLabel.layer.removeAllAnimations()
-        view.bringSubviewToFront(flashLabel)
         flashLabel.text = message
         flashLabel.sizeToFit()
         let width = flashLabel.bounds.width + 28
@@ -1477,8 +1423,7 @@ final class KeyboardViewController: UIInputViewController {
         flashLabel.alpha = 1
         UIView.animate(withDuration: 0.3, delay: 1.1, options: []) {
             self.flashLabel.alpha = 0
-        } completion: { [weak self] _ in
-            guard let self, self.flashGeneration == generation else { return }
+        } completion: { _ in
             self.flashLabel.isHidden = true
         }
     }
@@ -1567,7 +1512,7 @@ final class KeyboardViewController: UIInputViewController {
             self.feedback()
             self.commitBuffer()
             if option.count == 1, option.first!.isLetter {
-                self.proxy.insertText(option)
+                self.textDocumentProxy.insertText(option)
             } else {
                 self.insertPairedSymbol(option)
             }
@@ -1589,9 +1534,9 @@ final class KeyboardViewController: UIInputViewController {
                     self.buffer.removeLast()
                     self.refreshCandidates()
                 }
-            } else if (self.proxy.documentContextBeforeInput ?? "")
+            } else if (self.textDocumentProxy.documentContextBeforeInput ?? "")
                 .lowercased().hasSuffix(letter.lowercased()) {
-                self.proxy.deleteBackward()
+                self.textDocumentProxy.deleteBackward()
             }
         }
         attachCursorDrag(to: key)
@@ -1639,7 +1584,7 @@ final class KeyboardViewController: UIInputViewController {
                 paragraph = before
             }
             guard !paragraph.isEmpty else { return nil }
-            for _ in paragraph { self.proxy.deleteBackward() }
+            for _ in paragraph { self.textDocumentProxy.deleteBackward() }
             return paragraph
         }
         return key
@@ -1827,20 +1772,56 @@ final class KeyboardViewController: UIInputViewController {
 
     private func cursorDragged(_ translation: CGPoint) {
         let dx = translation.x - cursorDragLast.x + cursorDragRemainderX
+        let dy = translation.y - cursorDragLast.y + cursorDragRemainderY
         cursorDragLast = translation
         let stepsX = Int(dx / 14)
         cursorDragRemainderX = dx - CGFloat(stepsX) * 14
         if stepsX != 0 {
             // Clamp to the text actually around the cursor: overshooting
             // the start can wrap the cursor back to the end in some hosts.
-            let before = proxy.documentContextBeforeInput?.count ?? 0
-            let after = proxy.documentContextAfterInput?.count ?? 0
+            let before = textDocumentProxy.documentContextBeforeInput?.count ?? 0
+            let after = textDocumentProxy.documentContextAfterInput?.count ?? 0
             let clamped = min(max(stepsX, -before), after)
             if clamped != 0 {
-                proxy.adjustTextPosition(byCharacterOffset: clamped)
+                textDocumentProxy.adjustTextPosition(byCharacterOffset: clamped)
             }
         }
-        cursorDragRemainderY = 0
+        // Vertical line jumps only on clearly vertical drags, so a
+        // diagonal horizontal slide does not throw the cursor lines away.
+        let stepsY = 0 // vertical line jumps disabled: cursor only moves horizontally
+        cursorDragRemainderY = stepsY == 0 ? 0 : dy - CGFloat(stepsY) * 45
+        if stepsY != 0 {
+            for _ in 0..<abs(stepsY) {
+                moveCursorOneLine(down: stepsY > 0)
+            }
+        }
+    }
+
+    /// Approximate line movement from the visible document context.
+    private func moveCursorOneLine(down: Bool) {
+        let before = textDocumentProxy.documentContextBeforeInput ?? ""
+        let column = before.split(separator: "\n", omittingEmptySubsequences: false)
+            .last?.count ?? 0
+        if down {
+            let after = textDocumentProxy.documentContextAfterInput ?? ""
+            let lines = after.split(separator: "\n", omittingEmptySubsequences: false)
+            guard lines.count > 1 else {
+                textDocumentProxy.adjustTextPosition(byCharacterOffset: after.count)
+                return
+            }
+            let target = min(column, lines[1].count)
+            textDocumentProxy.adjustTextPosition(
+                byCharacterOffset: lines[0].count + 1 + target)
+        } else {
+            let lines = before.split(separator: "\n", omittingEmptySubsequences: false)
+            guard lines.count > 1 else {
+                textDocumentProxy.adjustTextPosition(byCharacterOffset: -column)
+                return
+            }
+            let previousLength = lines[lines.count - 2].count
+            let back = column + 1 + max(0, previousLength - min(column, previousLength))
+            textDocumentProxy.adjustTextPosition(byCharacterOffset: -back)
+        }
     }
 
     private func buildBottomRow(leftTitle: String, leftAction: @escaping () -> Void) -> UIStackView {
@@ -1855,13 +1836,13 @@ final class KeyboardViewController: UIInputViewController {
             guard let self else { return }
             self.feedback()
             self.commitBuffer()
-            self.proxy.insertText(self.chineseMode ? "，" : ",")
+            self.textDocumentProxy.insertText(self.chineseMode ? "，" : ",")
         }
         comma.onAlternate = { [weak self] in
             guard let self else { return }
             self.feedback()
             self.commitBuffer()
-            self.proxy.insertText("。")
+            self.textDocumentProxy.insertText("。")
         }
         comma.onLongPress = { [weak self] in
             self?.punctuationBarVisible = true
@@ -1982,10 +1963,10 @@ final class KeyboardViewController: UIInputViewController {
             key.firesOnTouchDown = true
             key.onUndoTouchDown = { [weak self] in
                 guard let self, self.calcBuffer.hasSuffix(text),
-                      (self.proxy.documentContextBeforeInput
+                      (self.textDocumentProxy.documentContextBeforeInput
                         ?? "").hasSuffix(text) else { return }
                 self.calcBuffer.removeLast(text.count)
-                self.proxy.deleteBackward()
+                self.textDocumentProxy.deleteBackward()
                 self.refreshTopBar()
             }
             return key
@@ -2024,7 +2005,7 @@ final class KeyboardViewController: UIInputViewController {
                     guard let self else { return }
                     self.commitBuffer()
                     self.pendingPaste = nil
-                    self.proxy.insertText("@")
+                    self.textDocumentProxy.insertText("@")
                     self.refreshTopBar()
                 }
             } else {
@@ -2168,7 +2149,7 @@ final class KeyboardViewController: UIInputViewController {
             guard let self else { return }
             self.feedback()
             self.commitBuffer()
-            self.proxy.insertText(emoji)
+            self.textDocumentProxy.insertText(emoji)
         }
         return panelView
     }
@@ -2179,13 +2160,13 @@ final class KeyboardViewController: UIInputViewController {
         panelView.onPick = { [weak self] text in
             guard let self else { return }
             self.commitBuffer()
-            self.proxy.insertText(text)
+            self.textDocumentProxy.insertText(text)
             ClipboardStore.shared.add(text)
         }
         panelView.onPickWord = { [weak self] text in
             guard let self else { return }
             self.commitBuffer()
-            self.proxy.insertText(text)
+            self.textDocumentProxy.insertText(text)
         }
         panelView.onBack = { [weak self] in self?.showPanel(.letters) }
         clipboardPanel = panelView
@@ -2232,10 +2213,10 @@ final class KeyboardViewController: UIInputViewController {
             UserDefaults.standard.set(value, forKey: "haptic_intensity")
             self.feedback()
         }
-        panelView.onHeightChanged = { [weak self] _ in
-            // The slider already saved the value; this also keeps the
-            // landscape cap in effect.
-            self?.applyKeyboardHeight()
+        panelView.onHeightChanged = { [weak self] value in
+            let clamped = min(max(value, 260), 360)
+            self?.heightConstraint?.constant = clamped
+            self?.maxHeightConstraint?.constant = clamped
         }
         panelView.onLeavesChanged = { [weak self] _ in
             self?.applyLeavesSetting()
@@ -2250,36 +2231,22 @@ final class KeyboardViewController: UIInputViewController {
     /// left half inserts both halves with the cursor in the middle.
     private func insertPairedSymbol(_ symbol: String) {
         let closing: [String: String] = [
-            "\"": "\"", "“": "”", "‘": "’",
+            "\"": "\"", "'": "'", "“": "”", "‘": "’",
             "《": "》", "「": "」", "『": "』", "（": "）",
             "(": ")", "[": "]", "{": "}", "<": ">",
             "【": "】", "〈": "〉", "〔": "〕", "〖": "〗",
             "［": "］", "｛": "｝"]
-        // Typing a closing half right before an identical character
-        // (usually the half we auto-inserted) steps over it instead
-        // of doubling it: ( abc ) no longer yields "(abc))".
-        let closers = Set(closing.values)
-        if closers.contains(symbol),
-           let next = textDocumentProxy.documentContextAfterInput?.first,
-           String(next) == symbol {
-            proxy.adjustTextPosition(byCharacterOffset: symbol.utf16.count)
+        if let right = closing[symbol] {
+            textDocumentProxy.insertText(symbol + right)
+            textDocumentProxy.adjustTextPosition(byCharacterOffset: -1)
             return
         }
-        // Auto-pairing only in Chinese mode (like WeChat/Sogou);
-        // English mode inserts exactly what was typed, so "don't"
-        // and plain quotes behave like the system keyboard.
-        // The apostrophe is never paired.
-        if chineseMode, let right = closing[symbol] {
-            proxy.insertText(symbol + right)
-            proxy.adjustTextPosition(byCharacterOffset: -right.utf16.count)
-            return
-        }
-        proxy.insertText(symbol)
+        textDocumentProxy.insertText(symbol)
         let pairs = ["（）", "【】", "《》", "〈〉", "「」", "『』",
                      "〔〕", "〖〗", "［］", "｛｝", "()", "[]", "{}",
                      "<>", "\"\"", "''", "“”", "‘’"]
         if pairs.contains(symbol) {
-            proxy.adjustTextPosition(byCharacterOffset: -1)
+            textDocumentProxy.adjustTextPosition(byCharacterOffset: -1)
         }
     }
 
@@ -2311,14 +2278,12 @@ final class KeyboardViewController: UIInputViewController {
             if buffer.count < 24 {
                 buffer += letter.lowercased()
                 scheduleCandidateRefresh()
-            } else {
-                flash("最多 24 个编码，请先选词")
             }
         } else {
             commitBuffer()
             var autoCap = false
             if !chineseMode {
-                let before = proxy.documentContextBeforeInput ?? ""
+                let before = textDocumentProxy.documentContextBeforeInput ?? ""
                 let trimmed = before.trimmingCharacters(in: .whitespaces)
                 autoCap = trimmed.isEmpty
                     || trimmed.hasSuffix(".") || trimmed.hasSuffix("!")
@@ -2326,7 +2291,7 @@ final class KeyboardViewController: UIInputViewController {
             }
             let text = (shiftOn || capsLock || autoCap)
                 ? letter : letter.lowercased()
-            proxy.insertText(text)
+            textDocumentProxy.insertText(text)
             if shiftOn && !capsLock {
                 shiftOn = false
                 shiftButton?.setTitle("⇧")
@@ -2354,7 +2319,7 @@ final class KeyboardViewController: UIInputViewController {
     /// candidate-bar calculation.
     private func appendCalc(_ text: String) {
         commitBuffer(clearCalc: false)
-        proxy.insertText(text)
+        textDocumentProxy.insertText(text)
         calcBuffer += text
         // Pure digit entry with no calculation result and no strip
         // currently shown needs no top-bar rebuild per key.
@@ -2381,15 +2346,15 @@ final class KeyboardViewController: UIInputViewController {
         } else {
             calcBuffer = ""
             let now = Date()
-            let before = proxy.documentContextBeforeInput ?? ""
+            let before = textDocumentProxy.documentContextBeforeInput ?? ""
             if let last = lastSpaceTapAt, now.timeIntervalSince(last) < 0.35,
                before.hasSuffix(" ") {
                 // Double-space inserts a period, WeChat/system style.
-                proxy.deleteBackward()
-                proxy.insertText(chineseMode ? "。" : ". ")
+                textDocumentProxy.deleteBackward()
+                textDocumentProxy.insertText(chineseMode ? "。" : ". ")
                 lastSpaceTapAt = nil
             } else {
-                proxy.insertText(" ")
+                textDocumentProxy.insertText(" ")
                 lastSpaceTapAt = now
             }
             refreshTopBar()
@@ -2408,7 +2373,7 @@ final class KeyboardViewController: UIInputViewController {
         commitBuffer()
         calcBuffer = ""
         clearLLMSuggestions()
-        proxy.insertText("\n")
+        textDocumentProxy.insertText("\n")
         refreshTopBar()
     }
 
@@ -2421,7 +2386,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         commitBuffer()
         calcBuffer = ""
-        proxy.insertText("\n")
+        textDocumentProxy.insertText("\n")
         refreshTopBar()
     }
 
@@ -2514,7 +2479,7 @@ final class KeyboardViewController: UIInputViewController {
         if pendingTouchDownCount > 0 { return }
         if buffer.isEmpty {
             if markedTextActive {
-                proxy.setMarkedText(
+                textDocumentProxy.setMarkedText(
                     "", selectedRange: NSRange(location: 0, length: 0))
                 markedTextActive = false
             }
@@ -2522,7 +2487,7 @@ final class KeyboardViewController: UIInputViewController {
             let display = PinyinDisplay.fullPinyin(for: buffer)
             // setMarkedText is IPC to the host app; skip repeats.
             if !markedTextActive || display != lastMarkedDisplay {
-                proxy.setMarkedText(
+                textDocumentProxy.setMarkedText(
                     display,
                     selectedRange: NSRange(
                         location: display.utf16.count, length: 0))
@@ -2534,7 +2499,7 @@ final class KeyboardViewController: UIInputViewController {
 
     /// Commit the buffer as displayed full pinyin, replacing marked text.
     private func insertRawLetters() {
-        proxy.insertText(buffer)
+        textDocumentProxy.insertText(buffer)
         markedTextActive = false
         buffer = ""
         resetComposingPicks()
@@ -2543,9 +2508,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func insertRawBuffer() {
-        // Raw keys, same as return (WeChat/Sogou behaviour): space
-        // and return must not commit different text for one buffer.
-        proxy.insertText(buffer)
+        textDocumentProxy.insertText(PinyinDisplay.fullPinyin(for: buffer))
         markedTextActive = false
         buffer = ""
         resetComposingPicks()
@@ -2559,7 +2522,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func selectCandidate(_ candidate: Candidate) {
-        proxy.insertText(candidate.text)
+        textDocumentProxy.insertText(candidate.text)
         markedTextActive = false
         Engine.shared.learn(candidate.text)
         let pickedCode = String(buffer.prefix(
@@ -2591,7 +2554,7 @@ final class KeyboardViewController: UIInputViewController {
     private func selectAssoc(_ title: String) {
         Engine.shared.learnBigram(previous: lastCommittedWord, next: title)
         lastCommittedWord = title
-        proxy.insertText(title)
+        textDocumentProxy.insertText(title)
         showLocalAssociations()
         scheduleLLMPrediction()
     }
@@ -2637,7 +2600,7 @@ final class KeyboardViewController: UIInputViewController {
         let config = currentLLMConfig()
         guard config.isReady, panel == .letters, chineseMode,
               buffer.isEmpty,
-              let before = proxy.documentContextBeforeInput,
+              let before = textDocumentProxy.documentContextBeforeInput,
               !before.isEmpty else { return }
         // Up to 64 chars of context: tone and topic often live in
         // the previous clause/sentence, and 32 chars cut real
@@ -2674,7 +2637,7 @@ final class KeyboardViewController: UIInputViewController {
             await MainActor.run {
                 guard let self, generation == self.llmGeneration,
                       self.buffer.isEmpty, self.panel == .letters,
-                      self.proxy.documentContextBeforeInput?
+                      self.textDocumentProxy.documentContextBeforeInput?
                         .hasSuffix(context) == true else { return }
                 self.llmCache[context] = suggestions
                 if self.llmCache.count > 60 { self.llmCache.removeAll() }
@@ -2713,30 +2676,30 @@ final class KeyboardViewController: UIInputViewController {
             refreshCandidates()
             return String(letter)
         }
-        if let selected = proxy.selectedText, !selected.isEmpty {
+        if let selected = textDocumentProxy.selectedText, !selected.isEmpty {
             calcBuffer = ""
-            proxy.deleteBackward()
+            textDocumentProxy.deleteBackward()
             deleteRestoreStack.append(.text(selected))
             refreshTopBar()
             return selected
         }
         if let last = calcBuffer.last {
             calcBuffer.removeLast()
-            proxy.deleteBackward()
+            textDocumentProxy.deleteBackward()
             deleteRestoreStack.append(.calcChar(last))
             refreshTopBar()
             return String(last)
         }
         clearLLMSuggestions()
-        if let before = proxy.documentContextBeforeInput,
+        if let before = textDocumentProxy.documentContextBeforeInput,
            let last = before.last {
-            proxy.deleteBackward()
+            textDocumentProxy.deleteBackward()
             deleteRestoreStack.append(.text(String(last)))
             return String(last)
         }
         // No context available (some apps hide it): delete anyway,
         // but this unit cannot be restored.
-        proxy.deleteBackward()
+        textDocumentProxy.deleteBackward()
         return nil
     }
 
@@ -2747,11 +2710,11 @@ final class KeyboardViewController: UIInputViewController {
             buffer.append(letter)
             refreshCandidates()
         case .calcChar(let character):
-            proxy.insertText(String(character))
+            textDocumentProxy.insertText(String(character))
             calcBuffer.append(character)
             refreshTopBar()
         case .text(let text):
-            proxy.insertText(text)
+            textDocumentProxy.insertText(text)
         }
     }
 
@@ -2769,7 +2732,7 @@ final class KeyboardViewController: UIInputViewController {
         commitBuffer()
         let config = LLMConfig.load()
         guard config.enabled,
-              let before = proxy.documentContextBeforeInput,
+              let before = textDocumentProxy.documentContextBeforeInput,
               !before.isEmpty else { return }
         let original = String(before.suffix(300))
         Task { [weak self] in
@@ -2778,10 +2741,10 @@ final class KeyboardViewController: UIInputViewController {
                   fixed != original else { return }
             await MainActor.run {
                 guard let self,
-                      self.proxy.documentContextBeforeInput?
+                      self.textDocumentProxy.documentContextBeforeInput?
                         .hasSuffix(original) == true else { return }
-                for _ in original { self.proxy.deleteBackward() }
-                self.proxy.insertText(fixed)
+                for _ in original { self.textDocumentProxy.deleteBackward() }
+                self.textDocumentProxy.insertText(fixed)
             }
         }
     }
@@ -2808,7 +2771,10 @@ extension KeyboardViewController: UIGestureRecognizerDelegate {
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
     ) -> Bool {
-        true
+        // Expand tap wins outright; strip/gap pans must not also
+        // run for a touch that expanded the grid.
+        gestureRecognizer !== expandTapRecognizer
+            && other !== expandTapRecognizer
     }
 
     /// The gap pan must never see touches that land on keys: a pan
@@ -2819,6 +2785,16 @@ extension KeyboardViewController: UIGestureRecognizerDelegate {
         _ gestureRecognizer: UIGestureRecognizer,
         shouldReceive touch: UITouch
     ) -> Bool {
+        if gestureRecognizer === expandTapRecognizer {
+            // Only inside the visible expand zone (56x46 top-right).
+            // Marker hidden (candidates <= 6 / no composition)
+            // means no interception at all.
+            guard !expandTouchOverlay.isHidden,
+                  !buffer.isEmpty else { return false }
+            return expandTouchOverlay.frame.contains(
+                touch.location(in: view))
+        }
+        if gestureRecognizer === expandPan { return true }
         // The strip's own pan lives on candidateScroll; let it see
         // touches on the candidate buttons it must slide.
         if gestureRecognizer.view === candidateScroll { return true }
@@ -2840,6 +2816,22 @@ extension KeyboardViewController: UIGestureRecognizerDelegate {
         let hit = view.hitTest(point, with: nil)
         return !(hit is KeyButton) && !(hit is DeleteKey)
             && !(hit is UIButton)
+    }
+}
+
+
+extension KeyboardViewController: UIScrollViewDelegate {
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        if scrollView === expandScroll, scrollView.isDragging {
+            expandDragDistance = 20
+        }
+    }
+    func scrollViewDidEndDragging(
+        _ scrollView: UIScrollView, willDecelerate decelerate: Bool
+    ) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            [weak self] in self?.expandDragDistance = 0
+        }
     }
 }
 

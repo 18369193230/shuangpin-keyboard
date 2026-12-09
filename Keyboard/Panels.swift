@@ -254,7 +254,8 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
         // shut. Only reload when content actually changed.
         let signature = showingPhrases
             ? phrases.joined(separator: "\u{1}")
-            : "v\(ClipboardStore.shared.version)"
+            : ClipboardStore.shared.items
+                .map { $0.text }.joined(separator: "\u{1}")
         guard signature != lastSignature else { return }
         lastSignature = signature
         tableView.reloadData()
@@ -270,21 +271,7 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
     }
 
     // Sections by day, WeChat style.
-    private var sectionsCacheKey = ""
-    private var sectionsCache: [(title: String, items: [ClipboardItem])] = []
-    /// Cached per store version and day: numberOfRows/cellForRow ask
-    /// for this constantly, and rebuilding walked all 5000 items.
     private var sections: [(title: String, items: [ClipboardItem])] {
-        let day = Calendar.current.startOfDay(for: Date()).timeIntervalSince1970
-        let key = "\(ClipboardStore.shared.version)|\(day)"
-        if key != sectionsCacheKey {
-            sectionsCache = buildSections()
-            sectionsCacheKey = key
-        }
-        return sectionsCache
-    }
-
-    private func buildSections() -> [(title: String, items: [ClipboardItem])] {
         let calendar = Calendar.current
         var today: [ClipboardItem] = []
         var yesterday: [ClipboardItem] = []
@@ -555,7 +542,46 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
     func tableView(_ tableView: UITableView,
                    trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath)
         -> UISwipeActionsConfiguration? {
-        nil // custom card pan handles swipe-left
+        return nil // custom card pan handles swipe-left
+        let text = showingPhrases ? phrases[indexPath.row]
+            : sections[indexPath.section].items[indexPath.row].text
+        let delete = UIContextualAction(style: .destructive, title: nil) {
+            [weak self] _, _, done in
+            guard let self else { done(false); return }
+            if self.showingPhrases {
+                var list = self.phrases
+                list.removeAll { $0 == text }
+                self.phrases = list
+            } else if let index = ClipboardStore.shared.items
+                .firstIndex(where: { $0.text == text }) {
+                ClipboardStore.shared.remove(at: index)
+            }
+            self.reload()
+            done(true)
+        }
+        delete.image = UIImage(systemName: "trash")
+        let pickWords = UIContextualAction(style: .normal, title: "选词") {
+            [weak self] _, _, done in
+            self?.showWordPicker(text)
+            done(true)
+        }
+        pickWords.backgroundColor = .systemGray4
+        var actions = [delete, pickWords]
+        if !showingPhrases {
+            let phrase = UIContextualAction(style: .normal, title: "+ 常用语") {
+                [weak self] _, _, done in
+                guard let self else { done(false); return }
+                if !self.phrases.contains(text) {
+                    self.phrases = [text] + self.phrases
+                }
+                done(true)
+            }
+            phrase.backgroundColor = .systemGray4
+            actions.append(phrase)
+        }
+        let config = UISwipeActionsConfiguration(actions: actions)
+        config.performsFirstActionWithFullSwipe = false
+        return config
     }
 
     // 滑动选词: tokens as chips; drag across them, release to insert.
@@ -857,8 +883,8 @@ final class SettingsPanelView: UIView {
         checkUpdateButton.setTitleColor(.white, for: .normal)
         checkUpdateButton.backgroundColor = .systemGreen
         checkUpdateButton.layer.cornerRadius = 12
-        checkUpdateButton.setLegacyContentInsets(UIEdgeInsets(
-            top: 4, left: 12, bottom: 4, right: 12))
+        checkUpdateButton.contentEdgeInsets = UIEdgeInsets(
+            top: 4, left: 12, bottom: 4, right: 12)
         checkUpdateButton.addAction(UIAction { [weak self] _ in
             self?.checkForUpdates()
         }, for: .touchUpInside)
@@ -905,9 +931,6 @@ final class SettingsPanelView: UIView {
         let heightSlider = UISlider()
         heightSlider.minimumValue = 260
         heightSlider.maximumValue = 360
-        // Apply on release only: live updates resize the whole keyboard
-        // (and the host app's layout) on every slider tick.
-        heightSlider.isContinuous = false
         let savedHeight = UserDefaults.standard.double(forKey: "kb_height")
         heightSlider.value = Float(savedHeight > 0 ? savedHeight : 302)
         heightSlider.addAction(UIAction { [weak self] action in
@@ -934,7 +957,9 @@ final class SettingsPanelView: UIView {
                 bulkButton.setTitle("剪贴板是空的", for: .normal)
                 return
             }
-            ClipboardStore.shared.add(contentsOf: lines)
+            for line in lines {
+                ClipboardStore.shared.add(line)
+            }
             bulkButton.setTitle("已导入 \(lines.count) 条", for: .normal)
         }, for: .touchUpInside)
 
@@ -1133,8 +1158,8 @@ final class SettingsPanelView: UIView {
             button.backgroundColor = button.isEnabled
                 ? .systemGreen : .systemGray
             button.layer.cornerRadius = 14
-            button.setLegacyContentInsets(UIEdgeInsets(
-                top: 6, left: 14, bottom: 6, right: 14))
+            button.contentEdgeInsets = UIEdgeInsets(
+                top: 6, left: 14, bottom: 6, right: 14)
             button.addAction(UIAction { [weak self] _ in
                 self?.importDictionary(dictionary, button: button)
             }, for: .touchUpInside)
@@ -1517,25 +1542,4 @@ extension ClipboardPanelView: UIGestureRecognizerDelegate {
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
     ) -> Bool { false }
-}
-
-/// contentEdgeInsets/imageEdgeInsets are deprecated (iOS 15) in favour of
-/// UIButton.Configuration, which would change these buttons' look and
-/// layout. Setting them through a protocol existential keeps the exact
-/// behaviour without a deprecation warning at every call site.
-private protocol LegacyButtonInsets: AnyObject {
-    var contentEdgeInsets: UIEdgeInsets { get set }
-    var imageEdgeInsets: UIEdgeInsets { get set }
-}
-
-extension UIButton: LegacyButtonInsets {}
-
-extension UIButton {
-    func setLegacyContentInsets(_ insets: UIEdgeInsets) {
-        (self as LegacyButtonInsets).contentEdgeInsets = insets
-    }
-
-    func setLegacyImageInsets(_ insets: UIEdgeInsets) {
-        (self as LegacyButtonInsets).imageEdgeInsets = insets
-    }
 }

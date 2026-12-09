@@ -14,17 +14,10 @@ final class ClipboardStore {
     static let shared = ClipboardStore()
 
     private(set) var items: [ClipboardItem] = []
-    /// Bumped on every mutation. Views compare this instead of joining
-    /// every stored text into a signature string on each refresh.
-    private(set) var version = 0
     private var lastChangeCount: Int
     private let fileURL: URL
     private let defaults = UserDefaults.standard
     private let maxItems = 5000
-    /// Texts longer than this (UTF-16 units) are not kept in history:
-    /// each one stays in memory and in every re-encode of the file.
-    static let maxItemLength = 50_000
-    private var saveWork: DispatchWorkItem?
 
     private init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -36,35 +29,17 @@ final class ClipboardStore {
         }
     }
 
-    /// Serial background queue for encoding/writing the history.
+    /// Serial background queue: encoding up to 5000 history items
+    /// on the main thread (capture timer / panel actions) hitched
+    /// typing, worse as history grew.
     private static let saveQueue =
         DispatchQueue(label: "shuangpin.clipboard-save", qos: .utility)
 
-    /// Mark changed and write once after a short pause: a burst of
-    /// mutations (bulk import, timer captures) costs one encode.
     private func save() {
-        version += 1
-        persistChangeCount()
-        saveWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.writeNow() }
-        saveWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
-    }
-
-    private func persistChangeCount() {
-        defaults.set(lastChangeCount, forKey: "clipboard_last_change_count")
-    }
-
-    /// Write pending changes now (keyboard going away).
-    func flush() {
-        if saveWork != nil { writeNow() }
-    }
-
-    private func writeNow() {
-        saveWork?.cancel()
-        saveWork = nil
         let snapshot = items
+        let count = lastChangeCount
         let url = fileURL
+        defaults.set(count, forKey: "clipboard_last_change_count")
         Self.saveQueue.async {
             if let data = try? JSONEncoder().encode(snapshot) {
                 try? data.write(to: url, options: .atomic)
@@ -85,39 +60,21 @@ final class ClipboardStore {
         let types = pasteboard.types
         if types.contains("org.nspasteboard.ConcealedType")
             || types.contains("org.nspasteboard.TransientType") {
-            persistChangeCount()
+            save()
             return
         }
-        // hasStrings checks without reading the content.
-        guard pasteboard.hasStrings,
-              let text = pasteboard.string, !text.isEmpty else {
-            persistChangeCount()
+        guard let text = pasteboard.string, !text.isEmpty else {
+            save()
             return
         }
         add(text)
     }
 
     func add(_ text: String) {
-        add(contentsOf: [text])
-    }
-
-    /// Add several texts with one dedupe pass and one save; the last
-    /// one ends up on top, exactly as adding them one by one would.
-    func add(contentsOf texts: [String]) {
-        let accepted = texts.filter {
-            !$0.isEmpty && $0.utf16.count <= Self.maxItemLength
-        }
-        guard !accepted.isEmpty else { return }
-        var seen = Set<String>()
-        var fresh: [ClipboardItem] = []
-        let now = Date()
-        for text in accepted.reversed() where seen.insert(text).inserted {
-            fresh.append(ClipboardItem(text: text, date: now))
-        }
-        items.removeAll { seen.contains($0.text) }
-        items.insert(contentsOf: fresh, at: 0)
+        items.removeAll { $0.text == text }
+        items.insert(ClipboardItem(text: text, date: Date()), at: 0)
         if items.count > maxItems {
-            items.removeLast(items.count - maxItems)
+            items = Array(items.prefix(maxItems))
         }
         lastChangeCount = UIPasteboard.general.changeCount
         save()

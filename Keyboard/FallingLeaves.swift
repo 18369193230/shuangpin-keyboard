@@ -108,10 +108,6 @@ enum FallingLeavesStyle: String, CaseIterable {
 /// (beginTime pre-roll + low birthRate interaction). Ten image views
 /// driven by a display link are deterministic and cheap.
 final class FallingLeavesView: UIView {
-    deinit {
-        displayLink?.invalidate()
-    }
-
     private struct Particle {
         let view: UIImageView
         var x: CGFloat
@@ -166,10 +162,7 @@ final class FallingLeavesView: UIView {
         seedPositions(distributed: true)
         guard displayLink == nil else { return }
         lastTimestamp = 0
-        // CADisplayLink retains its target; a weak proxy breaks the
-        // view <-> link cycle so a leaked stop() can't keep it alive.
-        let link = CADisplayLink(target: DisplayLinkProxy(self),
-                                 selector: #selector(DisplayLinkProxy.tick(_:)))
+        let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
         link.preferredFramesPerSecond = 20
         link.add(to: .main, forMode: .common)
         displayLink = link
@@ -241,7 +234,7 @@ final class FallingLeavesView: UIView {
         applyTransforms(time: 0)
     }
 
-    @objc fileprivate func tick(_ link: CADisplayLink) {
+    @objc private func tick(_ link: CADisplayLink) {
         guard isRunning, !isPaused, bounds.width > 0 else { return }
         if lastTimestamp == 0 { lastTimestamp = link.timestamp; return }
         let dt = CGFloat(min(link.timestamp - lastTimestamp, 0.05))
@@ -432,22 +425,6 @@ final class FallingLeavesView: UIView {
             color.withAlphaComponent(0.55).setStroke()
             vein.lineWidth = 1.2
             vein.stroke()
-        }
-    }
-}
-
-private final class DisplayLinkProxy: NSObject {
-    private weak var target: FallingLeavesView?
-
-    init(_ target: FallingLeavesView) {
-        self.target = target
-    }
-
-    @objc func tick(_ link: CADisplayLink) {
-        if let target {
-            target.tick(link)
-        } else {
-            link.invalidate()
         }
     }
 }

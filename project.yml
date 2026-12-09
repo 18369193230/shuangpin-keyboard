@@ -3,11 +3,6 @@ options:
   bundleIdPrefix: com.bianyuan
   deploymentTarget:
     iOS: "16.0"
-# Single source of the version for both targets (and the CI artifact name).
-settings:
-  base:
-    MARKETING_VERSION: 1.0.44
-    CURRENT_PROJECT_VERSION: 44
 targets:
   Shuangpin:
     type: application
@@ -46,6 +41,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.bianyuan.shuangpin
+        MARKETING_VERSION: 1.0.42
+        CURRENT_PROJECT_VERSION: 42
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -80,6 +77,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.bianyuan.shuangpin.keyboard
+        MARKETING_VERSION: 1.0.42
+        CURRENT_PROJECT_VERSION: 42
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1"
         OTHER_LDFLAGS: "-lsqlite3"
