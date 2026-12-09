@@ -84,32 +84,6 @@ private final class CandidateButton: UIButton {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
-/// Expand-candidates zone: the chevron image is small (15pt), but
-/// the whole 96pt x full-top-bar-height area around it must be
-/// tappable. Do NOT rely on UIButton's .touchDown action plus a
-/// point(inside:) extension for this: on device only taps landing
-/// on the chevron itself expanded, and the 48pt leftward hit-test
-/// extension overlapped candidateScroll, which won those touches.
-/// Instead the zone handles touches explicitly: hit testing is
-/// exactly its bounds (no leftward extension) and touchesBegan
-/// fires the handler for any touch inside those bounds, so the
-/// entire area -- not just the chevron image -- expands.
-private final class ExpandButton: UIButton {
-    var onTouchDown: (() -> Void)?
-    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-        bounds.contains(point)
-    }
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        // Fire once per touch-down anywhere in the zone; do not call
-        // super, so UIButton's own tracking/highlight cannot swallow
-        // or narrow the touch to the image.
-        onTouchDown?()
-    }
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {}
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {}
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {}
-}
-
 /// Expand zone marker: transparent 56x46 block at the keyboard's
 /// top-right (WeChat width, user-set). It no longer handles touches
 /// itself: relying on this view winning hit-testing kept failing on
@@ -165,7 +139,6 @@ final class KeyboardViewController: UIInputViewController {
     private var llmTask: Task<Void, Never>?
     private var sentenceTask: Task<Void, Never>?
     private var expandDragDistance: CGFloat = 0
-    private var expandPan: UIPanGestureRecognizer?
     private var expandTapRecognizer: TouchDownGestureRecognizer?
     private var llmGeneration = 0
     private var llmCache: [String: [String]] = [:]
@@ -208,7 +181,7 @@ final class KeyboardViewController: UIInputViewController {
     private let numberPunctuationStack = UIStackView()
     private var emojiReturnPanel: Panel = .letters
     private let candidateScroll = UIScrollView()
-    private let expandButton = ExpandButton(type: .system)
+    private let expandButton = UIButton(type: .system)
     private let expandTouchOverlay = ExpandTouchOverlay()
     private let clearAssocButton = UIButton(type: .system)
     private let expandOverlay = UIView()
@@ -429,7 +402,7 @@ final class KeyboardViewController: UIInputViewController {
         // Manual constraints, no UIStackView: stack distribution
         // against a scroll view's intrinsic size left the strip
         // frame ambiguous. Scroll fills everything left of the
-        // 96pt expand button; no blank gap on the right.
+        // 56pt expand button; no blank gap on the right.
         candidateContainer.translatesAutoresizingMaskIntoConstraints = false
         candidateScroll.translatesAutoresizingMaskIntoConstraints = false
         expandButton.translatesAutoresizingMaskIntoConstraints = false
@@ -779,11 +752,11 @@ final class KeyboardViewController: UIInputViewController {
             clearAssocButton.isHidden = clearHidden
         }
         // Strip fills all width left of the visible right button
-        // (expand 96pt, or clear 48pt, or the edge when neither).
+        // (expand 56pt, or clear 48pt, or the edge when neither).
         // Deactivate the old trailing constraint BEFORE activating
         // the new one: activating first creates a transient
         // unsatisfiable set and Auto Layout may break the expand
-        // button's 96pt width instead (zone shrank to the chevron,
+        // button's 56pt width instead (zone shrank to the chevron,
         // "first time big, then small"). All required priority --
         // 999 trailing constraints (1.0.35) left the scroll width
         // ambiguous and typing froze.
@@ -1370,24 +1343,12 @@ final class KeyboardViewController: UIInputViewController {
         return button
     }
 
-    @objc private func calcCandidateTapped(_ sender: UIButton) {
-        guard calcCandidates.indices.contains(sender.tag) else { return }
-        feedback()
-        selectCalcCandidate(calcCandidates[sender.tag])
-    }
-
     /// Replace the typed expression in the text field with the candidate.
     private func selectCalcCandidate(_ title: String) {
         for _ in calcBuffer { textDocumentProxy.deleteBackward() }
         textDocumentProxy.insertText(title)
         calcBuffer = ""
         refreshTopBar()
-    }
-
-    @objc private func candidateTapped(_ sender: UIButton) {
-        guard candidates.indices.contains(sender.tag) else { return }
-        feedback()
-        selectCandidate(candidates[sender.tag])
     }
 
     // MARK: - Content / panels
@@ -1774,7 +1735,6 @@ final class KeyboardViewController: UIInputViewController {
 
     private func cursorDragged(_ translation: CGPoint) {
         let dx = translation.x - cursorDragLast.x + cursorDragRemainderX
-        let dy = translation.y - cursorDragLast.y + cursorDragRemainderY
         cursorDragLast = translation
         let stepsX = Int(dx / 14)
         cursorDragRemainderX = dx - CGFloat(stepsX) * 14
@@ -1788,42 +1748,7 @@ final class KeyboardViewController: UIInputViewController {
                 textDocumentProxy.adjustTextPosition(byCharacterOffset: clamped)
             }
         }
-        // Vertical line jumps only on clearly vertical drags, so a
-        // diagonal horizontal slide does not throw the cursor lines away.
-        let stepsY = 0 // vertical line jumps disabled: cursor only moves horizontally
-        cursorDragRemainderY = stepsY == 0 ? 0 : dy - CGFloat(stepsY) * 45
-        if stepsY != 0 {
-            for _ in 0..<abs(stepsY) {
-                moveCursorOneLine(down: stepsY > 0)
-            }
-        }
-    }
-
-    /// Approximate line movement from the visible document context.
-    private func moveCursorOneLine(down: Bool) {
-        let before = textDocumentProxy.documentContextBeforeInput ?? ""
-        let column = before.split(separator: "\n", omittingEmptySubsequences: false)
-            .last?.count ?? 0
-        if down {
-            let after = textDocumentProxy.documentContextAfterInput ?? ""
-            let lines = after.split(separator: "\n", omittingEmptySubsequences: false)
-            guard lines.count > 1 else {
-                textDocumentProxy.adjustTextPosition(byCharacterOffset: after.count)
-                return
-            }
-            let target = min(column, lines[1].count)
-            textDocumentProxy.adjustTextPosition(
-                byCharacterOffset: lines[0].count + 1 + target)
-        } else {
-            let lines = before.split(separator: "\n", omittingEmptySubsequences: false)
-            guard lines.count > 1 else {
-                textDocumentProxy.adjustTextPosition(byCharacterOffset: -column)
-                return
-            }
-            let previousLength = lines[lines.count - 2].count
-            let back = column + 1 + max(0, previousLength - min(column, previousLength))
-            textDocumentProxy.adjustTextPosition(byCharacterOffset: -back)
-        }
+        cursorDragRemainderY = 0
     }
 
     private func buildBottomRow(leftTitle: String, leftAction: @escaping () -> Void) -> UIStackView {
@@ -2796,7 +2721,6 @@ extension KeyboardViewController: UIGestureRecognizerDelegate {
             return expandTouchOverlay.frame.contains(
                 touch.location(in: view))
         }
-        if gestureRecognizer === expandPan { return true }
         // The strip's own pan lives on candidateScroll; let it see
         // touches on the candidate buttons it must slide.
         if gestureRecognizer.view === candidateScroll { return true }
