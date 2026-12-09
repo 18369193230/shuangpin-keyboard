@@ -39,6 +39,7 @@ final class KeyboardViewController: UIInputViewController {
     private var candidateExpanded = false
     private var expandSingleOnly = false
     private var expandFilterConsumed = 0  // 0 = all
+    private var expandSignature = ""
     private var markedTextActive = false
     private var pendingTouchDownCount = 0
     private var heightConstraint: NSLayoutConstraint?
@@ -413,7 +414,13 @@ final class KeyboardViewController: UIInputViewController {
                     withConfiguration: config),
             for: .normal)
         topBar.isHidden = show
-        guard show else { return }
+        leavesView.setPaused(show)
+        guard show else { expandSignature = ""; return }
+        // Rebuilding the whole grid on every keystroke was a major
+        // source of lag; only rebuild when something actually changed.
+        let signature = "\(buffer)|\(expandSingleOnly)|\(expandFilterConsumed)|\(candidates.count)|\(candidates.first?.text ?? "")"
+        guard signature != expandSignature else { return }
+        expandSignature = signature
         view.bringSubviewToFront(expandOverlay)
         // Header like WeChat: code on the left (ni'hk), 词频/单字 tabs.
         var pairs: [String] = []
@@ -579,6 +586,8 @@ final class KeyboardViewController: UIInputViewController {
     private func refreshTopBar() {
         if buffer.isEmpty { candidateExpanded = false }
         refreshExpandOverlay()
+        // Expanded grid covers the strip; don't rebuild hidden buttons.
+        if candidateExpanded, !buffer.isEmpty, !candidates.isEmpty { return }
         let composing = !buffer.isEmpty || !calcCandidates.isEmpty
             || !assocSuggestions.isEmpty || pendingPaste != nil
         toolbarStack.isHidden = composing || punctuationBarVisible
