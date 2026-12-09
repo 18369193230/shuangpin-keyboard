@@ -40,7 +40,7 @@ final class KeyboardViewController: UIInputViewController {
     private var expandSingleOnly = false
     private var expandFilterConsumed = 0  // 0 = all
     private var markedTextActive = false
-    private var pendingTouchDown = false
+    private var pendingTouchDownCount = 0
     private var heightConstraint: NSLayoutConstraint?
     private var contentTopConstraint: NSLayoutConstraint?
     private var settingsButton: UIButton?
@@ -71,6 +71,7 @@ final class KeyboardViewController: UIInputViewController {
     private let expandSegment = UISegmentedControl(items: ["词频", "单字"])
     private let expandSidebar = UIStackView()
     private let contentView = UIView()
+    private let leavesView = FallingLeavesView()
     private let flashLabel = UILabel()
 
     private weak var shiftButton: KeyButton?
@@ -108,6 +109,14 @@ final class KeyboardViewController: UIInputViewController {
         heightConstraint = height
         height.priority = UILayoutPriority(999)
         height.isActive = true
+        leavesView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(leavesView)
+        NSLayoutConstraint.activate([
+            leavesView.topAnchor.constraint(equalTo: view.topAnchor),
+            leavesView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            leavesView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            leavesView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
         setupTopBar()
         setupContent()
         let gapPan = UIPanGestureRecognizer(
@@ -124,6 +133,7 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        applyLeavesSetting()
         hapticGenerator.prepare()
         ClipboardStore.shared.captureIfChanged(hasFullAccess: hasFullAccess)
         checkPendingPaste()
@@ -141,6 +151,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     override func viewWillDisappear(_ animated: Bool) {
+        leavesView.stop()
         pendingPaste = nil
         super.viewWillDisappear(animated)
         clipboardTimer?.invalidate()
@@ -209,6 +220,7 @@ final class KeyboardViewController: UIInputViewController {
         candidateStack.alignment = .center
         candidateScroll.showsHorizontalScrollIndicator = false
         candidateScroll.delaysContentTouches = false
+        candidateScroll.canCancelContentTouches = false
         candidateScroll.addSubview(candidateStack)
         candidateStack.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
@@ -671,12 +683,13 @@ final class KeyboardViewController: UIInputViewController {
         button.setTitle(title, for: .normal)
         button.titleLabel?.font = .systemFont(ofSize: 20)
         button.setTitleColor(.label, for: .normal)
-        button.contentEdgeInsets = UIEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
+        button.contentEdgeInsets = UIEdgeInsets(top: 11, left: 12, bottom: 11, right: 12)
         button.titleLabel?.adjustsFontSizeToFitWidth = true
         button.titleLabel?.minimumScaleFactor = 0.55
         button.titleLabel?.lineBreakMode = .byClipping
         let longPress = UILongPressGestureRecognizer(
             target: self, action: #selector(candidateLongPressed(_:)))
+        longPress.delaysTouchesEnded = false
         button.addGestureRecognizer(longPress)
         return button
     }
@@ -814,7 +827,7 @@ final class KeyboardViewController: UIInputViewController {
             // Touch-down counts immediately (WeChat/system style), but
             // marked text waits for touch-up so an alternate swipe or
             // cursor drag never shows insert-then-delete.
-            self.pendingTouchDown = true
+            self.pendingTouchDownCount += 1
             self.letterTapped(letter)
         }
         key.longPressOptions = alternate.map { [letter, $0, letter.lowercased()] }
@@ -831,19 +844,23 @@ final class KeyboardViewController: UIInputViewController {
             self.refreshTopBar()
         }
         key.onTouchUp = { [weak self] in
-            guard let self, self.pendingTouchDown else { return }
-            self.pendingTouchDown = false
+            guard let self else { return }
+            self.pendingTouchDownCount = max(0, self.pendingTouchDownCount - 1)
             self.updateMarkedText()
         }
         key.firesOnTouchDown = true
         key.onUndoTouchDown = { [weak self] in
             guard let self else { return }
-            self.pendingTouchDown = false
-            if self.chineseMode, !self.shiftOn, !self.capsLock,
-               self.buffer.last == letter.lowercased().first {
-                self.buffer.removeLast()
-                self.refreshCandidates()
-            } else {
+            self.pendingTouchDownCount = max(0, self.pendingTouchDownCount - 1)
+            if self.chineseMode, !self.shiftOn, !self.capsLock {
+                // Only undo if this letter is still last; if later
+                // letters already landed, deleting would eat one of them.
+                if self.buffer.last == letter.lowercased().first {
+                    self.buffer.removeLast()
+                    self.refreshCandidates()
+                }
+            } else if (self.textDocumentProxy.documentContextBeforeInput ?? "")
+                .lowercased().hasSuffix(letter.lowercased()) {
                 self.textDocumentProxy.deleteBackward()
             }
         }
@@ -1259,6 +1276,15 @@ final class KeyboardViewController: UIInputViewController {
         return panelView
     }
 
+    private func applyLeavesSetting() {
+        leavesView.setStyle(.saved)
+        if UserDefaults.standard.bool(forKey: "falling_leaves") {
+            leavesView.start()
+        } else {
+            leavesView.stop()
+        }
+    }
+
     private func makeSettingsPanel() -> UIView {
         let panelView = SettingsPanelView(intensity: hapticIntensity, hasFullAccess: hasFullAccess)
         panelView.onIntensityChanged = { [weak self] value in
@@ -1269,6 +1295,12 @@ final class KeyboardViewController: UIInputViewController {
         }
         panelView.onHeightChanged = { [weak self] value in
             self?.heightConstraint?.constant = value
+        }
+        panelView.onLeavesChanged = { [weak self] _ in
+            self?.applyLeavesSetting()
+        }
+        panelView.onLeavesStyleChanged = { [weak self] _ in
+            self?.applyLeavesSetting()
         }
         return panelView
     }
@@ -1465,7 +1497,7 @@ final class KeyboardViewController: UIInputViewController {
     /// Show the composing pinyin in the host text field as full pinyin
     /// (marked text), e.g. typing nihk displays nihao in the input box.
     private func updateMarkedText() {
-        if pendingTouchDown { return }
+        if pendingTouchDownCount > 0 { return }
         if buffer.isEmpty {
             if markedTextActive {
                 textDocumentProxy.setMarkedText(
