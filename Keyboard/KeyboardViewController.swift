@@ -271,7 +271,7 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .clear
+        view.backgroundColor = UIColor(white: 0, alpha: 0.01)
         view.isMultipleTouchEnabled = true
         let savedHeight = UserDefaults.standard.double(forKey: "kb_height")
         let clamped = savedHeight > 0 ? min(max(savedHeight, 260), 360) : 302
