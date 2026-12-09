@@ -249,7 +249,8 @@ final class KeyboardViewController: UIInputViewController {
             UIImage(systemName: "chevron.down", withConfiguration: expandConfig),
             for: .normal)
         expandButton.tintColor = .secondaryLabel
-        expandButton.widthAnchor.constraint(equalToConstant: 52).isActive = true
+        expandButton.widthAnchor.constraint(equalToConstant: 64).isActive = true
+        expandButton.contentVerticalAlignment = .fill
         expandButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
             self.candidateExpanded.toggle()
