@@ -399,6 +399,9 @@ final class Engine {
                 }
                 do {
                     let destination = dictionaryURL(id: dictionary.id)
+                    for stmt in stmtCache.values { sqlite3_finalize(stmt) }
+                    stmtCache.removeAll()
+                    candidateCache.removeAll()
                     if let db { sqlite3_close(db) }
                     self.db = nil
                     if FileManager.default.fileExists(atPath: destination.path) {
