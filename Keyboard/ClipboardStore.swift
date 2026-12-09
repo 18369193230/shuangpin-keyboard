@@ -29,11 +29,22 @@ final class ClipboardStore {
         }
     }
 
+    /// Serial background queue: encoding up to 5000 history items
+    /// on the main thread (capture timer / panel actions) hitched
+    /// typing, worse as history grew.
+    private static let saveQueue =
+        DispatchQueue(label: "shuangpin.clipboard-save", qos: .utility)
+
     private func save() {
-        if let data = try? JSONEncoder().encode(items) {
-            try? data.write(to: fileURL, options: .atomic)
+        let snapshot = items
+        let count = lastChangeCount
+        let url = fileURL
+        defaults.set(count, forKey: "clipboard_last_change_count")
+        Self.saveQueue.async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: url, options: .atomic)
+            }
         }
-        defaults.set(lastChangeCount, forKey: "clipboard_last_change_count")
     }
 
     /// Capture the current pasteboard if it changed since last seen.
