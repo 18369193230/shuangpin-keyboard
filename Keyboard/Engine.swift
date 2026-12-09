@@ -211,6 +211,7 @@ final class Engine {
         queryCache.removeAll()
         fuzzyCache.removeAll()
         pairWordCache.removeAll()
+        shortPrefixCache.removeAll()
         if let db { sqlite3_close(db) }
         db = nil
         let path = dictionaryURL(id: id).path
@@ -686,9 +687,26 @@ final class Engine {
         }
     }
 
+    /// Prefix scans for 1-2 letter codes touch the largest slices of the
+    /// dictionary (every code starting with 'n', 'ni', ...) and are the
+    /// most expensive queries, hit by the first letters of every new
+    /// composition. There are at most a few hundred distinct keys and the
+    /// rows are raw dictionary rows (no personal boost), so they are kept
+    /// outside the bounded caches: clearCaches() leaves them alone and
+    /// only a dictionary change (openDictionary) drops them.
+    private var shortPrefixCache: [String: [(String, Int)]] = [:]
+
     private func prefix(_ code: String, limit: Int,
                         singleCharacterOnly: Bool = false) -> [(String, Int)] {
-        cachedRows("p|\(code)|\(limit)|\(singleCharacterOnly)") {
+        if code.count <= 2 {
+            let key = "\(code)|\(limit)|\(singleCharacterOnly)"
+            if let hit = shortPrefixCache[key] { return hit }
+            let rows = prefixUncached(code, limit: limit,
+                                      singleCharacterOnly: singleCharacterOnly)
+            shortPrefixCache[key] = rows
+            return rows
+        }
+        return cachedRows("p|\(code)|\(limit)|\(singleCharacterOnly)") {
             prefixUncached(code, limit: limit,
                            singleCharacterOnly: singleCharacterOnly)
         }
