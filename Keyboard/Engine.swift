@@ -21,6 +21,10 @@ struct CloudDictionary: Codable {
     let bytes: Int
     let entries: Int
     let description: String?
+    /// nil/"base" = standalone dictionary DB; "addon" = small patch
+    /// package merged into the active base dictionary (hot update).
+    let kind: String?
+    var isAddon: Bool { kind == "addon" }
     /// Incremental updates: small JSON patches chained from an older
     /// version to this one, so updating never re-downloads the full DB.
     let patches: [DictionaryPatch]?
@@ -90,8 +94,22 @@ final class Engine {
         return versions?[id]
     }
 
+    /// Addon packs merge into the base DB, so they have no own .db file;
+    /// their recorded version alone counts as imported.
+    func importedVersion(_ dictionary: CloudDictionary) -> String? {
+        if dictionary.isAddon {
+            let versions = UserDefaults.standard
+                .dictionary(forKey: "dict_versions") as? [String: String]
+            return versions?[dictionary.id]
+        }
+        return importedVersion(id: dictionary.id)
+    }
+
     @discardableResult
     private func openDictionary(id: String) -> Bool {
+        for stmt in stmtCache.values { sqlite3_finalize(stmt) }
+        stmtCache.removeAll()
+        candidateCache.removeAll()
         if let db { sqlite3_close(db) }
         db = nil
         let path = dictionaryURL(id: id).path
@@ -127,6 +145,10 @@ final class Engine {
     /// Download (or reuse) a dictionary, verify it, and make it active.
     func importDictionary(_ dictionary: CloudDictionary,
                           completion: @escaping (Result<Void, Error>) -> Void) {
+        if dictionary.isAddon {
+            importAddon(dictionary, completion: completion)
+            return
+        }
         if importedVersion(id: dictionary.id) == dictionary.version {
             let ok = openDictionary(id: dictionary.id)
             DispatchQueue.main.async {
@@ -191,6 +213,94 @@ final class Engine {
             DispatchQueue.main.async {
                 let ok = self.openDictionary(id: dictionary.id)
                 completion(ok ? .success(()) : .failure(EngineError.badDictionary))
+            }
+        }.resume()
+    }
+
+
+    /// Merge an addon patch package into the active base dictionary:
+    /// download, verify sha256, apply upserts/deletes to a copy of the
+    /// base DB, swap it in only after validation, then reopen.
+    private func importAddon(_ dictionary: CloudDictionary,
+                             completion: @escaping (Result<Void, Error>) -> Void) {
+        let finish: (Result<Void, Error>) -> Void = { result in
+            DispatchQueue.main.async { completion(result) }
+        }
+        if importedVersion(dictionary) == dictionary.version, hasDictionary {
+            finish(.success(()))
+            return
+        }
+        guard let baseID = activeDictionaryID, hasDictionary,
+              FileManager.default.fileExists(
+                atPath: dictionaryURL(id: baseID).path) else {
+            finish(.failure(EngineError.noBaseDictionary))
+            return
+        }
+        guard let url = URL(string: dictionary.url) else {
+            finish(.failure(EngineError.badCatalog))
+            return
+        }
+        var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 60
+        URLSession.shared.dataTask(with: request) { [weak self] data, _, error in
+            guard let self else { return }
+            if let error {
+                finish(.failure(error))
+                return
+            }
+            guard let data,
+                  Self.sha256(of: data) == dictionary.sha256.lowercased(),
+                  let payload = try? JSONDecoder()
+                      .decode(PatchPayload.self, from: data),
+                  payload.to == dictionary.version
+            else {
+                finish(.failure(EngineError.badDictionary))
+                return
+            }
+            let workURL = self.dictsURL
+                .appendingPathComponent("\(baseID).merging.db")
+            do {
+                try FileManager.default.createDirectory(
+                    at: self.dictsURL, withIntermediateDirectories: true)
+                if FileManager.default.fileExists(atPath: workURL.path) {
+                    try FileManager.default.removeItem(at: workURL)
+                }
+                try FileManager.default.copyItem(
+                    at: self.dictionaryURL(id: baseID), to: workURL)
+            } catch {
+                finish(.failure(error))
+                return
+            }
+            guard Self.apply(payload, to: workURL),
+                  Self.isValidDictionary(at: workURL) else {
+                try? FileManager.default.removeItem(at: workURL)
+                finish(.failure(EngineError.badDictionary))
+                return
+            }
+            DispatchQueue.main.async {
+                do {
+                    let destination = self.dictionaryURL(id: baseID)
+                    for stmt in self.stmtCache.values { sqlite3_finalize(stmt) }
+                    self.stmtCache.removeAll()
+                    self.candidateCache.removeAll()
+                    if let db = self.db { sqlite3_close(db) }
+                    self.db = nil
+                    if FileManager.default.fileExists(atPath: destination.path) {
+                        try FileManager.default.removeItem(at: destination)
+                    }
+                    try FileManager.default.moveItem(at: workURL, to: destination)
+                } catch {
+                    _ = self.openDictionary(id: baseID)
+                    finish(.failure(error))
+                    return
+                }
+                var versions = UserDefaults.standard
+                    .dictionary(forKey: "dict_versions") as? [String: String] ?? [:]
+                versions[dictionary.id] = dictionary.version
+                UserDefaults.standard.set(versions, forKey: "dict_versions")
+                let ok = self.openDictionary(id: baseID)
+                finish(ok ? .success(()) : .failure(EngineError.badDictionary))
             }
         }.resume()
     }
@@ -345,11 +455,13 @@ final class Engine {
     enum EngineError: LocalizedError {
         case badCatalog
         case badDictionary
+        case noBaseDictionary
 
         var errorDescription: String? {
             switch self {
             case .badCatalog: return "词库目录读取失败"
             case .badDictionary: return "词库文件校验失败"
+            case .noBaseDictionary: return "请先导入基础词库"
             }
         }
     }
