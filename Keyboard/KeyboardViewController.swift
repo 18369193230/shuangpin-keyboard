@@ -33,6 +33,14 @@ final class KeyboardViewController: UIInputViewController {
     private var capsLock = false
     private var lastShiftTap: Date?
     private var buffer = ""
+    /// Picks made within the current composition, accumulated so a
+    /// word assembled by hand from partial picks (bibi -> pick 屄
+    /// for bi, then 屄 for the remaining bi) is remembered as a
+    /// whole: each pick alone only teaches bi -> 屄, and bibi
+    /// would never offer 屄屄 next time.
+    private var composingPickCode = ""
+    private var composingPickText = ""
+    private var composingPickCount = 0
     private var candidates: [Candidate] = []
     /// Expression typed on the number pad, mirrored from the text field
     /// so the candidate bar can offer "1+1=2" and "2".
@@ -81,6 +89,8 @@ final class KeyboardViewController: UIInputViewController {
     private let topBar = UIView()
     private let toolbarStack = UIStackView()
     private let candidateContainer = UIView()
+    private let numberPunctuationStack = UIStackView()
+    private var emojiReturnPanel: Panel = .letters
     private let candidateScroll = UIScrollView()
     private let expandButton = UIButton(type: .system)
     private let clearAssocButton = UIButton(type: .system)
@@ -236,7 +246,10 @@ final class KeyboardViewController: UIInputViewController {
             toolbarStack.trailingAnchor.constraint(equalTo: topBar.trailingAnchor, constant: -16)
         ])
 
-        let emoji = toolbarButton(systemImage: "face.smiling.inverse") { [weak self] in self?.showPanel(.emoji) }
+        let emoji = toolbarButton(systemImage: "face.smiling.inverse") { [weak self] in
+            self?.emojiReturnPanel = .letters
+            self?.showPanel(.emoji)
+        }
         let clipboard = toolbarButton(systemImage: "list.clipboard") { [weak self] in
             guard let self else { return }
             ClipboardStore.shared.captureIfChanged(hasFullAccess: self.hasFullAccess, force: true)
@@ -302,12 +315,20 @@ final class KeyboardViewController: UIInputViewController {
         expandButton.tintColor = .secondaryLabel
         expandButton.contentHorizontalAlignment = .center
         expandButton.contentEdgeInsets = .zero
+        // Fire on touch-down, not touch-up: with touchUpInside a
+        // slight finger slide off the 72pt zone cancelled the tap,
+        // which read as "hard to tap" on device. Strip pan lives on
+        // candidateScroll (sibling, ends 4pt before this button)
+        // and gap pan's shouldReceive excludes the top bar, so no
+        // gesture competes for touches here.
         expandButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
+            self.feedback()
             self.candidateExpanded.toggle()
             self.expandFilterConsumed = 0
             self.refreshTopBar()
-        }, for: .touchUpInside)
+        }, for: .touchDown)
+        expandButton.isExclusiveTouch = true
         let clearConfig = UIImage.SymbolConfiguration(pointSize: 12, weight: .regular)
         clearAssocButton.setImage(
             UIImage(systemName: "xmark.circle.fill", withConfiguration: clearConfig),
@@ -323,6 +344,7 @@ final class KeyboardViewController: UIInputViewController {
                 self.clearLLMSuggestions()
             }
         }, for: .touchUpInside)
+        candidateContainer.bringSubviewToFront(expandButton)
         topBar.addSubview(candidateContainer)
         stripTrailingToExpand = candidateScroll.trailingAnchor.constraint(
             equalTo: expandButton.leadingAnchor, constant: -4)
@@ -350,7 +372,7 @@ final class KeyboardViewController: UIInputViewController {
                 equalTo: candidateContainer.bottomAnchor),
             expandButton.trailingAnchor.constraint(
                 equalTo: candidateContainer.trailingAnchor),
-            expandButton.widthAnchor.constraint(equalToConstant: 56),
+            expandButton.widthAnchor.constraint(equalToConstant: 72),
             clearAssocButton.topAnchor.constraint(
                 equalTo: candidateContainer.topAnchor),
             clearAssocButton.bottomAnchor.constraint(
@@ -358,6 +380,64 @@ final class KeyboardViewController: UIInputViewController {
             clearAssocButton.trailingAnchor.constraint(
                 equalTo: candidateContainer.trailingAnchor),
             clearAssocButton.widthAnchor.constraint(equalToConstant: 48)
+        ])
+
+        // WeChat number-pad punctuation bar: replaces the toolbar
+        // while the nine-grid pad is up and nothing is composing.
+        // Calculator candidates take the same slot when they appear
+        // (refreshTopBar toggles), so calculation still works.
+        numberPunctuationStack.axis = .horizontal
+        numberPunctuationStack.spacing = 0
+        numberPunctuationStack.alignment = .fill
+        numberPunctuationStack.isHidden = true
+        numberPunctuationStack.translatesAutoresizingMaskIntoConstraints = false
+        topBar.addSubview(numberPunctuationStack)
+        let punctMarks = ["。", "？", "！", "…", ".", "、", "“", "”"]
+        var firstPunctButton: UIButton?
+        for mark in punctMarks {
+            let button = UIButton(type: .system)
+            button.setTitle(mark, for: .normal)
+            button.titleLabel?.font = .systemFont(ofSize: 20)
+            button.tintColor = .label
+            button.addAction(UIAction { [weak self] _ in
+                guard let self else { return }
+                self.feedback()
+                self.commitBuffer()
+                self.pendingPaste = nil
+                // Insert exactly the tapped mark: the bar has both
+                // quote halves as separate keys, so no pair completion.
+                self.textDocumentProxy.insertText(mark)
+                self.refreshTopBar()
+            }, for: .touchUpInside)
+            numberPunctuationStack.addArrangedSubview(button)
+            if let firstPunctButton {
+                button.widthAnchor.constraint(
+                    equalTo: firstPunctButton.widthAnchor).isActive = true
+            } else {
+                firstPunctButton = button
+            }
+        }
+        let dismissPunct = UIButton(type: .system)
+        dismissPunct.setTitle("×", for: .normal)
+        dismissPunct.titleLabel?.font = .systemFont(ofSize: 24)
+        dismissPunct.tintColor = .secondaryLabel
+        dismissPunct.widthAnchor.constraint(equalToConstant: 52).isActive = true
+        dismissPunct.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            self.feedback()
+            self.commitBuffer()
+            self.dismissKeyboard()
+        }, for: .touchUpInside)
+        numberPunctuationStack.addArrangedSubview(dismissPunct)
+        NSLayoutConstraint.activate([
+            numberPunctuationStack.topAnchor.constraint(
+                equalTo: topBar.topAnchor),
+            numberPunctuationStack.bottomAnchor.constraint(
+                equalTo: topBar.bottomAnchor),
+            numberPunctuationStack.leadingAnchor.constraint(
+                equalTo: topBar.leadingAnchor, constant: 6),
+            numberPunctuationStack.trailingAnchor.constraint(
+                equalTo: topBar.trailingAnchor)
         ])
 
         // Nearly opaque: the expanded grid must hide the keys under it.
@@ -540,7 +620,10 @@ final class KeyboardViewController: UIInputViewController {
         if expandButton.currentImage !== chevron {
             expandButton.setImage(chevron, for: .normal)
         }
-        if topBar.isHidden != show { topBar.isHidden = show }
+        // Full-page panels (emoji/clipboard) also hide the top bar;
+        // refreshTopBar must not resurrect it over them.
+        let topHidden = show || panel == .emoji || panel == .clipboard
+        if topBar.isHidden != topHidden { topBar.isHidden = topHidden }
         leavesView.setPaused(show)
         guard show else { expandSignature = ""; return }
         // Rebuilding the whole grid on every keystroke was a major
@@ -765,6 +848,12 @@ final class KeyboardViewController: UIInputViewController {
         let composing = !buffer.isEmpty || !calcCandidates.isEmpty
             || !assocSuggestions.isEmpty || pendingPaste != nil
         let toolbarHidden = composing || punctuationBarVisible
+            || panel == .numbers
+        let punctHidden = !(panel == .numbers && !composing
+                            && !punctuationBarVisible)
+        if numberPunctuationStack.isHidden != punctHidden {
+            numberPunctuationStack.isHidden = punctHidden
+        }
         if toolbarStack.isHidden != toolbarHidden {
             toolbarStack.isHidden = toolbarHidden
         }
@@ -1091,6 +1180,7 @@ final class KeyboardViewController: UIInputViewController {
         ])
         updateReturnKeyTitle()
         updateToggleTitles()
+        refreshTopBar()
     }
 
     private func rowStack(_ views: [UIView], spacing: CGFloat = 5) -> UIStackView {
@@ -1481,13 +1571,17 @@ final class KeyboardViewController: UIInputViewController {
         return verticalStack([row1, row2, row3, bottom])
     }
 
-    /// Number pad in a nine-grid layout, with a symbol-page key.
+    /// Number pad in the WeChat nine-grid layout: scrollable gray
+    /// symbol column (@ % - + / x ÷ = ...) on the left over a fixed
+    /// green back key, white 1-9 and
+    /// 符号/0/. in the middle, gray delete/空格/emoji/换行 on the
+    /// right. The punctuation bar lives in the top bar (setupTopBar).
     private func buildNumbers() -> UIView {
         func padKey(_ title: String, function: Bool = false,
-                    alternate: String? = nil,
+                    alternate: String? = nil, fontSize: CGFloat? = nil,
                     action: @escaping () -> Void) -> KeyButton {
             let key = KeyButton(title: title, alternate: alternate,
-                                fontSize: function ? 17 : 24)
+                                fontSize: fontSize ?? (function ? 17 : 24))
             key.keyBackground = function ? functionKeyColor : keyColor
             key.setTitleColor(.label)
             key.onTap = { [weak self] in
@@ -1504,51 +1598,158 @@ final class KeyboardViewController: UIInputViewController {
             attachCursorDrag(to: key)
             return key
         }
-        func insertKey(_ text: String, alternate: String? = nil) -> KeyButton {
-            padKey(text, alternate: alternate) { [weak self] in
-                self?.appendCalc(text)
+        func insertKey(_ text: String, alternate: String? = nil,
+                       function: Bool = false,
+                       fontSize: CGFloat? = nil) -> KeyButton {
+            let key = padKey(text, function: function,
+                             alternate: alternate, fontSize: fontSize) {
+                [weak self] in self?.appendCalc(text)
             }
+            // Digits/operators fire on touch-down like letter keys:
+            // waiting for touchesEnded made the nine-grid pad feel
+            // laggy next to the letter keyboard. Swipe-up alternate
+            // (+ -> x, - -> ÷) and cursor drag undo the touch-down
+            // insert first, same contract as letter keys.
+            key.firesOnTouchDown = true
+            key.onUndoTouchDown = { [weak self] in
+                guard let self, self.calcBuffer.hasSuffix(text),
+                      (self.textDocumentProxy.documentContextBeforeInput
+                        ?? "").hasSuffix(text) else { return }
+                self.calcBuffer.removeLast(text.count)
+                self.textDocumentProxy.deleteBackward()
+                self.refreshTopBar()
+            }
+            return key
         }
-        func gridRow(_ digits: [String], right: UIView) -> UIStackView {
-            let keys = digits.map { insertKey($0) }
-            let row = rowStack(keys + [right])
-            if let first = keys.first {
-                keys.dropFirst().forEach {
-                    $0.widthAnchor.constraint(equalTo: first.widthAnchor).isActive = true
+        // Left gray column: a vertically scrollable symbol strip
+        // (WeChat style) spanning the first three digit rows, with
+        // the green back key fixed below it. More symbols (/ x ÷ =
+        // etc.) sit below @ % - + and are reached by scrolling.
+        let symbolScroll = UIScrollView()
+        symbolScroll.showsVerticalScrollIndicator = false
+        symbolScroll.showsHorizontalScrollIndicator = false
+        // Scrolling must win over a tap: cancel the key touch once
+        // the strip starts moving so symbols are not inserted while
+        // scrolling. Taps still register on touch-up.
+        symbolScroll.canCancelContentTouches = true
+        symbolScroll.delaysContentTouches = false
+        let leftSymbols = ["@", "%", "-", "+", "/", "×", "÷", "=",
+                           "(", ")", "#", "*"]
+        let symbolHeight: CGFloat = 44
+        for (index, symbol) in leftSymbols.enumerated() {
+            let key: KeyButton
+            if symbol == "@" {
+                key = padKey("@", function: true, fontSize: 20) {
+                    [weak self] in
+                    guard let self else { return }
+                    self.commitBuffer()
+                    self.pendingPaste = nil
+                    self.textDocumentProxy.insertText("@")
+                    self.refreshTopBar()
                 }
-            }
-            right.widthAnchor.constraint(equalToConstant: 76).isActive = true
-            return row
-        }
-        let deleteKey = makeDeleteKey()
-        let row1 = gridRow(["1", "2", "3"], right: deleteKey)
-        let row2 = gridRow(["4", "5", "6"], right: insertKey("-", alternate: "÷"))
-        let row3 = gridRow(["7", "8", "9"], right: insertKey("+", alternate: "×"))
-        let symbolKey = padKey("符", function: true) { [weak self] in
-            self?.showPanel(.symbols)
-        }
-        let equalsKey = padKey("=") { [weak self] in
-            guard let self else { return }
-            if let first = self.calcCandidates.first {
-                self.selectCalcCandidate(first)
             } else {
-                self.appendCalc("=")
+                // Calculator input path, same as before for % - +;
+                // / x ÷ = and friends join it so expressions typed
+                // from this column still produce calc candidates.
+                key = insertKey(symbol, function: true, fontSize: 20)
             }
+            // In a scrollable column a key must not fire on
+            // touch-down (that would insert before the scroll can
+            // cancel it) and must not start cursor sliding.
+            key.firesOnTouchDown = false
+            key.onUndoTouchDown = nil
+            key.onDragBegan = nil
+            key.onDragChanged = nil
+            key.onDragEnded = nil
+            key.onDragArmed = nil
+            key.layer.cornerRadius = 6
+            key.frame = CGRect(
+                x: 0, y: CGFloat(index) * (symbolHeight + 1),
+                width: 68, height: symbolHeight)
+            symbolScroll.addSubview(key)
         }
-        let row4 = rowStack([symbolKey, insertKey("0"), insertKey("."),
-                             equalsKey])
-        let row4Keys = Array(row4.arrangedSubviews.dropLast())
-        if let first = row4Keys.first {
-            row4Keys.dropFirst().forEach {
-                $0.widthAnchor.constraint(equalTo: first.widthAnchor).isActive = true
-            }
-        }
-        row4.arrangedSubviews.last?.widthAnchor
-            .constraint(equalToConstant: 76).isActive = true
-        let bottom = buildBottomRow(leftTitle: "双拼") { [weak self] in
+        symbolScroll.contentSize = CGSize(
+            width: 68,
+            height: CGFloat(leftSymbols.count) * (symbolHeight + 1) - 1)
+        let backKey = KeyButton(title: "←", fontSize: 22)
+        backKey.keyBackground = UIColor(
+            red: 0.03, green: 0.76, blue: 0.38, alpha: 1)
+        backKey.solidBackground = true
+        backKey.highlightedBackground = UIColor(
+            red: 0.02, green: 0.62, blue: 0.31, alpha: 1)
+        backKey.setTitleColor(.white)
+        backKey.onTap = { [weak self] in
+            self?.feedback()
             self?.showPanel(.letters)
         }
-        return verticalStack([row1, row2, row3, row4, bottom], spacing: 7)
+        attachCursorDrag(to: backKey)
+        let leftStack = UIStackView(arrangedSubviews: [symbolScroll, backKey])
+        leftStack.axis = .vertical
+        leftStack.spacing = 6
+        leftStack.distribution = .fill
+        leftStack.widthAnchor.constraint(equalToConstant: 68).isActive = true
+        // Middle white digits.
+        let symbolKey = padKey("符号", fontSize: 17) { [weak self] in
+            self?.showPanel(.symbols)
+        }
+        let middleRows: [[UIView]] = [
+            ["1", "2", "3"].map { insertKey($0) },
+            ["4", "5", "6"].map { insertKey($0) },
+            ["7", "8", "9"].map { insertKey($0) },
+            [symbolKey, insertKey("0"), insertKey(".")]
+        ]
+        let middleRowStacks = middleRows.map { row -> UIStackView in
+            let stack = rowStack(row, spacing: 6)
+            stack.distribution = .fillEqually
+            return stack
+        }
+        let middleStack = UIStackView(arrangedSubviews: middleRowStacks)
+        middleStack.axis = .vertical
+        middleStack.spacing = 6
+        middleStack.distribution = .fillEqually
+        // Right gray column.
+        let deleteKey = makeDeleteKey()
+        let spaceKey = KeyButton(title: "空格", fontSize: 17)
+        spaceKey.keyBackground = functionKeyColor
+        spaceKey.setTitleColor(.label)
+        // spaceTapped does its own haptic and commits a pending
+        // calculation candidate first, like the letter space key.
+        spaceKey.onTap = { [weak self] in self?.spaceTapped() }
+        attachCursorDrag(to: spaceKey)
+        let emojiKey = padKey("☺︎", function: true, fontSize: 24) {
+            [weak self] in
+            self?.emojiReturnPanel = .numbers
+            self?.showPanel(.emoji)
+        }
+        let returnKey = padKey("换行", function: true, fontSize: 17) {
+            [weak self] in self?.returnTapped()
+        }
+        returnKey.onLongPress = { [weak self] in self?.newlineTapped() }
+        returnButton = returnKey
+        let rightStack = UIStackView(
+            arrangedSubviews: [deleteKey, spaceKey, emojiKey, returnKey])
+        rightStack.axis = .vertical
+        rightStack.spacing = 6
+        rightStack.distribution = .fillEqually
+        rightStack.widthAnchor.constraint(equalToConstant: 68).isActive = true
+        let outer = UIStackView(
+            arrangedSubviews: [leftStack, middleStack, rightStack])
+        outer.axis = .horizontal
+        outer.spacing = 6
+        outer.distribution = .fill
+        outer.alignment = .fill
+        outer.isLayoutMarginsRelativeArrangement = true
+        outer.layoutMargins = UIEdgeInsets(
+            top: 4, left: 6, bottom: 6, right: 6)
+        // Symbol strip ends where the 7-9 row ends; the green back
+        // key lines up with the 符号/0/. row.
+        NSLayoutConstraint.activate([
+            symbolScroll.bottomAnchor.constraint(
+                equalTo: middleRowStacks[2].bottomAnchor),
+            backKey.topAnchor.constraint(
+                equalTo: middleRowStacks[3].topAnchor)
+        ])
+        return outer
     }
 
     private func buildPanelWithBottomBar(panelView: UIView) -> UIView {
@@ -1574,7 +1775,10 @@ final class KeyboardViewController: UIInputViewController {
 
     private func makeEmojiPanel() -> UIView {
         let panelView = EmojiPanelView()
-        panelView.onBack = { [weak self] in self?.showPanel(.letters) }
+        panelView.onBack = { [weak self] in
+            guard let self else { return }
+            self.showPanel(self.emojiReturnPanel)
+        }
         panelView.onDelete = { [weak self] in _ = self?.deleteStep() }
         panelView.onPick = { [weak self] emoji in
             guard let self else { return }
@@ -1703,6 +1907,9 @@ final class KeyboardViewController: UIInputViewController {
         calcBuffer = ""
         clearLLMSuggestions(refresh: false)
         if chineseMode && !shiftOn && !capsLock {
+            // A fresh composition must not inherit picks from an
+            // abandoned one (partial pick, then the rest deleted).
+            if buffer.isEmpty { resetComposingPicks() }
             if buffer.count < 24 {
                 buffer += letter.lowercased()
                 refreshCandidates()
@@ -1749,7 +1956,11 @@ final class KeyboardViewController: UIInputViewController {
         commitBuffer(clearCalc: false)
         textDocumentProxy.insertText(text)
         calcBuffer += text
-        refreshTopBar()
+        // Pure digit entry with no calculation result and no strip
+        // currently shown needs no top-bar rebuild per key.
+        if !calcCandidates.isEmpty || !candidateContainer.isHidden {
+            refreshTopBar()
+        }
     }
 
     private func spaceTapped() {
@@ -1888,6 +2099,7 @@ final class KeyboardViewController: UIInputViewController {
         textDocumentProxy.insertText(buffer)
         markedTextActive = false
         buffer = ""
+        resetComposingPicks()
         refreshCandidates()
         refreshTopBar()
     }
@@ -1896,23 +2108,41 @@ final class KeyboardViewController: UIInputViewController {
         textDocumentProxy.insertText(PinyinDisplay.fullPinyin(for: buffer))
         markedTextActive = false
         buffer = ""
+        resetComposingPicks()
         refreshCandidates()
+    }
+
+    private func resetComposingPicks() {
+        composingPickCode = ""
+        composingPickText = ""
+        composingPickCount = 0
     }
 
     private func selectCandidate(_ candidate: Candidate) {
         textDocumentProxy.insertText(candidate.text)
         markedTextActive = false
         Engine.shared.learn(candidate.text)
-        Engine.shared.learnPhrase(
-            code: String(buffer.prefix(
-                min(candidate.consumed, buffer.count))),
-            text: candidate.text)
+        let pickedCode = String(buffer.prefix(
+            min(candidate.consumed, buffer.count)))
+        Engine.shared.learnPhrase(code: pickedCode, text: candidate.text)
         Engine.shared.learnSentence(candidate.text)
         Engine.shared.learnBigram(previous: lastCommittedWord, next: candidate.text)
         lastCommittedWord = candidate.text
+        composingPickCode += pickedCode
+        composingPickText += candidate.text
+        composingPickCount += 1
         buffer = String(buffer.dropFirst(candidate.consumed))
         refreshCandidates()
         if buffer.isEmpty {
+            // The composition is finished. If it took several
+            // partial picks to assemble, remember the whole
+            // hand-made word under the full code that was typed
+            // (bibi -> 屄屄), not just each fragment.
+            if composingPickCount > 1 {
+                Engine.shared.learnPhrase(
+                    code: composingPickCode, text: composingPickText)
+            }
+            resetComposingPicks()
             showLocalAssociations()
             scheduleLLMPrediction()
         }
