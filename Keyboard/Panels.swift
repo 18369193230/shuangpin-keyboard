@@ -271,7 +271,28 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
     }
 
     // Sections by day, WeChat style.
-    private var sections: [(title: String, items: [ClipboardItem])] {
+    //
+    // The today/yesterday/earlier split walks the whole history and
+    // asks Calendar about every item, and the table's data source reads
+    // sections several times per cell. Compute the split once per
+    // (history revision, calendar day) and reuse it; the "N days ago"
+    // title is still evaluated on every read, as before.
+    private var groupsCache: (today: [ClipboardItem],
+                              yesterday: [ClipboardItem],
+                              earlier: [ClipboardItem]) = ([], [], [])
+    private var groupsCacheRevision = -1
+    private var groupsCacheDayStart = Date.distantFuture
+    private var groupsCacheDayEnd = Date.distantPast
+
+    private var sectionGroups: (today: [ClipboardItem],
+                                yesterday: [ClipboardItem],
+                                earlier: [ClipboardItem]) {
+        let now = Date()
+        let revision = ClipboardStore.shared.revision
+        if revision == groupsCacheRevision,
+           now >= groupsCacheDayStart, now < groupsCacheDayEnd {
+            return groupsCache
+        }
         let calendar = Calendar.current
         var today: [ClipboardItem] = []
         var yesterday: [ClipboardItem] = []
@@ -281,13 +302,29 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
             else if calendar.isDateInYesterday(item.date) { yesterday.append(item) }
             else { earlier.append(item) }
         }
+        groupsCache = (today, yesterday, earlier)
+        groupsCacheRevision = revision
+        if let day = calendar.dateInterval(of: .day, for: now) {
+            groupsCacheDayStart = day.start
+            groupsCacheDayEnd = day.end
+        } else {
+            // No usable day window: never reuse.
+            groupsCacheDayStart = .distantFuture
+            groupsCacheDayEnd = .distantPast
+        }
+        return groupsCache
+    }
+
+    private var sections: [(title: String, items: [ClipboardItem])] {
+        let calendar = Calendar.current
+        let groups = sectionGroups
         var result: [(String, [ClipboardItem])] = []
-        if !today.isEmpty { result.append(("今天", today)) }
-        if !yesterday.isEmpty { result.append(("昨天", yesterday)) }
-        if !earlier.isEmpty {
+        if !groups.today.isEmpty { result.append(("今天", groups.today)) }
+        if !groups.yesterday.isEmpty { result.append(("昨天", groups.yesterday)) }
+        if !groups.earlier.isEmpty {
             let days = max(1, calendar.dateComponents(
-                [.day], from: earlier[0].date, to: Date()).day ?? 1)
-            result.append(("以下为 \(days) 天前的内容", earlier))
+                [.day], from: groups.earlier[0].date, to: Date()).day ?? 1)
+            result.append(("以下为 \(days) 天前的内容", groups.earlier))
         }
         return result
     }

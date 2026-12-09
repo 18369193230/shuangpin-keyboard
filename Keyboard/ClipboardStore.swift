@@ -14,6 +14,9 @@ final class ClipboardStore {
     static let shared = ClipboardStore()
 
     private(set) var items: [ClipboardItem] = []
+    /// Bumped on every change to items, so views can tell whether the
+    /// history changed without comparing its contents.
+    private(set) var revision = 0
     private var lastChangeCount: Int
     private let fileURL: URL
     private let defaults = UserDefaults.standard
@@ -71,6 +74,7 @@ final class ClipboardStore {
     }
 
     func add(_ text: String) {
+        revision &+= 1
         items.removeAll { $0.text == text }
         items.insert(ClipboardItem(text: text, date: Date()), at: 0)
         if items.count > maxItems {
@@ -82,11 +86,13 @@ final class ClipboardStore {
 
     func remove(at index: Int) {
         guard items.indices.contains(index) else { return }
+        revision &+= 1
         items.remove(at: index)
         save()
     }
 
     func clear() {
+        revision &+= 1
         items = []
         save()
     }
