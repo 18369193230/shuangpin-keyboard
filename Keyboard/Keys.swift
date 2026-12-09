@@ -4,7 +4,9 @@ import UIKit
 func makeGlassView() -> UIVisualEffectView? {
     if #available(iOS 26.0, *) {
         let effect = UIGlassEffect(style: .regular)
-        effect.isInteractive = true
+        // Non-interactive: interactive glass tracks touches and forces
+        // every key to recomposite continuously, which made typing lag.
+        effect.isInteractive = false
         effect.tintColor = UIColor.white.withAlphaComponent(0.35)
         let view = UIVisualEffectView(effect: effect)
         view.isUserInteractionEnabled = false
@@ -133,7 +135,7 @@ final class KeyButton: UIControl {
         // Physical key travel: sink slightly and lose the drop shadow.
         transform = highlighted
             ? CGAffineTransform(scaleX: 0.96, y: 0.94) : .identity
-        layer.shadowOpacity = highlighted ? 0.05 : 0.28
+        layer.shadowOpacity = highlighted ? 0.05 : (glassView == nil ? 0.28 : 0.12)
         layer.shadowOffset = CGSize(width: 0, height: highlighted ? 0.5 : 1.5)
     }
 
@@ -436,7 +438,7 @@ final class DeleteKey: UIControl {
         backgroundColor = highlighted ? UIColor.systemGray2 : (glassView == nil ? keyBackground : .clear)
         transform = highlighted
             ? CGAffineTransform(scaleX: 0.93, y: 0.90) : .identity
-        layer.shadowOpacity = highlighted ? 0.05 : 0.28
+        layer.shadowOpacity = highlighted ? 0.05 : (glassView == nil ? 0.28 : 0.12)
         layer.shadowOffset = CGSize(width: 0, height: highlighted ? 0.5 : 1.5)
     }
 
