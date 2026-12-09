@@ -1501,6 +1501,7 @@ final class KeyboardViewController: UIInputViewController {
         textDocumentProxy.insertText(candidate.text)
         markedTextActive = false
         Engine.shared.learn(candidate.text)
+        Engine.shared.learnSentence(candidate.text)
         Engine.shared.learnBigram(previous: lastCommittedWord, next: candidate.text)
         lastCommittedWord = candidate.text
         buffer = String(buffer.dropFirst(candidate.consumed))
