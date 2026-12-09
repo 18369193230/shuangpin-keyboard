@@ -30,6 +30,8 @@ final class KeyboardViewController: UIInputViewController {
     private var llmCache: [String: [String]] = [:]
     private var deleteRestoreStack: [DeletedUnit] = []
     private var clipboardTimer: Timer?
+    private var pendingPaste: String?
+    private var lastPasteboardCount = -1
     private var punctuationBarVisible = false
     private var candidateExpanded = false
     private var expandSingleOnly = false
@@ -121,10 +123,12 @@ final class KeyboardViewController: UIInputViewController {
         super.viewWillAppear(animated)
         hapticGenerator.prepare()
         ClipboardStore.shared.captureIfChanged(hasFullAccess: hasFullAccess)
+        checkPendingPaste()
         clipboardTimer?.invalidate()
         clipboardTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             guard let self else { return }
             ClipboardStore.shared.captureIfChanged(hasFullAccess: self.hasFullAccess)
+            self.checkPendingPaste()
             if self.panel == .clipboard {
                 self.clipboardPanel?.hasFullAccess = self.hasFullAccess
                 self.clipboardPanel?.reload()
@@ -134,6 +138,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     override func viewWillDisappear(_ animated: Bool) {
+        pendingPaste = nil
         super.viewWillDisappear(animated)
         clipboardTimer?.invalidate()
         clipboardTimer = nil
@@ -537,11 +542,22 @@ final class KeyboardViewController: UIInputViewController {
         return ["\(expression)=\(result)", result]
     }
 
+    private func checkPendingPaste() {
+        let count = UIPasteboard.general.changeCount
+        guard count != lastPasteboardCount else { return }
+        lastPasteboardCount = count
+        guard hasFullAccess,
+              let text = UIPasteboard.general.string,
+              !text.isEmpty else { return }
+        pendingPaste = text
+        refreshTopBar()
+    }
+
     private func refreshTopBar() {
         if buffer.isEmpty { candidateExpanded = false }
         refreshExpandOverlay()
         let composing = !buffer.isEmpty || !calcCandidates.isEmpty
-            || !assocSuggestions.isEmpty
+            || !assocSuggestions.isEmpty || pendingPaste != nil
         toolbarStack.isHidden = composing || punctuationBarVisible
         candidateContainer.isHidden = !composing && !punctuationBarVisible
         candidateStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
@@ -561,6 +577,20 @@ final class KeyboardViewController: UIInputViewController {
             return
         }
         guard composing else { return }
+        if buffer.isEmpty, let paste = pendingPaste {
+            let button = candidateButton(title: paste)
+            button.setTitleColor(UIColor.systemGreen, for: .normal)
+            button.addAction(UIAction { [weak self] _ in
+                guard let self else { return }
+                self.feedback()
+                self.pendingPaste = nil
+                self.textDocumentProxy.insertText(paste)
+                self.refreshTopBar()
+            }, for: .touchUpInside)
+            candidateStack.addArrangedSubview(button)
+            candidateScroll.setContentOffset(.zero, animated: false)
+            return
+        }
         if buffer.isEmpty, calcCandidates.isEmpty, !assocSuggestions.isEmpty {
             for title in assocSuggestions {
                 let button = candidateButton(title: title)
@@ -755,11 +785,11 @@ final class KeyboardViewController: UIInputViewController {
 
     /// Natural-code final （韵母） shown under each main letter as a hint.
     private static let finalHints: [String: String] = [
-        "Q": "iu", "W": "ia/ua", "E": "e", "R": "uan", "T": "üe",
-        "Y": "ing/uai", "U": "u", "I": "i", "O": "uo", "P": "un",
+        "Q": "iu", "W": "ia/ua", "E": "ei", "R": "uan", "T": "üe",
+        "Y": "ing/uai", "U": "sh", "I": "ch", "O": "uo", "P": "un",
         "A": "a", "S": "ong", "D": "uang", "F": "en", "G": "eng",
         "H": "ang", "J": "an", "K": "ao", "L": "ai",
-        "Z": "ei", "X": "ie", "C": "iao", "V": "ü/ui", "B": "ou",
+        "Z": "ei", "X": "ie", "C": "iao", "V": "zh", "B": "ou",
         "N": "in", "M": "ian"
     ]
 
@@ -937,8 +967,10 @@ final class KeyboardViewController: UIInputViewController {
                 textDocumentProxy.adjustTextPosition(byCharacterOffset: clamped)
             }
         }
-        let stepsY = Int(dy / 45)
-        cursorDragRemainderY = dy - CGFloat(stepsY) * 45
+        // Vertical line jumps only on clearly vertical drags, so a
+        // diagonal horizontal slide does not throw the cursor lines away.
+        let stepsY = abs(dy) > abs(dx) * 1.5 ? Int(dy / 45) : 0
+        cursorDragRemainderY = stepsY == 0 ? 0 : dy - CGFloat(stepsY) * 45
         if stepsY != 0 {
             for _ in 0..<abs(stepsY) {
                 moveCursorOneLine(down: stepsY > 0)
@@ -1270,6 +1302,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func letterTapped(_ letter: String) {
+        pendingPaste = nil
         feedback()
         calcBuffer = ""
         clearLLMSuggestions()
