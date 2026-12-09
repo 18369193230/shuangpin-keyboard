@@ -10,11 +10,17 @@ private final class CandidateButton: UIButton {
     static var suppressTapUntil: Date?
     override init(frame: CGRect) {
         super.init(frame: frame)
+        // Fire on touch-down like the letter keys: touchUpInside
+        // was cancelled by finger micro-movement, strip pan moving
+        // content under the finger, or a deferred candidate
+        // refresh rebuilding frames between down and up -- all
+        // read as insensitive candidate taps. Drag suppression
+        // still applies: a tap right after a strip drag is eaten.
         addAction(UIAction { [weak self] _ in
             if let until = CandidateButton.suppressTapUntil,
                Date() < until { return }
             self?.onTap?()
-        }, for: .touchUpInside)
+        }, for: .touchDown)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
@@ -436,7 +442,6 @@ final class KeyboardViewController: UIInputViewController {
         // only when candidates > 6.
         expandTouchOverlay.backgroundColor = .clear
         expandTouchOverlay.isHidden = true
-        expandTouchOverlay.isExclusiveTouch = true
         expandTouchOverlay.translatesAutoresizingMaskIntoConstraints = false
         expandTouchOverlay.onTouchDown = { [weak self] in
             guard let self, !self.buffer.isEmpty,
