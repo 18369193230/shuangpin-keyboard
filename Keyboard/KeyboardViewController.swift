@@ -94,7 +94,8 @@ final class KeyboardViewController: UIInputViewController {
     private weak var spaceButton: KeyButton?
     private weak var returnButton: KeyButton?
     private weak var clipboardPanel: ClipboardPanelView?
-    private var candidateButtonPool: [CandidateButton] = []
+    private var stripButtons: [CandidateButton] = []
+    private var lastMarkedDisplay: String?
     private var chevronDownImage: UIImage?
     private var chevronUpImage: UIImage?
     private var calcCacheKey: String?
@@ -260,7 +261,9 @@ final class KeyboardViewController: UIInputViewController {
         ])
         candidateContainer.axis = .horizontal
         candidateContainer.spacing = 8
-        candidateContainer.alignment = .center
+        // .fill, not .center: with .center the expand button's height
+        // collapsed to its chevron image (~18pt) and was hard to tap.
+        candidateContainer.alignment = .fill
         candidateContainer.translatesAutoresizingMaskIntoConstraints = false
         candidateContainer.addArrangedSubview(candidateScroll)
         let expandConfig = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
@@ -268,8 +271,17 @@ final class KeyboardViewController: UIInputViewController {
             UIImage(systemName: "chevron.down", withConfiguration: expandConfig),
             for: .normal)
         expandButton.tintColor = .secondaryLabel
-        expandButton.widthAnchor.constraint(equalToConstant: 64).isActive = true
-        expandButton.contentVerticalAlignment = .fill
+        // Big fixed hit area: 80pt wide x full top-bar height. The
+        // button is a sibling of (not inside) the candidate scroll
+        // view, and required compression resistance keeps the scroll
+        // view from squeezing it, so touches here never scroll.
+        expandButton.widthAnchor.constraint(equalToConstant: 80).isActive = true
+        expandButton.heightAnchor.constraint(equalToConstant: 46).isActive = true
+        expandButton.setContentCompressionResistancePriority(
+            .required, for: .horizontal)
+        expandButton.setContentHuggingPriority(.required, for: .horizontal)
+        candidateScroll.setContentCompressionResistancePriority(
+            .defaultLow, for: .horizontal)
         expandButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
             self.candidateExpanded.toggle()
@@ -340,11 +352,11 @@ final class KeyboardViewController: UIInputViewController {
         expandOverlay.addSubview(collapse)
         NSLayoutConstraint.activate([
             collapse.trailingAnchor.constraint(
-                equalTo: expandOverlay.trailingAnchor, constant: -8),
+                equalTo: expandOverlay.trailingAnchor),
             collapse.topAnchor.constraint(
-                equalTo: expandOverlay.topAnchor, constant: 2),
-            collapse.widthAnchor.constraint(equalToConstant: 40),
-            collapse.heightAnchor.constraint(equalToConstant: 38)
+                equalTo: expandOverlay.topAnchor),
+            collapse.widthAnchor.constraint(equalToConstant: 80),
+            collapse.heightAnchor.constraint(equalToConstant: 42)
         ])
         let expandDelete = UIButton(type: .system)
         expandDelete.setTitle("⌫", for: .normal)
@@ -427,15 +439,28 @@ final class KeyboardViewController: UIInputViewController {
     /// rows over the keyboard area instead of one long horizontal strip.
     private func refreshExpandOverlay() {
         let show = candidateExpanded && !buffer.isEmpty && !candidates.isEmpty
-        expandOverlay.isHidden = !show
+        // Guard every assignment: this runs on each keystroke, and
+        // re-setting hidden/alpha/image invalidates layout needlessly.
+        if expandOverlay.isHidden == show { expandOverlay.isHidden = !show }
         // Expanded grid replaces the candidate strip; otherwise its
         // first row duplicates the strip above it.
-        candidateScroll.alpha = show ? 0 : 1
-        candidateScroll.isUserInteractionEnabled = !show
-        expandButton.isHidden = buffer.isEmpty || candidates.count <= 6
-        clearAssocButton.isHidden = !(buffer.isEmpty && calcCandidates.isEmpty
-                                      && (!assocSuggestions.isEmpty
-                                          || pendingPaste != nil))
+        let stripAlpha: CGFloat = show ? 0 : 1
+        if candidateScroll.alpha != stripAlpha {
+            candidateScroll.alpha = stripAlpha
+        }
+        if candidateScroll.isUserInteractionEnabled == show {
+            candidateScroll.isUserInteractionEnabled = !show
+        }
+        let expandHidden = buffer.isEmpty || candidates.count <= 6
+        if expandButton.isHidden != expandHidden {
+            expandButton.isHidden = expandHidden
+        }
+        let clearHidden = !(buffer.isEmpty && calcCandidates.isEmpty
+                            && (!assocSuggestions.isEmpty
+                                || pendingPaste != nil))
+        if clearAssocButton.isHidden != clearHidden {
+            clearAssocButton.isHidden = clearHidden
+        }
         if chevronDownImage == nil {
             let config = UIImage.SymbolConfiguration(
                 pointSize: 15, weight: .semibold)
@@ -444,10 +469,11 @@ final class KeyboardViewController: UIInputViewController {
             chevronUpImage = UIImage(systemName: "chevron.up",
                                      withConfiguration: config)
         }
-        expandButton.setImage(
-            candidateExpanded ? chevronUpImage : chevronDownImage,
-            for: .normal)
-        topBar.isHidden = show
+        let chevron = candidateExpanded ? chevronUpImage : chevronDownImage
+        if expandButton.currentImage !== chevron {
+            expandButton.setImage(chevron, for: .normal)
+        }
+        if topBar.isHidden != show { topBar.isHidden = show }
         leavesView.setPaused(show)
         guard show else { expandSignature = ""; return }
         // Rebuilding the whole grid on every keystroke was a major
@@ -633,138 +659,191 @@ final class KeyboardViewController: UIInputViewController {
         if candidateExpanded, !buffer.isEmpty, !candidates.isEmpty { return }
         let composing = !buffer.isEmpty || !calcCandidates.isEmpty
             || !assocSuggestions.isEmpty || pendingPaste != nil
-        toolbarStack.isHidden = composing || punctuationBarVisible
-        candidateContainer.isHidden = !composing && !punctuationBarVisible
-        for subview in candidateStack.arrangedSubviews {
-            if let button = subview as? CandidateButton,
-               candidateButtonPool.count < 24 {
-                button.onTap = nil
-                candidateButtonPool.append(button)
-            }
-            subview.removeFromSuperview()
+        let toolbarHidden = composing || punctuationBarVisible
+        if toolbarStack.isHidden != toolbarHidden {
+            toolbarStack.isHidden = toolbarHidden
+        }
+        let containerHidden = !composing && !punctuationBarVisible
+        if candidateContainer.isHidden != containerHidden {
+            candidateContainer.isHidden = containerHidden
         }
         if punctuationBarVisible {
-            for mark in ["。", "？", "！", "、", "；", "：", "…", "—", "《", "》", "「", "」", "（", "）"] {
-                let button = candidateButton(pooled: true, title: mark)
+            let marks = ["。", "？", "！", "、", "；", "：", "…", "—",
+                         "《", "》", "「", "」", "（", "）"]
+            setStrip(count: marks.count) { button, index in
+                styleStripButton(button, title: marks[index],
+                                 green: false, semibold: false)
+                button.tag = index
                 button.onTap = { [weak self] in
                     guard let self else { return }
                     self.punctuationBarVisible = false
                     self.commitBuffer()
-                    self.insertPairedSymbol(mark)
+                    self.insertPairedSymbol(marks[index])
                     self.refreshTopBar()
                 }
-                candidateStack.addArrangedSubview(button)
             }
-            candidateScroll.setContentOffset(.zero, animated: false)
             return
         }
-        guard composing else { return }
+        guard composing else {
+            setStrip(count: 0) { _, _ in }
+            return
+        }
         if buffer.isEmpty, let paste = pendingPaste {
-            let button = candidateButton(pooled: true, title: paste)
-            button.setTitleColor(UIColor.systemGreen, for: .normal)
-            button.onTap = { [weak self] in
-                guard let self else { return }
-                self.feedback()
-                self.pendingPaste = nil
-                self.textDocumentProxy.insertText(paste)
-                self.refreshTopBar()
-            }
-            candidateStack.addArrangedSubview(button)
-            candidateScroll.setContentOffset(.zero, animated: false)
-            return
-        }
-        if buffer.isEmpty, calcCandidates.isEmpty, !assocSuggestions.isEmpty {
-            for title in assocSuggestions {
-                let button = candidateButton(pooled: true, title: title)
-                if llmMarkedWords.contains(title) {
-                    // Small sparkle marker for large-model suggestions.
-                    let text = NSMutableAttributedString(
-                        string: title,
-                        attributes: [.font: UIFont.systemFont(ofSize: 20),
-                                     .foregroundColor: UIColor.label])
-                    text.append(NSAttributedString(
-                        string: "✦",
-                        attributes: [.font: UIFont.systemFont(ofSize: 10),
-                                     .foregroundColor: UIColor.systemGreen,
-                                     .baselineOffset: 8]))
-                    button.setAttributedTitle(text, for: .normal)
-                }
+            setStrip(count: 1) { button, _ in
+                styleStripButton(button, title: paste,
+                                 green: true, semibold: false)
+                button.tag = 0
                 button.onTap = { [weak self] in
                     guard let self else { return }
                     self.feedback()
-                    self.selectAssoc(title)
+                    self.pendingPaste = nil
+                    self.textDocumentProxy.insertText(paste)
+                    self.refreshTopBar()
                 }
-                candidateStack.addArrangedSubview(button)
             }
-            candidateScroll.setContentOffset(.zero, animated: false)
+            return
+        }
+        if buffer.isEmpty, calcCandidates.isEmpty, !assocSuggestions.isEmpty {
+            setStrip(count: assocSuggestions.count) { button, index in
+                let title = assocSuggestions[index]
+                if llmMarkedWords.contains(title) {
+                    // Small sparkle marker for large-model suggestions.
+                    if button.currentTitle != title {
+                        button.setTitle(title, for: .normal)
+                    }
+                    if button.currentAttributedTitle?.string != title + "✦" {
+                        let text = NSMutableAttributedString(
+                            string: title,
+                            attributes: [.font: UIFont.systemFont(ofSize: 20),
+                                         .foregroundColor: UIColor.label])
+                        text.append(NSAttributedString(
+                            string: "✦",
+                            attributes: [.font: UIFont.systemFont(ofSize: 10),
+                                         .foregroundColor: UIColor.systemGreen,
+                                         .baselineOffset: 8]))
+                        button.setAttributedTitle(text, for: .normal)
+                    }
+                } else {
+                    styleStripButton(button, title: title,
+                                     green: false, semibold: false)
+                }
+                button.tag = index
+                button.onTap = { [weak self, weak button] in
+                    guard let self, let button,
+                          assocSuggestions.indices.contains(button.tag)
+                    else { return }
+                    self.feedback()
+                    self.selectAssoc(assocSuggestions[button.tag])
+                }
+            }
             return
         }
         if buffer.isEmpty, !calcCandidates.isEmpty {
-            for (offset, title) in calcCandidates.enumerated() {
-                let button = candidateButton(pooled: true, title: title)
-                if offset == 0 {
-                    button.setTitleColor(UIColor.systemGreen, for: .normal)
-                    button.titleLabel?.font = .systemFont(ofSize: 20, weight: .semibold)
-                }
-                button.tag = offset
+            setStrip(count: calcCandidates.count) { button, index in
+                styleStripButton(button, title: calcCandidates[index],
+                                 green: index == 0, semibold: index == 0)
+                button.tag = index
                 button.onTap = { [weak self, weak button] in
                     guard let button else { return }
                     self?.calcCandidateTapped(button)
                 }
-                candidateStack.addArrangedSubview(button)
             }
-            candidateScroll.setContentOffset(.zero, animated: false)
             return
         }
         if !Engine.shared.hasDictionary {
-            let button = candidateButton(pooled: true, title: "未导入词库，点此一键导入")
-            button.setTitleColor(UIColor.systemGreen, for: .normal)
-            button.onTap = { [weak self] in
-                self?.showPanel(.settings)
+            setStrip(count: 1) { button, _ in
+                styleStripButton(button, title: "未导入词库，点此一键导入",
+                                 green: true, semibold: false)
+                button.tag = 0
+                button.onTap = { [weak self] in
+                    self?.showPanel(.settings)
+                }
             }
-            candidateStack.addArrangedSubview(button)
-            candidateScroll.setContentOffset(.zero, animated: false)
             return
         }
-        for (offset, candidate) in candidates.prefix(20).enumerated() {
-            let button = candidateButton(pooled: true, title: candidate.text)
-            if offset == 0 {
-                button.setTitleColor(UIColor.systemGreen, for: .normal)
-                button.titleLabel?.font = .systemFont(ofSize: 20, weight: .semibold)
-            }
-            button.tag = offset
+        setStrip(count: min(candidates.count, 20)) { button, index in
+            styleStripButton(button, title: candidates[index].text,
+                             green: index == 0, semibold: index == 0)
+            button.tag = index
             button.onTap = { [weak self, weak button] in
                 guard let button else { return }
                 self?.candidateTapped(button)
             }
-            candidateStack.addArrangedSubview(button)
         }
-        candidateScroll.setContentOffset(.zero, animated: false)
     }
 
-    private func candidateButton(pooled: Bool = false,
-                                 title: String) -> CandidateButton {
-        let button: CandidateButton
-        if pooled, let reused = candidateButtonPool.popLast() {
-            button = reused
-        } else {
-            button = CandidateButton(frame: .zero)
-            let longPress = UILongPressGestureRecognizer(
-                target: self, action: #selector(candidateLongPressed(_:)))
-            longPress.delaysTouchesEnded = false
-            button.addGestureRecognizer(longPress)
+    /// Candidate strip buttons live permanently in the stack and are
+    /// updated in place: tearing down and re-adding up to 20 arranged
+    /// subviews (plus re-measuring every title) on each keystroke was
+    /// a steady main-thread and layout cost.
+    private func setStrip(count: Int,
+                          configure: (CandidateButton, Int) -> Void) {
+        while stripButtons.count < count {
+            let button = makeCandidateButton()
+            stripButtons.append(button)
+            candidateStack.addArrangedSubview(button)
         }
-        button.onTap = nil
-        button.tag = 0
-        button.setAttributedTitle(nil, for: .normal)
-        button.setTitle(title, for: .normal)
-        button.titleLabel?.font = .systemFont(ofSize: 20)
-        button.setTitleColor(.label, for: .normal)
-        button.contentEdgeInsets = UIEdgeInsets(top: 11, left: 12, bottom: 11, right: 12)
+        for (index, button) in stripButtons.enumerated() {
+            if index < count {
+                configure(button, index)
+                if button.isHidden { button.isHidden = false }
+            } else {
+                if !button.isHidden { button.isHidden = true }
+                button.onTap = nil
+            }
+        }
+        if candidateScroll.contentOffset != .zero {
+            candidateScroll.setContentOffset(.zero, animated: false)
+        }
+    }
+
+    private static let stripFont = UIFont.systemFont(ofSize: 20)
+    private static let stripFontSemibold =
+        UIFont.systemFont(ofSize: 20, weight: .semibold)
+
+    /// Only touch properties that actually changed, so unchanged
+    /// buttons keep their measured intrinsic size.
+    private func styleStripButton(_ button: CandidateButton, title: String,
+                                  green: Bool, semibold: Bool) {
+        if button.currentAttributedTitle != nil {
+            button.setAttributedTitle(nil, for: .normal)
+        }
+        if button.currentTitle != title {
+            button.setTitle(title, for: .normal)
+        }
+        let font = semibold ? Self.stripFontSemibold : Self.stripFont
+        if button.titleLabel?.font != font {
+            button.titleLabel?.font = font
+        }
+        let color: UIColor = green ? .systemGreen : .label
+        if button.titleColor(for: .normal) != color {
+            button.setTitleColor(color, for: .normal)
+        }
         // Font shrinking measurement only for long titles.
-        button.titleLabel?.adjustsFontSizeToFitWidth = title.count > 8
+        let shrink = title.count > 8
+        if button.titleLabel?.adjustsFontSizeToFitWidth != shrink {
+            button.titleLabel?.adjustsFontSizeToFitWidth = shrink
+        }
+    }
+
+    private func makeCandidateButton() -> CandidateButton {
+        let button = CandidateButton(frame: .zero)
+        let longPress = UILongPressGestureRecognizer(
+            target: self, action: #selector(candidateLongPressed(_:)))
+        longPress.delaysTouchesEnded = false
+        button.addGestureRecognizer(longPress)
+        button.titleLabel?.font = Self.stripFont
+        button.setTitleColor(.label, for: .normal)
+        button.contentEdgeInsets = UIEdgeInsets(
+            top: 11, left: 12, bottom: 11, right: 12)
         button.titleLabel?.minimumScaleFactor = 0.55
         button.titleLabel?.lineBreakMode = .byClipping
+        return button
+    }
+
+    private func candidateButton(title: String) -> CandidateButton {
+        let button = makeCandidateButton()
+        styleStripButton(button, title: title, green: false, semibold: false)
         return button
     }
 
@@ -1414,7 +1493,6 @@ final class KeyboardViewController: UIInputViewController {
     private let hapticGenerator = UIImpactFeedbackGenerator(style: .rigid)
 
     private func feedback(scale: Double = 1) {
-        leavesView.pauseBriefly()
         guard hasFullAccess, hapticIntensity > 0.01 else { return }
         hapticGenerator.impactOccurred(
             intensity: CGFloat(min(1, hapticIntensity * scale)))
@@ -1595,9 +1673,14 @@ final class KeyboardViewController: UIInputViewController {
             }
         } else {
             let display = PinyinDisplay.fullPinyin(for: buffer)
-            textDocumentProxy.setMarkedText(
-                display,
-                selectedRange: NSRange(location: display.utf16.count, length: 0))
+            // setMarkedText is IPC to the host app; skip repeats.
+            if !markedTextActive || display != lastMarkedDisplay {
+                textDocumentProxy.setMarkedText(
+                    display,
+                    selectedRange: NSRange(
+                        location: display.utf16.count, length: 0))
+                lastMarkedDisplay = display
+            }
             markedTextActive = true
         }
     }
