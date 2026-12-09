@@ -8,50 +8,79 @@ private final class CandidateButton: UIButton {
     /// Set when a strip drag ends so the touch-up that ends the
     /// drag does not also select the candidate under the finger.
     static var suppressTapUntil: Date?
+    /// When the suppression was set (strip drag end). Only the
+    /// touch that performed the drag (began before this) is
+    /// suppressed; a fresh deliberate tap right after a flick
+    /// must not be swallowed for 0.25s (候选点击不灵敏).
+    static var suppressTapSetAt: Date?
     private var touchStart: CGPoint?
     private var touchStartAt: Date?
     private var touchCancelled = false
+    /// Handler captured at touch-down: a deferred candidate
+    /// refresh between down and up rebuilds the pooled buttons
+    /// (new title/tag/frame under the finger), and firing the
+    /// then-current handler selected a different word or, when
+    /// the rebuild hid/moved the button, nothing at all.
+    private var tapHandlerAtBegan: (() -> Void)?
     // Custom touch handling, NOT touchDown (1.0.39: sliding the
     // strip touched a word and committed it instantly, strip
     // could not slide) and NOT touchUpInside (cancelled by
     // micro-movement / strip pan / deferred rebuild, insensitive).
-    // Record on down, cancel if the finger moves >10pt in window
+    // Record on down, cancel if the finger moves >14pt in window
     // coordinates (strip pan moves content under the finger, so
     // button-local coordinates would lie), fire on up. A quick
     // light tap fires; a slide never does.
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        // Super keeps UIControl tracking alive: expanded-grid
+        // buttons select via .touchUpInside actions, which never
+        // fire if the override swallows the touch sequence.
+        super.touchesBegan(touches, with: event)
         touchStart = touches.first?.location(in: nil)
         touchStartAt = Date()
         touchCancelled = false
-        if let until = CandidateButton.suppressTapUntil, Date() < until {
-            touchCancelled = true
-        }
+        tapHandlerAtBegan = onTap
     }
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let start = touchStart,
               let now = touches.first?.location(in: nil) else { return }
-        if hypot(now.x - start.x, now.y - start.y) > 10 {
+        if hypot(now.x - start.x, now.y - start.y) > 14 {
             touchCancelled = true
         }
     }
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        defer { touchStart = nil; touchStartAt = nil }
+        super.touchesEnded(touches, with: event)
+        defer {
+            touchStart = nil; touchStartAt = nil; tapHandlerAtBegan = nil
+        }
         guard !touchCancelled,
               let start = touchStart,
               let now = touches.first?.location(in: nil),
-              hypot(now.x - start.x, now.y - start.y) <= 10,
-              // Long-press reset (>=0.5s hold) must not also commit.
-              let at = touchStartAt, Date().timeIntervalSince(at) < 0.45,
-              CandidateButton.suppressTapUntil.map({ Date() >= $0 }) ?? true
+              hypot(now.x - start.x, now.y - start.y) <= 14,
+              // Long-press reset (0.5s hold) must not also commit.
+              let at = touchStartAt, Date().timeIntervalSince(at) < 0.49,
+              // Suppress only the drag's own touch (began before
+              // the drag ended), never a fresh tap after a flick.
+              !(CandidateButton.suppressTapSetAt.map { at <= $0 } ?? false)
+                || (CandidateButton.suppressTapUntil
+                    .map { Date() >= $0 } ?? true)
         else { return }
-        onTap?()
+        (tapHandlerAtBegan ?? onTap)?()
     }
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesCancelled(touches, with: event)
         touchStart = nil
         touchStartAt = nil
+        tapHandlerAtBegan = nil
         touchCancelled = true
     }
-    override init(frame: CGRect) { super.init(frame: frame) }
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        // Same touch contract as letter keys: a candidate touch
+        // still down must never block the next touch (expand zone
+        // included) from being delivered.
+        isExclusiveTouch = false
+        isMultipleTouchEnabled = true
+    }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
@@ -81,21 +110,26 @@ private final class ExpandButton: UIButton {
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {}
 }
 
-/// Deterministic expand touch zone: a transparent overlay pinned to
-/// the top bar's right edge (96pt wide, full height), independent of
-/// the candidate strip's constraints and sitting above it in
-/// hit-test order. The chevron button underneath is display-only.
-/// Any touch-down inside the overlay bounds toggles expansion --
-/// the whole block, not just the 15pt chevron. Hidden whenever
-/// candidates <= 6 so it never intercepts strip touches then.
-private final class ExpandTouchOverlay: UIView {
-    var onTouchDown: (() -> Void)?
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        onTouchDown?()
+/// Expand zone marker: transparent 56x46 block at the keyboard's
+/// top-right (WeChat width, user-set). It no longer handles touches
+/// itself: relying on this view winning hit-testing kept failing on
+/// device (any covering view / stale layering stole the tap, only
+/// the chevron itself seemed tappable). Instead a gesture
+/// recognizer on the ROOT view fires for any touch-down inside
+/// this frame (delegate filters by rect + visibility), so hit-test
+/// order cannot defeat the zone. Hidden whenever candidates <= 6.
+private final class ExpandTouchOverlay: UIView {}
+
+/// Fires on touch-down, not touch-up: expand must feel instant.
+private final class TouchDownGestureRecognizer: UIGestureRecognizer {
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        state = .recognized
     }
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {}
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {}
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {}
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {}
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {}
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        state = .cancelled
+    }
 }
 
 final class KeyboardViewController: UIInputViewController {
@@ -132,6 +166,7 @@ final class KeyboardViewController: UIInputViewController {
     private var sentenceTask: Task<Void, Never>?
     private var expandDragDistance: CGFloat = 0
     private var expandPan: UIPanGestureRecognizer?
+    private var expandTapRecognizer: TouchDownGestureRecognizer?
     private var llmGeneration = 0
     private var llmCache: [String: [String]] = [:]
     private var llmSentenceCache: [String: String] = [:]
@@ -465,30 +500,32 @@ final class KeyboardViewController: UIInputViewController {
             clearAssocButton.widthAnchor.constraint(equalToConstant: 48)
         ])
 
-        // Transparent expand touch overlay: right 96pt of the top
+        // Transparent expand zone marker: right 56pt of the top
         // bar, full height, above the candidate strip. Its frame
         // depends only on topBar, never on strip trailing
         // constraints. Starts hidden; refreshExpandOverlay shows it
         // only when candidates > 6.
         expandTouchOverlay.backgroundColor = .clear
         expandTouchOverlay.isHidden = true
+        expandTouchOverlay.isUserInteractionEnabled = true
+        expandTouchOverlay.isExclusiveTouch = false
+        expandTouchOverlay.isMultipleTouchEnabled = true
         expandTouchOverlay.translatesAutoresizingMaskIntoConstraints = false
-        expandTouchOverlay.onTouchDown = { [weak self] in
-            guard let self else { return }
-            // Candidates compute deferred to next runloop; a fast
-            // tap on the chevron could see stale count <= 6 and
-            // silently do nothing. Flush first.
-            self.flushCandidateRefresh()
-            guard !self.buffer.isEmpty,
-                  self.candidates.count > 6 else { return }
-            self.feedback()
-            self.candidateExpanded.toggle()
-            self.expandFilterConsumed = 0
-            self.refreshTopBar()
-        }
+        // Root-view recognizer, delegate-filtered to the expand
+        // rect: receives the touch no matter which subview wins
+        // hit-testing there. cancelsTouchesInView so a candidate
+        // button underneath cannot also commit on touch-up.
+        let expandTap = TouchDownGestureRecognizer(
+            target: self, action: #selector(expandZoneTapped))
+        expandTap.cancelsTouchesInView = true
+        expandTap.delaysTouchesBegan = false
+        expandTap.delaysTouchesEnded = false
+        expandTap.delegate = self
+        expandTapRecognizer = expandTap
+        view.addGestureRecognizer(expandTap)
         // View-level, not topBar subview: topBar subview order /
         // hidden state kept defeating this zone on device. Pinned
-        // to the keyboard view's top-right 96x46, brought to front
+        // to the keyboard view's top-right 56x46, brought to front
         // on every refresh while visible.
         view.addSubview(expandTouchOverlay)
         NSLayoutConstraint.activate([
@@ -687,6 +724,22 @@ final class KeyboardViewController: UIInputViewController {
 
 
 
+    /// Expand/collapse from the root recognizer. The chevron was
+    /// visible when the finger landed, so that tap is intent:
+    /// flush deferred candidates for the grid, but do NOT re-check
+    /// count > 6 afterwards -- the old guard swallowed the tap
+    /// whenever the flush recomputed to <= 6 (stale chevron),
+    /// which read as "expand zone hard to tap".
+    @objc private func expandZoneTapped() {
+        guard !buffer.isEmpty else { return }
+        flushCandidateRefresh()
+        guard !buffer.isEmpty, !candidates.isEmpty else { return }
+        feedback()
+        candidateExpanded.toggle()
+        expandFilterConsumed = 0
+        refreshTopBar()
+    }
+
     /// Expanded candidate grid (下拉选词): all candidates laid out in
     /// rows over the keyboard area instead of one long horizontal strip.
     private func refreshExpandOverlay() {
@@ -770,6 +823,11 @@ final class KeyboardViewController: UIInputViewController {
         let topHidden = show || panel == .emoji || panel == .clipboard
         if topBar.isHidden != topHidden { topBar.isHidden = topHidden }
         leavesView.setPaused(show)
+        // Expanded grid must be frontmost on EVERY refresh, not
+        // only when the signature changes: the expand marker was
+        // brought to front above, and leaving it over the collapse
+        // button made layering depend on refresh history.
+        if show { view.bringSubviewToFront(expandOverlay) }
         guard show else { expandSignature = ""; return }
         // Rebuilding the whole grid on every keystroke was a major
         // source of lag; only rebuild when something actually changed.
@@ -1067,24 +1125,24 @@ final class KeyboardViewController: UIInputViewController {
                                      green: false, semibold: false)
                 }
                 button.tag = index
-                button.onTap = { [weak self, weak button] in
-                    guard let self, let button,
-                          assocSuggestions.indices.contains(button.tag)
-                    else { return }
+                button.onTap = { [weak self] in
+                    guard let self else { return }
                     self.feedback()
-                    self.selectAssoc(assocSuggestions[button.tag])
+                    self.selectAssoc(title)
                 }
             }
             return
         }
         if buffer.isEmpty, !calcCandidates.isEmpty {
             setStrip(count: calcCandidates.count) { button, index in
-                styleStripButton(button, title: calcCandidates[index],
+                let title = calcCandidates[index]
+                styleStripButton(button, title: title,
                                  green: index == 0, semibold: index == 0)
                 button.tag = index
-                button.onTap = { [weak self, weak button] in
-                    guard let button else { return }
-                    self?.calcCandidateTapped(button)
+                button.onTap = { [weak self] in
+                    guard let self else { return }
+                    self.feedback()
+                    self.selectCalcCandidate(title)
                 }
             }
             return
@@ -1101,12 +1159,18 @@ final class KeyboardViewController: UIInputViewController {
             return
         }
         setStrip(count: min(candidates.count, 20)) { button, index in
-            styleStripButton(button, title: candidates[index].text,
+            let candidate = candidates[index]
+            styleStripButton(button, title: candidate.text,
                              green: index == 0, semibold: index == 0)
             button.tag = index
-            button.onTap = { [weak self, weak button] in
-                guard let button else { return }
-                self?.candidateTapped(button)
+            // Capture the candidate value, not button.tag: a
+            // deferred refresh between touch-down and up reassigns
+            // pooled buttons, and reading the then-current tag
+            // selected whatever word landed there instead.
+            button.onTap = { [weak self] in
+                guard let self else { return }
+                self.feedback()
+                self.selectCandidate(candidate)
             }
         }
     }
@@ -1223,6 +1287,10 @@ final class KeyboardViewController: UIInputViewController {
         let longPress = UILongPressGestureRecognizer(
             target: self, action: #selector(candidateLongPressed(_:)))
         longPress.delaysTouchesEnded = false
+        // Default cancelsTouchesInView=true would cancel the
+        // candidate's own touch when the hold recognises; the
+        // <0.49s duration guard already prevents commit-on-reset.
+        longPress.cancelsTouchesInView = false
         // Never hold the touch back from the strip's scroll pan:
         // sliding past allowableMovement fails the long press and
         // the pan takes over; a stationary hold still resets.
@@ -1537,6 +1605,7 @@ final class KeyboardViewController: UIInputViewController {
             candidateScroll.contentOffset = CGPoint(x: offset, y: 0)
         case .ended, .cancelled, .failed:
             if stripPanDragging, abs(translation.x) > 4 {
+                CandidateButton.suppressTapSetAt = Date()
                 CandidateButton.suppressTapUntil =
                     Date().addingTimeInterval(0.25)
                 let maxOffset = max(
@@ -2650,7 +2719,12 @@ extension KeyboardViewController: UIGestureRecognizerDelegate {
     func gestureRecognizer(
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
-    ) -> Bool { true }
+    ) -> Bool {
+        // Expand tap wins outright; strip/gap pans must not also
+        // run for a touch that expanded the grid.
+        gestureRecognizer !== expandTapRecognizer
+            && other !== expandTapRecognizer
+    }
 
     /// The gap pan must never see touches that land on keys: a pan
     /// recognizer on an ancestor can delay or cancel the keys'
@@ -2660,6 +2734,15 @@ extension KeyboardViewController: UIGestureRecognizerDelegate {
         _ gestureRecognizer: UIGestureRecognizer,
         shouldReceive touch: UITouch
     ) -> Bool {
+        if gestureRecognizer === expandTapRecognizer {
+            // Only inside the visible expand zone (56x46 top-right).
+            // Marker hidden (candidates <= 6 / no composition)
+            // means no interception at all.
+            guard !expandTouchOverlay.isHidden,
+                  !buffer.isEmpty else { return false }
+            return expandTouchOverlay.frame.contains(
+                touch.location(in: view))
+        }
         if gestureRecognizer === expandPan { return true }
         // The strip's own pan lives on candidateScroll; let it see
         // touches on the candidate buttons it must slide.
