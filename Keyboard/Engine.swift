@@ -310,8 +310,14 @@ final class Engine {
     /// Download (or reuse) a dictionary, verify it, and make it active.
     private var importInProgress = false
 
-    func importDictionary(_ dictionary: CloudDictionary,
-                          completion: @escaping (Result<Void, Error>) -> Void) {
+    func importDictionary(
+        _ dictionary: CloudDictionary,
+        progress: ((Double) -> Void)? = nil,
+        completion: @escaping (Result<Void, Error>) -> Void
+    ) {
+        let report: (Double) -> Void = { value in
+            DispatchQueue.main.async { progress?(min(max(value, 0), 1)) }
+        }
         // One import at a time: concurrent imports replace the same DB
         // file and close each other's handles.
         guard !importInProgress else {
@@ -326,11 +332,13 @@ final class Engine {
             completion(result)
         }
         if dictionary.isAddon {
-            importAddon(dictionary, completion: completion)
+            importAddon(dictionary, progress: report,
+                        completion: completion)
             return
         }
         if importedVersion(id: dictionary.id) == dictionary.version,
            Self.isValidDictionary(at: dictionaryURL(id: dictionary.id)) {
+            report(1)
             let ok = openDictionary(id: dictionary.id)
             DispatchQueue.main.async {
                 completion(ok ? .success(()) : .failure(EngineError.badDictionary))
@@ -354,7 +362,8 @@ final class Engine {
                 visited.insert(cursor)
             }
             if cursor == dictionary.version, !chain.isEmpty {
-                applyPatches(chain, dictionary: dictionary, completion: completion)
+                applyPatches(chain, dictionary: dictionary,
+                             progress: report, completion: completion)
                 return
             }
         }
@@ -365,15 +374,20 @@ final class Engine {
         var request = URLRequest(url: url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.timeoutInterval = 120
-        URLSession.shared.downloadTask(with: request) { [weak self] tempURL, _, error in
+        var observation: NSKeyValueObservation?
+        let task = URLSession.shared.downloadTask(
+            with: request) { [weak self] tempURL, _, error in
+            observation?.invalidate()
             guard let self else { return }
             let finish: (Result<Void, Error>) -> Void = { result in
+                if case .success = result { report(1) }
                 DispatchQueue.main.async { completion(result) }
             }
             if let error {
                 finish(.failure(error))
                 return
             }
+            report(0.88)
             guard let tempURL,
                   Self.sha256(of: tempURL) == dictionary.sha256.lowercased(),
                   Self.isValidDictionary(at: tempURL)
@@ -395,19 +409,30 @@ final class Engine {
                 finish(.failure(error))
                 return
             }
+            report(0.95)
             self.swapInDictionary(
                 stagingURL: stagingURL, id: dictionary.id,
                 recordVersions: [dictionary.id: dictionary.version],
                 completion: completion)
-        }.resume()
+        }
+        // Download is the long part: map it to 0...0.85, leaving
+        // the rest for verification, indexing and the swap.
+        observation = task.progress.observe(
+            \.fractionCompleted, options: [.new]) { progress, _ in
+            report(progress.fractionCompleted * 0.85)
+        }
+        task.resume()
     }
 
 
     /// Merge an addon patch package into the active base dictionary:
     /// download, verify sha256, apply upserts/deletes to a copy of the
     /// base DB, swap it in only after validation, then reopen.
-    private func importAddon(_ dictionary: CloudDictionary,
-                             completion: @escaping (Result<Void, Error>) -> Void) {
+    private func importAddon(
+        _ dictionary: CloudDictionary,
+        progress: @escaping (Double) -> Void,
+        completion: @escaping (Result<Void, Error>) -> Void
+    ) {
         let finish: (Result<Void, Error>) -> Void = { result in
             DispatchQueue.main.async { completion(result) }
         }
@@ -428,12 +453,14 @@ final class Engine {
         var request = URLRequest(url: url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.timeoutInterval = 60
+        progress(0.3)
         URLSession.shared.dataTask(with: request) { [weak self] data, _, error in
             guard let self else { return }
             if let error {
                 finish(.failure(error))
                 return
             }
+            progress(0.7)
             guard let data,
                   Self.sha256(of: data) == dictionary.sha256.lowercased(),
                   let payload = try? JSONDecoder()
@@ -477,9 +504,12 @@ final class Engine {
 
     /// Download each patch in order and apply it to a copy of the local
     /// DB; only swap the copy in after the whole chain verifies.
-    private func applyPatches(_ chain: [DictionaryPatch],
-                              dictionary: CloudDictionary,
-                              completion: @escaping (Result<Void, Error>) -> Void) {
+    private func applyPatches(
+        _ chain: [DictionaryPatch],
+        dictionary: CloudDictionary,
+        progress: @escaping (Double) -> Void,
+        completion: @escaping (Result<Void, Error>) -> Void
+    ) {
         let finish: (Result<Void, Error>) -> Void = { result in
             DispatchQueue.main.async { completion(result) }
         }
@@ -497,6 +527,7 @@ final class Engine {
             return
         }
         func step(_ index: Int) {
+            progress(Double(index) / Double(max(chain.count, 1)) * 0.9)
             if index == chain.count {
                 guard Self.isValidDictionary(at: workURL) else {
                     finish(.failure(EngineError.badDictionary))
