@@ -5,8 +5,8 @@
       "name": "全拼标准词库",
       "version": "2026.12.08.1",
       "url": "https://jtcdm.xyz/fullpinyin/fullpinyin-standard.db",
-      "sha256": "6d143c2d16d48b00b4079fb3862e8063daaa379b409f7220b1b6af613fc94654",
-      "bytes": 12029952,
+      "sha256": "97689e1b6054891c8e54963ffdb44a6a42f26de528353bb0138ab7fca41bc486",
+      "bytes": 25100288,
       "entries": 268502,
       "description": "雾凇拼音 8105 + base，全拼版专用，不含成人增量包"
     },
@@ -15,8 +15,8 @@
       "name": "全拼全量词库",
       "version": "2026.12.08.1",
       "url": "https://jtcdm.xyz/fullpinyin/fullpinyin-extended.db",
-      "sha256": "b6a03db1b9067239a0fe6aab7f0ee7f24e486dcfb66c1a051f8ca3aaecd98a71",
-      "bytes": 38416384,
+      "sha256": "24459e0f18dddf7c69405a64d8826e02501b6a7d648ffc96376896806004adc7",
+      "bytes": 80400384,
       "entries": 768376,
       "description": "雾凇拼音 8105 + base + ext 全量，76.8 万条，全拼版专用，不含成人增量包"
     }
