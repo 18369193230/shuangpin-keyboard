@@ -1354,7 +1354,15 @@ final class Engine {
                 userPhrases.removeValue(forKey: code)
             }
         }
+        bigrams.removeValue(forKey: word)
+        for previous in Array(bigrams.keys) {
+            bigrams[previous]?.removeValue(forKey: word)
+            if bigrams[previous]?.isEmpty == true {
+                bigrams.removeValue(forKey: previous)
+            }
+        }
         candidateCache.removeAll()
+        assocCache.removeAll()
         persistNow()
     }
 
