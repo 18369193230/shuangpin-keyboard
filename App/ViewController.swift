@@ -41,7 +41,7 @@ private struct HomeView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("自然双拼")
                                 .font(.title2.bold())
-                            Text("只支持自然码双拼的自用输入法")
+                            Text("只支持全拼的自用输入法")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }
@@ -174,7 +174,7 @@ private struct HomeView: View {
                 }
 
                 Section("功能") {
-                    feature("自然码双拼连打选词，拼音在输入框以全拼展示", "textformat")
+                    feature("全拼连打选词，空格上屏", "textformat")
                     feature("整个键盘滑动移光标，删除键左滑删、右滑恢复", "cursorarrow.motionlines")
                     feature("剪贴板历史、表情、符号多分类", "doc.on.clipboard")
                     feature("数字键盘输算式，候选栏直接出结果", "calculator")
