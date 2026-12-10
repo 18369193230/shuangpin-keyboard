@@ -883,24 +883,21 @@ final class KeyboardViewController: UIInputViewController {
         guard signature != expandSignature else { return }
         expandSignature = signature
         view.bringSubviewToFront(expandOverlay)
-        // Header like WeChat: code on the left (ni'hk), 词频/单字 tabs.
-        var pairs: [String] = []
-        var rest = buffer
-        while rest.count >= 2 {
-            pairs.append(String(rest.prefix(2)))
-            rest = String(rest.dropFirst(2))
-        }
-        if !rest.isEmpty { pairs.append(rest) }
-        expandCodeLabel.text = pairs.joined(separator: "'")
+        // Header like WeChat: pinyin on the left (ni'hao), 词频/单字 tabs.
+        let syllableTitles = FullPinyin.sidebarTitles(for: buffer)
+        expandCodeLabel.text = syllableTitles.isEmpty
+            ? buffer : syllableTitles.joined(separator: "'")
         expandStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         // Left sidebar: 全部 + one entry per syllable; tapping a syllable
         // filters to candidates covering up to that syllable.
         expandSidebar.subviews.forEach { $0.removeFromSuperview() }
-        let syllables = pairs.map { PinyinDisplay.fullPinyin(for: $0) }
+        let syllables = syllableTitles
         let sidebarItems = ["全部"] + syllables
+        let sidebarBoundaries = [0] + FullPinyin.boundaries(for: buffer)
         let sidebarItemHeight: CGFloat = 42
         for (itemIndex, title) in sidebarItems.enumerated() {
-            let consumed = itemIndex * 2
+            let consumed = itemIndex < sidebarBoundaries.count
+                ? sidebarBoundaries[itemIndex] : buffer.count
             let button = UIButton(type: .system)
             button.setTitle(title, for: .normal)
             button.titleLabel?.font = .systemFont(ofSize: 16)
@@ -932,7 +929,7 @@ final class KeyboardViewController: UIInputViewController {
         // has words even when the full buffer is odd-length.
         var baseCandidates = expandFilterConsumed == 0
             ? candidates
-            : Engine.shared.candidates(
+            : FullPinyin.candidates(
                 for: String(buffer.prefix(expandFilterConsumed)))
         // 全部: the shared candidate list keeps only 8 partial words
         // per prefix length (strip-sized), which cut the first
@@ -940,7 +937,7 @@ final class KeyboardViewController: UIInputViewController {
         // deduped by text + consumed; the strip list is untouched.
         if expandFilterConsumed == 0, !expandSingleOnly {
             var seenKeys = Set(baseCandidates.map { "\($0.text)|\($0.consumed)" })
-            for candidate in Engine.shared.prefixPartialCandidates(
+            for candidate in FullPinyin.prefixPartialCandidates(
                 for: buffer, limit: 200)
             where seenKeys.insert(
                 "\(candidate.text)|\(candidate.consumed)").inserted {
@@ -948,7 +945,7 @@ final class KeyboardViewController: UIInputViewController {
             }
         }
         let shown = expandSingleOnly
-            ? Engine.shared.singleCharacters(for: buffer).enumerated()
+            ? FullPinyin.singleCharacters(for: buffer).enumerated()
                 .map { ($0.offset, $0.element) }
             : baseCandidates.enumerated().map { ($0.offset, $0.element) }
         // WeChat-style variable cell widths at a fixed 20pt font:
@@ -1540,19 +1537,8 @@ final class KeyboardViewController: UIInputViewController {
         return stack
     }
 
-    /// Natural-code final （韵母） shown under each main letter as a hint.
-    private static let finalHints: [String: String] = [
-        "Q": "iu", "W": "ia/ua", "E": "ei", "R": "uan", "T": "üe",
-        "Y": "ing/uai", "U": "sh", "I": "ch", "O": "uo", "P": "un",
-        "A": "a", "S": "ong", "D": "uang", "F": "en", "G": "eng",
-        "H": "ang", "J": "an", "K": "ao", "L": "ai",
-        "Z": "ei", "X": "ie", "C": "iao", "V": "zh", "B": "ou",
-        "N": "in", "M": "ian"
-    ]
-
     private func letterKey(_ letter: String, alternate: String?) -> KeyButton {
-        let key = KeyButton(title: letter, alternate: alternate,
-                            hint: Self.finalHints[letter])
+        let key = KeyButton(title: letter, alternate: alternate)
         key.keyBackground = keyColor
         key.setTitleColor(.label)
         key.onTap = { [weak self] in
@@ -1896,7 +1882,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         attachCursorDrag(to: comma)
 
-        let space = makeSpaceKey(title: chineseMode ? "双拼" : "English")
+        let space = makeSpaceKey(title: chineseMode ? "全拼" : "English")
 
         let toggle = functionKey(chineseMode ? "双" : "英", fontSize: 16) { [weak self] in
             guard let self else { return }
@@ -2321,7 +2307,7 @@ final class KeyboardViewController: UIInputViewController {
             // A fresh composition must not inherit picks from an
             // abandoned one (partial pick, then the rest deleted).
             if buffer.isEmpty { resetComposingPicks() }
-            if buffer.count < 36 {
+            if buffer.count < 72 {
                 buffer += letter.lowercased()
                 scheduleCandidateRefresh()
             }
@@ -2414,7 +2400,7 @@ final class KeyboardViewController: UIInputViewController {
     private func returnTapped() {
         flushCandidateRefresh()
         if !buffer.isEmpty {
-            // Return while composing commits the raw letters (nihk).
+            // Return while composing commits the raw letters (nihao).
             insertRawLetters()
             return
         }
@@ -2462,7 +2448,7 @@ final class KeyboardViewController: UIInputViewController {
     private func refreshCandidates() {
         dismissResetPopup()
         candidateRefreshScheduled = false
-        candidates = Engine.shared.candidates(for: buffer)
+        candidates = FullPinyin.candidates(for: buffer)
         updateComposingPreview()
         refreshTopBar()
         requestLLMSentence()
@@ -2486,7 +2472,8 @@ final class KeyboardViewController: UIInputViewController {
     private func requestLLMSentence() {
         sentenceTask?.cancel()
         let snapshot = buffer
-        guard snapshot.count >= 8, snapshot.count % 2 == 0 else { return }
+        guard let (pinyin, syllableCount) =
+                FullPinyin.llmPinyin(for: snapshot) else { return }
         if let cached = llmSentenceCache[snapshot],
            !candidates.contains(where: { $0.text == cached }) {
             candidates.insert(
@@ -2502,9 +2489,9 @@ final class KeyboardViewController: UIInputViewController {
             // enough that the sentence lands while still composing.
             try? await Task.sleep(nanoseconds: 350_000_000)
             guard !Task.isCancelled else { return }
-            let pinyin = PinyinDisplay.fullPinyin(for: snapshot)
             guard let sentence = try? await LLMClient.sentence(
-                pinyin: pinyin, config: config),
+                pinyin: pinyin, syllableCount: syllableCount,
+                config: config),
                   !sentence.isEmpty else { return }
             await MainActor.run {
                 guard let self, self.buffer == snapshot,
@@ -2522,7 +2509,7 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    /// Preview of the composing buffer (see PinyinDisplay.preview):
+    /// Preview of the composing buffer (see FullPinyin.preview):
     /// syllables separated by spaces. English is shown only when the
     /// candidates say so, so the preview agrees with the strip:
     /// - an IOS-9 mixed candidate (Chinese word + English word) covering the whole buffer
@@ -2539,14 +2526,12 @@ final class KeyboardViewController: UIInputViewController {
             let tail = String(candidate.text.reversed()
                 .prefix { $0.isASCII && $0.isLetter }.reversed())
             if tail.count >= 3, tail.count < full {
-                return PinyinDisplay.preview(
-                    for: buffer, englishTailLetters: tail.count,
-                    englishTail: tail)
+                let head = String(buffer.dropLast(tail.count))
+                return FullPinyin.preview(for: head) + " " + tail
             }
         }
         if full >= 3,
            let english = EnglishWordList.shared.lookup(buffer.lowercased()) {
-            let oddLength = full % 2 == 1
             let fullChinese = candidates.contains { candidate in
                 candidate.consumed == full
                     && !candidate.text.isEmpty
@@ -2554,11 +2539,11 @@ final class KeyboardViewController: UIInputViewController {
                         Self.isHan($0) && !$0.isASCII
                     }
             }
-            if oddLength || !fullChinese {
+            if !fullChinese {
                 return english
             }
         }
-        return PinyinDisplay.preview(for: buffer)
+        return FullPinyin.preview(for: buffer)
     }
 
     /// Show the composing preview (composingPreview()) in our own label
@@ -2584,8 +2569,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func insertRawBuffer() {
-        textDocumentProxy.insertText(
-            autoSpaced(PinyinDisplay.fullPinyin(for: buffer)))
+        textDocumentProxy.insertText(autoSpaced(buffer))
         buffer = ""
         resetComposingPicks()
         refreshCandidates()
@@ -2609,8 +2593,7 @@ final class KeyboardViewController: UIInputViewController {
         // pair frequencies.
         let mixed = Self.isMixedChineseEnglish(candidate.text)
         if !mixed { Engine.shared.learn(candidate.text) }
-        let pickedCode = String(buffer.prefix(
-            min(candidate.consumed, buffer.count)))
+        let pickedCode = candidate.engineCode
         Engine.shared.learnPhrase(code: pickedCode, text: candidate.text)
         if !mixed {
             Engine.shared.learnSentence(candidate.text)
@@ -2931,7 +2914,7 @@ final class KeyboardViewController: UIInputViewController {
     private func updateToggleTitles() {
         toggleButton?.setTitle(chineseMode ? "双" : "英")
         if panel == .letters || panel == .numbers {
-            spaceButton?.setTitle(chineseMode ? "双拼" : "English")
+            spaceButton?.setTitle(chineseMode ? "全拼" : "English")
         }
     }
 
