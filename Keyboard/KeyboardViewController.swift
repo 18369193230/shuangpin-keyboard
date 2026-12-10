@@ -234,6 +234,7 @@ final class KeyboardViewController: UIInputViewController {
     private let expandSegment = UISegmentedControl(items: ["词频", "单字"])
     private let expandSidebar = UIScrollView()
     private let contentView = UIView()
+    private let wallpaperView = UIImageView()
     private let leavesView = FallingLeavesView()
     private let flashLabel = UILabel()
 
@@ -268,14 +269,24 @@ final class KeyboardViewController: UIInputViewController {
             : UIColor(white: 0.94, alpha: 0.45) }
     }
     private var keyColor: UIColor {
-        UIColor { $0.userInterfaceStyle == .dark
-            ? UIColor(white: 1, alpha: 0.10)
-            : UIColor(white: 1, alpha: 0.96) }
+        // With a background image the keys go translucent so the
+        // image shows through; without one they stay near-opaque.
+        let wallpaper = WallpaperStore.hasWallpaper
+        return UIColor { $0.userInterfaceStyle == .dark
+            ? UIColor(white: 1, alpha: wallpaper ? 0.16 : 0.10)
+            : UIColor(white: 1, alpha: wallpaper ? 0.72 : 0.96) }
     }
     private var functionKeyColor: UIColor {
-        UIColor { $0.userInterfaceStyle == .dark
-            ? UIColor(white: 1, alpha: 0.09)
-            : UIColor(white: 0.72, alpha: 0.85) }
+        let wallpaper = WallpaperStore.hasWallpaper
+        return UIColor { $0.userInterfaceStyle == .dark
+            ? UIColor(white: 1, alpha: wallpaper ? 0.14 : 0.09)
+            : UIColor(white: 0.72, alpha: wallpaper ? 0.55 : 0.85) }
+    }
+
+    private func applyWallpaper() {
+        wallpaperView.image = WallpaperStore.image()
+        wallpaperView.alpha = CGFloat(WallpaperStore.opacity)
+        wallpaperView.isHidden = wallpaperView.image == nil
     }
 
     // MARK: - Lifecycle
@@ -297,6 +308,18 @@ final class KeyboardViewController: UIInputViewController {
         cap.priority = .required
         cap.isActive = true
         maxHeightConstraint = cap
+        wallpaperView.contentMode = .scaleAspectFill
+        wallpaperView.clipsToBounds = true
+        wallpaperView.isUserInteractionEnabled = false
+        wallpaperView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(wallpaperView)
+        NSLayoutConstraint.activate([
+            wallpaperView.topAnchor.constraint(equalTo: view.topAnchor),
+            wallpaperView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            wallpaperView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            wallpaperView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
+        applyWallpaper()
         leavesView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(leavesView)
         NSLayoutConstraint.activate([
@@ -324,6 +347,7 @@ final class KeyboardViewController: UIInputViewController {
         // A touch lost across hide/panel switch must not leave the
         // touch-down count stuck > 0.
         pendingTouchDownCount = 0
+        applyWallpaper()
         applyLeavesSetting()
         hapticGenerator.prepare()
         // History is decoded off the main thread; captures made before
@@ -2255,6 +2279,9 @@ final class KeyboardViewController: UIInputViewController {
         }
         panelView.onLeavesStyleChanged = { [weak self] _ in
             self?.applyLeavesSetting()
+        }
+        panelView.onWallpaperChanged = { [weak self] in
+            self?.applyWallpaper()
         }
         return panelView
     }
