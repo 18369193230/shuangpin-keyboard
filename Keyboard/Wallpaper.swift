@@ -22,7 +22,7 @@ enum WallpaperStore {
         get {
             let value = UserDefaults.standard.double(
                 forKey: "wallpaper_opacity")
-            return value > 0 ? value : 0.55
+            return (value > 0 && value != 0.55) ? value : 0.9
         }
         set {
             UserDefaults.standard.set(newValue, forKey: "wallpaper_opacity")
