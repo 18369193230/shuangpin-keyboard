@@ -421,10 +421,39 @@ enum FullPinyin {
         }
     }
 
-    private static func initialsPattern(
-        _ letters: [Character]
-    ) -> String {
-        letters.map { initialPattern(for: $0) }.joined()
+    /// All ways to read typed letters as initials, where zh/ch/sh
+    /// may be typed in full as one initial: "shsm" reads as
+    /// sh+s+m （说什么） as well as s+h+s+m. Digraph readings
+    /// come first.
+    private static func initialsParses(
+        _ chars: [Character]
+    ) -> [(pattern: String, unitLengths: [Int])] {
+        var result: [(String, [Int])] = []
+        func walk(_ index: Int, _ pattern: String,
+                  _ lengths: [Int]) {
+            guard result.count < 8 else { return }
+            if index == chars.count {
+                result.append((pattern, lengths))
+                return
+            }
+            if index + 1 < chars.count, chars[index + 1] == "h" {
+                let digraph: String? = switch chars[index] {
+                case "z": "v?"
+                case "c": "i?"
+                case "s": "u?"
+                default: nil
+                }
+                if let digraph {
+                    walk(index + 2, pattern + digraph,
+                         lengths + [2])
+                }
+            }
+            walk(index + 1,
+                 pattern + initialPattern(for: chars[index]),
+                 lengths + [1])
+        }
+        walk(0, "", [])
+        return result
     }
 
     /// Abbreviation and mixed readings of the buffer:
@@ -447,8 +476,9 @@ enum FullPinyin {
         // sentence, not initials, and pattern queries over it
         // would only waste the keystroke.
         if chars.count <= 24 {
-            add(initialsPattern(chars),
-                Array(repeating: 1, count: chars.count), 0)
+            for parse in initialsParses(chars) {
+                add(parse.pattern, parse.unitLengths, 0)
+            }
         }
         // Full prefix + initial suffix, and initial prefix + full
         // suffix. Suffix/prefix initial runs are capped at 6.
@@ -458,22 +488,24 @@ enum FullPinyin {
             if tail.count <= 6, head.count <= 36,
                let parse = parses(for: head).first,
                parse.isComplete {
-                add(parse.engineCode + initialsPattern(Array(tail)),
-                    parse.syllableLengths
-                        + Array(repeating: 1, count: tail.count),
-                    80)
+                for initials in initialsParses(Array(tail)) {
+                    add(parse.engineCode + initials.pattern,
+                        parse.syllableLengths + initials.unitLengths,
+                        80)
+                }
             }
             if head.count <= 6, tail.count <= 36,
                let parse = parses(for: tail).first,
                parse.isComplete {
-                add(initialsPattern(Array(head)) + parse.engineCode,
-                    Array(repeating: 1, count: head.count)
-                        + parse.syllableLengths,
-                    80)
+                for initials in initialsParses(Array(head)) {
+                    add(initials.pattern + parse.engineCode,
+                        initials.unitLengths + parse.syllableLengths,
+                        80)
+                }
             }
         }
         return result.sorted { $0.penalty < $1.penalty }
-            .prefix(6).map { $0 }
+            .prefix(10).map { $0 }
     }
 
     private static func patternCandidates(
