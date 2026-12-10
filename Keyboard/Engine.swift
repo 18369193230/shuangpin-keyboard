@@ -176,9 +176,22 @@ final class Engine {
         // keystroke, reading UserDefaults there was a typing lag source.
         lastLearned = (UserDefaults.standard.dictionary(
             forKey: "user_last_learned") as? [String: Double]) ?? [:]
-        if let active = activeDictionaryID,
-           active == "fullpinyin-standard" {
-            openDictionary(id: active)
+        // Bundled fallback dictionary: typing works immediately
+        // after install, before any cloud import. Seed it into the
+        // dicts folder once (no version recorded, so cloud import
+        // is still offered and replaces it); the double-pinyin
+        // build's dictionary file is never touched.
+        let bundledID = "fullpinyin-standard"
+        let target = dictionaryURL(id: bundledID)
+        if !FileManager.default.fileExists(atPath: target.path),
+           let bundled = Bundle.main.url(
+               forResource: "bundled", withExtension: "db") {
+            try? FileManager.default.createDirectory(
+                at: dictsURL, withIntermediateDirectories: true)
+            try? FileManager.default.copyItem(at: bundled, to: target)
+        }
+        if FileManager.default.fileExists(atPath: target.path) {
+            openDictionary(id: bundledID)
         }
     }
 
