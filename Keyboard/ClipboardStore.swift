@@ -81,7 +81,10 @@ final class ClipboardStore {
 
     private func finishLoad(_ history: [ClipboardItem]) {
         // Nothing touched items while loading: changes were queued.
-        items = history
+        // Purge any exported LLM config captured by older versions:
+        // it contains the API key and must not live in history.
+        items = history.filter { !LLMConfig.isExportedConfig($0.text) }
+        let purged = items.count != history.count
         loadState = .loaded
         revision &+= 1
         let ops = pendingOps
@@ -90,6 +93,7 @@ final class ClipboardStore {
         let completions = loadCompletions
         loadCompletions = []
         for completion in completions { completion() }
+        if purged { save() }
     }
 
     /// Run a change now if the history is loaded, otherwise queue it
@@ -146,7 +150,8 @@ final class ClipboardStore {
             save()
             return
         }
-        guard let text = pasteboard.string, !text.isEmpty else {
+        guard let text = pasteboard.string, !text.isEmpty,
+              !LLMConfig.isExportedConfig(text) else {
             save()
             return
         }
@@ -154,6 +159,7 @@ final class ClipboardStore {
     }
 
     func add(_ text: String) {
+        guard !LLMConfig.isExportedConfig(text) else { return }
         // The pasteboard count belongs to this moment, not to when the
         // queued change eventually runs.
         let changeCount = UIPasteboard.general.changeCount
@@ -174,6 +180,7 @@ final class ClipboardStore {
     /// the history is rewritten and saved a single time instead of once
     /// per line.
     func addMany(_ texts: [String]) {
+        let texts = texts.filter { !LLMConfig.isExportedConfig($0) }
         guard !texts.isEmpty else { return }
         let changeCount = UIPasteboard.general.changeCount
         whenLoaded { [self] in
