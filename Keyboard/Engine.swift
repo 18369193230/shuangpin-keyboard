@@ -288,8 +288,9 @@ final class Engine {
         var request = URLRequest(url: Self.catalogURL)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.timeoutInterval = 20
-        URLSession.shared.dataTask(with: request) { data, _, error in
+        URLSession.shared.dataTask(with: request) { [weak self] data, _, error in
             DispatchQueue.main.async {
+                guard let self else { return }
                 if let error {
                     completion(.failure(error))
                     return
@@ -302,21 +303,33 @@ final class Engine {
                     return
                 }
                 // This branch has no addon packs (no adult dictionary).
-                completion(.success(catalog.dictionaries.filter { !$0.isAddon }))
+                let dictionaries = catalog.dictionaries.filter { !$0.isAddon }
+                self.lastCatalog = dictionaries
+                completion(.success(dictionaries))
             }
         }.resume()
     }
 
     /// Download (or reuse) a dictionary, verify it, and make it active.
+    /// Import state lives on the engine, not the settings panel:
+    /// leaving settings for the typing page must not stop the
+    /// import, and coming back must show its progress again.
     private var importInProgress = false
+    private(set) var importingDictionaryID: String?
+    private(set) var importProgressValue: Double = 0
+    private(set) var lastCatalog: [CloudDictionary] = []
 
     func importDictionary(
         _ dictionary: CloudDictionary,
         progress: ((Double) -> Void)? = nil,
         completion: @escaping (Result<Void, Error>) -> Void
     ) {
-        let report: (Double) -> Void = { value in
-            DispatchQueue.main.async { progress?(min(max(value, 0), 1)) }
+        let report: (Double) -> Void = { [weak self] value in
+            let clamped = min(max(value, 0), 1)
+            DispatchQueue.main.async {
+                self?.importProgressValue = clamped
+                progress?(clamped)
+            }
         }
         // One import at a time: concurrent imports replace the same DB
         // file and close each other's handles.
@@ -327,8 +340,11 @@ final class Engine {
             return
         }
         importInProgress = true
+        importingDictionaryID = dictionary.id
+        importProgressValue = 0
         let completion: (Result<Void, Error>) -> Void = { [weak self] result in
             self?.importInProgress = false
+            self?.importingDictionaryID = nil
             completion(result)
         }
         if dictionary.isAddon {
