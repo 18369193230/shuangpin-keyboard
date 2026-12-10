@@ -1098,7 +1098,7 @@ final class Engine {
             add(phrase, units, 90_000)
         }
         if units >= 2 {
-            for sentence in patternSentences(pattern).prefix(3) {
+            for sentence in patternSentences(pattern).prefix(5) {
                 add(sentence.0, units, sentence.1)
             }
         }
@@ -1163,19 +1163,26 @@ final class Engine {
     ) -> [(String, Int)] {
         let unitStrings = Self.patternUnits(pattern)
         let units = unitStrings.count
-        var dp: [[(Int, String, String)]] = Array(
+        // (capped score, text, last segment, raw score sum). The
+        // cap flattens most segment scores to the same value, so
+        // ties are broken by the uncapped sum instead of by
+        // generation order.
+        var dp: [[(Int, String, String, Int)]] = Array(
             repeating: [], count: units + 1)
-        dp[0] = [(0, "", "")]
+        dp[0] = [(0, "", "", 0)]
         var pairMemo: [String: Int] = [:]
         for i in 0..<units {
-            var rowsByLength: [Int: [(String, Int)]] = [:]
+            var rowsByLength: [Int: [(String, Int, Int)]] = [:]
             for length in 1...4 where i + length <= units {
                 let sub = unitStrings[i..<(i + length)].joined()
                 rowsByLength[length] = Array(
                     patternRows(sub, codeLength: length * 2, limit: 32)
                         .map { ($0.0, min($0.1, 5700)
-                            + userBoost($0.0) - 8500) }
-                        .sorted { $0.1 > $1.1 }.prefix(12))
+                            + userBoost($0.0) - 8500, $0.1) }
+                        .sorted {
+                            if $0.1 != $1.1 { return $0.1 > $1.1 }
+                            return $0.2 > $1.2
+                        }.prefix(12))
             }
             for current in dp[i] {
                 for length in 1...4 {
@@ -1199,19 +1206,26 @@ final class Engine {
                             }
                         }
                         dp[j].append((current.0 + row.1 + bonus,
-                                      current.1 + row.0, row.0))
+                                      current.1 + row.0, row.0,
+                                      current.3 + row.2))
                     }
                 }
             }
             if i + 1 <= units {
                 dp[i + 1] = Array(dp[i + 1]
-                    .sorted { $0.0 > $1.0 }.prefix(40))
+                    .sorted {
+                        if $0.0 != $1.0 { return $0.0 > $1.0 }
+                        return $0.3 > $1.3
+                    }.prefix(40))
             }
         }
         var seen = Set<String>()
         return dp[units]
-            .map { ($0.0 + userBoost($0.1), $0.1) }
-            .sorted { $0.0 > $1.0 }.filter {
+            .map { ($0.0 + userBoost($0.1), $0.1, $0.3) }
+            .sorted {
+                if $0.0 != $1.0 { return $0.0 > $1.0 }
+                return $0.2 > $1.2
+            }.filter {
                 !$0.1.isEmpty && seen.insert($0.1).inserted
             }.prefix(5).map { ($0.1, $0.0) }
     }

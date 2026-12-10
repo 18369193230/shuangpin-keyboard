@@ -472,12 +472,33 @@ enum FullPinyin {
                 pattern: pattern, unitLengths: unitLengths,
                 penalty: penalty))
         }
+        // A vowel typed as a standalone initial is almost never
+        // intended: initials are consonants, a vowel letter means
+        // a full syllable is being typed. Without this, nssha
+        // reads as pure initials n+s+s+h+a （年深岁寒） instead of
+        // n+s+sha （你说啥/你是啥）, and niss as n+i+s+s instead
+        // of ni+s+s. Penalize each vowel-initial unit so mixed
+        // readings (penalty 80) win over pure-initial ones.
+        func vowelPenalty(_ letters: [Character],
+                          _ unitLengths: [Int]) -> Int {
+            var penalty = 0
+            var index = 0
+            for length in unitLengths {
+                if length == 1, index < letters.count,
+                   "aeiou".contains(letters[index]) {
+                    penalty += 120
+                }
+                index += length
+            }
+            return penalty
+        }
         // Pure abbreviation. Capped: a 70-letter buffer is a full
         // sentence, not initials, and pattern queries over it
         // would only waste the keystroke.
         if chars.count <= 24 {
             for parse in initialsParses(chars) {
-                add(parse.pattern, parse.unitLengths, 0)
+                add(parse.pattern, parse.unitLengths,
+                    vowelPenalty(chars, parse.unitLengths))
             }
         }
         // Full prefix + initial suffix, and initial prefix + full
@@ -491,7 +512,8 @@ enum FullPinyin {
                 for initials in initialsParses(Array(tail)) {
                     add(parse.engineCode + initials.pattern,
                         parse.syllableLengths + initials.unitLengths,
-                        80)
+                        80 + vowelPenalty(Array(tail),
+                                          initials.unitLengths))
                 }
             }
             if head.count <= 6, tail.count <= 36,
@@ -500,12 +522,21 @@ enum FullPinyin {
                 for initials in initialsParses(Array(head)) {
                     add(initials.pattern + parse.engineCode,
                         initials.unitLengths + parse.syllableLengths,
-                        80)
+                        80 + vowelPenalty(Array(head),
+                                          initials.unitLengths))
                 }
             }
         }
-        return result.sorted { $0.penalty < $1.penalty }
-            .prefix(10).map { $0 }
+        // Stable by insertion order on penalty ties, so digraph
+        // readings (sh as one initial) stay ahead of split ones.
+        return result.enumerated()
+            .sorted {
+                if $0.element.penalty != $1.element.penalty {
+                    return $0.element.penalty < $1.element.penalty
+                }
+                return $0.offset < $1.offset
+            }
+            .prefix(10).map { $0.element }
     }
 
     private static func patternCandidates(
