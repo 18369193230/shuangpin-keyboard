@@ -735,6 +735,7 @@ final class KeyboardViewController: UIInputViewController {
         let collapse = UIButton(type: .system)
         collapse.setImage(UIImage(systemName: "chevron.up"), for: .normal)
         collapse.tintColor = .secondaryLabel
+        collapse.backgroundColor = UIColor(white: 0, alpha: 0.01)
         collapse.translatesAutoresizingMaskIntoConstraints = false
         collapse.addAction(UIAction { [weak self] _ in
             self?.candidateExpanded = false
@@ -969,7 +970,8 @@ final class KeyboardViewController: UIInputViewController {
             button.titleLabel?.font = .systemFont(ofSize: 16)
             button.setTitleColor(.label, for: .normal)
             button.backgroundColor = expandFilterConsumed == consumed
-                ? UIColor.systemGray4 : .clear
+                ? UIColor.systemGray4
+                : UIColor(white: 0, alpha: 0.01)
             button.titleLabel?.adjustsFontSizeToFitWidth = true
             button.frame = CGRect(
                 x: 0, y: CGFloat(itemIndex) * sidebarItemHeight,
@@ -1059,8 +1061,12 @@ final class KeyboardViewController: UIInputViewController {
                 currentRow = row
             }
             let button = candidateButton(title: candidate.text)
-            // 10%-opacity cell border: visible tap target for
-            // every candidate in the grid.
+            // Whole cell must be a real touch surface, not just
+            // the glyphs: 1% fill over the full cell plus a
+            // 10%-opacity border. A clear-background button in a
+            // keyboard extension only reliably receives touches
+            // where it actually paints.
+            button.backgroundColor = UIColor(white: 0, alpha: 0.01)
             button.layer.borderWidth = 0.5
             button.layer.borderColor = UIColor {
                 $0.userInterfaceStyle == .dark
