@@ -738,8 +738,11 @@ final class KeyboardViewController: UIInputViewController {
         ])
         expandScroll.delegate = self
         expandScroll.showsVerticalScrollIndicator = true
+        // Same contract as the horizontal candidate strip:
+        // touches reach candidates immediately (no delay), and
+        // scrolling cancels the candidate touch.
         expandScroll.canCancelContentTouches = true
-        expandScroll.delaysContentTouches = true
+        expandScroll.delaysContentTouches = false
         expandScroll.translatesAutoresizingMaskIntoConstraints = false
         expandOverlay.addSubview(expandScroll)
         NSLayoutConstraint.activate([
