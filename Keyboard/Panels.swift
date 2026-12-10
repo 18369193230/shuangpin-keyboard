@@ -901,6 +901,9 @@ final class SettingsPanelView: UIView {
     private let dictionaryStack = UIStackView()
     private let hasFullAccess: Bool
     private var catalog: [CloudDictionary] = []
+    private var dictionaryButtons: [String: ProgressButton] = [:]
+    private var importTimer: Timer?
+    private var wasImporting = false
 
     init(intensity: Double, hasFullAccess: Bool) {
         self.hasFullAccess = hasFullAccess
@@ -1131,16 +1134,50 @@ final class SettingsPanelView: UIView {
                 equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -40)
         ])
         updateValueLabel()
-        // Catalog is only fetched when the user taps 检查更新.
-        dictionaryStatusLabel.text = Engine.shared.hasDictionary ? "" : "未导入"
-        let hint = UILabel()
-        hint.text = "点「检查更新」查看并导入云端词库更新"
-        hint.font = .systemFont(ofSize: 14)
-        hint.textColor = .secondaryLabel
-        dictionaryStack.addArrangedSubview(hint)
+        // Restore the last fetched catalog so returning from the
+        // typing page shows the rows (and any import still running
+        // in the background) instead of starting over.
+        if !Engine.shared.lastCatalog.isEmpty {
+            catalog = Engine.shared.lastCatalog
+            reloadDictionaryRows()
+        } else {
+            dictionaryStatusLabel.text =
+                Engine.shared.hasDictionary ? "" : "未导入"
+            let hint = UILabel()
+            hint.text = "点「检查更新」查看并导入云端词库更新"
+            hint.font = .systemFont(ofSize: 14)
+            hint.textColor = .secondaryLabel
+            dictionaryStack.addArrangedSubview(hint)
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        importTimer?.invalidate()
+        importTimer = nil
+        guard window != nil else { return }
+        // Poll engine import state while settings is visible: the
+        // import itself runs on the engine and keeps going on the
+        // typing page; this only refreshes the button.
+        wasImporting = Engine.shared.importingDictionaryID != nil
+        importTimer = Timer.scheduledTimer(
+            withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if let id = Engine.shared.importingDictionaryID {
+                self.wasImporting = true
+                if let button = self.dictionaryButtons[id] {
+                    button.isEnabled = false
+                    button.backgroundColor = .systemGreen
+                    button.setProgress(Engine.shared.importProgressValue)
+                }
+            } else if self.wasImporting {
+                self.wasImporting = false
+                self.reloadDictionaryRows()
+            }
+        }
+    }
 
     private func updateValueLabel() {
         valueLabel.text = slider.value <= 0.01 ? "关闭" : "\(Int(slider.value * 100))%"
@@ -1227,6 +1264,7 @@ final class SettingsPanelView: UIView {
 
     private func reloadDictionaryRows() {
         dictionaryStatusLabel.text = Engine.shared.hasDictionary ? "" : "未导入"
+        dictionaryButtons = [:]
         dictionaryStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         for dictionary in catalog {
             let nameLabel = UILabel()
@@ -1273,6 +1311,12 @@ final class SettingsPanelView: UIView {
             button.layer.cornerRadius = 14
             button.contentEdgeInsets = UIEdgeInsets(
                 top: 6, left: 14, bottom: 6, right: 14)
+            if Engine.shared.importingDictionaryID == dictionary.id {
+                button.isEnabled = false
+                button.backgroundColor = .systemGreen
+                button.setProgress(Engine.shared.importProgressValue)
+            }
+            dictionaryButtons[dictionary.id] = button
             button.addAction(UIAction { [weak self] _ in
                 self?.importDictionary(dictionary, button: button)
             }, for: .touchUpInside)
