@@ -1,12 +1,21 @@
 import UIKit
+import UniformTypeIdentifiers
 
 /// Custom keyboard background image.
 ///
 /// App Group does not work for this user, so the image travels by
 /// clipboard: pick it in the host app (or copy it anywhere), then
-/// import it in keyboard settings. It is downscaled and stored as
-/// a JPEG in the keyboard extension's own sandbox.
+/// import it in keyboard settings. Both sides downsample with
+/// ImageIO before decoding, and the stored file is a capped JPEG
+/// in the keyboard extension's own sandbox. Decoding a full-size
+/// photo in the extension gets it killed for memory.
 enum WallpaperStore {
+    enum ImportResult {
+        case success
+        case noImage
+        case failed
+    }
+
     private static var fileURL: URL {
         FileManager.default.urls(
             for: .documentDirectory, in: .userDomainMask)[0]
@@ -36,8 +45,11 @@ enum WallpaperStore {
         let stamp = (try? FileManager.default.attributesOfItem(
             atPath: fileURL.path))?[.modificationDate] as? Date
         if let cached, stamp == cachedStamp { return cached }
-        guard let data = try? Data(contentsOf: fileURL),
-              let image = UIImage(data: data)
+        // Downsample on load too: a wallpaper stored by an older
+        // build may be far larger than the cap.
+        guard let data = try? Data(
+                contentsOf: fileURL, options: .mappedIfSafe),
+              let image = WallpaperImage.downsampledImage(from: data)
         else {
             cached = nil
             cachedStamp = nil
@@ -48,36 +60,32 @@ enum WallpaperStore {
         return image
     }
 
-    /// Import from the system pasteboard. Returns false when the
-    /// pasteboard holds no image.
-    @discardableResult
-    static func importFromPasteboard() -> Bool {
-        guard let image = UIPasteboard.general.image else { return false }
-        return save(image)
+    /// Import from the system pasteboard. Reads the encoded bytes
+    /// and downsamples them; never materializes the full-size
+    /// UIImage the pasteboard would otherwise hand back.
+    static func importFromPasteboard() -> ImportResult {
+        let pasteboard = UIPasteboard.general
+        let types: [UTType] = [.jpeg, .png, .heic, .tiff, .image]
+        for type in types {
+            guard let data = pasteboard.data(
+                forPasteboardType: type.identifier),
+                  !data.isEmpty
+            else { continue }
+            return save(data) ? .success : .failed
+        }
+        return pasteboard.hasImages ? .failed : .noImage
     }
 
     @discardableResult
-    static func save(_ image: UIImage) -> Bool {
-        // Cap the long edge: a full-resolution photo would bloat
-        // the extension's memory for no visible gain at keyboard
-        // size, and memory pressure is what kills keyboards.
-        let maxEdge: CGFloat = 1200
-        let scale = min(1, maxEdge / max(image.size.width,
-                                         image.size.height))
-        let size = CGSize(width: image.size.width * scale,
-                          height: image.size.height * scale)
-        let renderer = UIGraphicsImageRenderer(size: size)
-        let resized = renderer.image { _ in
-            image.draw(in: CGRect(origin: .zero, size: size))
-        }
-        guard let data = resized.jpegData(compressionQuality: 0.82)
+    static func save(_ data: Data) -> Bool {
+        guard let jpeg = WallpaperImage.normalizedJPEGData(from: data)
         else { return false }
         do {
-            try data.write(to: fileURL, options: .atomic)
+            try jpeg.write(to: fileURL, options: .atomic)
         } catch {
             return false
         }
-        cached = resized
+        cached = WallpaperImage.downsampledImage(from: jpeg)
         cachedStamp = (try? FileManager.default.attributesOfItem(
             atPath: fileURL.path))?[.modificationDate] as? Date
         return true

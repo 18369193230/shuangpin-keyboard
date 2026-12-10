@@ -1073,11 +1073,14 @@ final class SettingsPanelView: UIView {
         wallpaperImport.titleLabel?.font = .systemFont(ofSize: 14)
         wallpaperImport.contentHorizontalAlignment = .left
         wallpaperImport.addAction(UIAction { [weak self] _ in
-            if WallpaperStore.importFromPasteboard() {
+            switch WallpaperStore.importFromPasteboard() {
+            case .success:
                 wallpaperStatus.text = "已设置"
                 self?.onWallpaperChanged?()
-            } else {
+            case .noImage:
                 wallpaperStatus.text = "剪贴板里没有图片"
+            case .failed:
+                wallpaperStatus.text = "图片导入失败，换一张试试"
             }
         }, for: .touchUpInside)
         let wallpaperRemove = UIButton(type: .system)

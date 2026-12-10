@@ -1,6 +1,7 @@
 import PhotosUI
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 final class ViewController: UIViewController {
     override func viewDidLoad() {
@@ -241,11 +242,19 @@ private struct HomeView: View {
             .onChange(of: config.enabled) { _ in save() }
             .onChange(of: wallpaperItem) { item in
                 guard let item else { return }
+                wallpaperStatus = "正在处理图片…"
                 Task {
+                    // Downsample before the clipboard: handing the
+                    // keyboard a full-resolution photo makes the
+                    // extension decode it whole and get killed for
+                    // memory (seen on iPhone 13 Pro Max).
                     if let data = try? await item.loadTransferable(
                         type: Data.self),
-                       let image = UIImage(data: data) {
-                        UIPasteboard.general.image = image
+                       let jpeg = WallpaperImage
+                        .normalizedJPEGData(from: data) {
+                        UIPasteboard.general.setData(
+                            jpeg,
+                            forPasteboardType: UTType.jpeg.identifier)
                         wallpaperStatus =
                             "图片已复制，去键盘齿轮里点「从剪贴板导入背景图」"
                     } else {
