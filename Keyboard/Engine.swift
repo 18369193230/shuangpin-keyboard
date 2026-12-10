@@ -1088,14 +1088,15 @@ final class Engine {
                 .map { ($0.0, $0.1 + (boosts[$0.0] ?? 0)) }
                 .sorted { $0.1 > $1.1 }
                 .prefix(30))
-        for row in exactRows.prefix(units >= 3 ? 10 : 30) {
-            add(row.0, units, row.1)
-        }
-        // Common chat sentences abbreviation beam scoring buries
-        // (nzgsm -> 你在干什么 is not a dictionary entry and its
-        // segments lose to high-score single characters).
+        // Chat-common phrases first: behind ten exact rows they
+        // were invisible (slm 睡了吗 under 所罗门/死了吗/...).
         for phrase in Self.abbreviationPhrases[pattern] ?? [] {
             add(phrase, units, 90_000)
+        }
+        // Five exact rows, then beam sentences, then the rest:
+        // ten exact rows buried every sentence candidate.
+        for row in exactRows.prefix(units >= 3 ? 5 : 30) {
+            add(row.0, units, row.1)
         }
         if units >= 2 {
             for sentence in patternSentences(pattern).prefix(5) {
@@ -1103,7 +1104,7 @@ final class Engine {
             }
         }
         if units >= 3 {
-            for row in exactRows.dropFirst(10) {
+            for row in exactRows.dropFirst(5) {
                 add(row.0, units, row.1)
             }
         }

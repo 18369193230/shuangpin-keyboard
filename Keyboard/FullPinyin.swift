@@ -309,12 +309,29 @@ enum FullPinyin {
         let allParses = parses(for: buffer)
         var result: [Candidate] = []
         var seen = Set<String>()
-        func merge(_ candidates: [Candidate], primary: Bool) {
+        func merge(_ candidates: [Candidate], primary: Bool,
+                   earlyInsert: Bool = false) {
             for candidate in candidates {
                 let key = "\(candidate.text)|\(candidate.consumed)"
                 guard seen.insert(key).inserted else { continue }
                 if primary || candidate.consumed != buffer.count {
                     result.append(candidate)
+                } else if earlyInsert {
+                    // Initials-first keyboard: a plausible
+                    // abbreviation/mixed reading joins after the
+                    // first few full-buffer candidates instead of
+                    // behind all of them, where it was invisible.
+                    var fullSeen = 0
+                    var insertAt = result.count
+                    for (index, existing) in result.enumerated()
+                    where existing.consumed == buffer.count {
+                        fullSeen += 1
+                        if fullSeen == 5 {
+                            insertAt = index + 1
+                            break
+                        }
+                    }
+                    result.insert(candidate, at: insertAt)
                 } else {
                     // Secondary readings join after the primary
                     // parse's full-buffer candidates.
@@ -339,15 +356,19 @@ enum FullPinyin {
         let patterns = patternParses(for: buffer)
         for (index, patternParse) in patterns.enumerated() {
             merge(patternCandidates(for: patternParse),
-                  primary: result.isEmpty && index == 0)
+                  primary: result.isEmpty && index == 0,
+                  earlyInsert: patternParse.penalty <= 120)
         }
-        result = englishCandidate(for: buffer, into: result)
+        result = englishCandidate(
+            for: buffer, into: result,
+            initialsPrimary: allParses.isEmpty)
         return Array(result.prefix(60))
     }
 
     /// Mixed Chinese/English: the raw letters stay one tap away.
     private static func englishCandidate(
-        for buffer: String, into result: [Candidate]
+        for buffer: String, into result: [Candidate],
+        initialsPrimary: Bool
     ) -> [Candidate] {
         guard buffer.count >= 3,
               !result.contains(where: {
@@ -356,7 +377,10 @@ enum FullPinyin {
         else { return result }
         var result = result
         let isWord = EnglishWordList.shared.lookup(buffer) != nil
-        let index = isWord ? min(1, result.count) : min(4, result.count)
+        // On an initials buffer the raw letters are rarely the
+        // intent; keep them reachable but out of the first screen.
+        let index = isWord ? min(1, result.count)
+            : min(initialsPrimary ? 8 : 4, result.count)
         result.insert(
             Candidate(text: buffer, consumed: buffer.count, score: 0,
                       engineCode: ""),
