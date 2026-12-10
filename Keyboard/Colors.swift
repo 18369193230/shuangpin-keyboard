@@ -1,8 +1,9 @@
 import UIKit
 
-/// User-picked colors for the pinyin preview and the alternate
-/// symbols above the letter keys, chosen on a color wheel in
-/// settings and stored as hex in UserDefaults.
+/// User-picked colors, chosen on a color wheel in settings and
+/// stored as hex in UserDefaults. Letters and their alternate
+/// symbols share one color; the pinyin preview and the first
+/// candidate share another; other candidates have their own.
 enum KeyboardColors {
     static var pinyin: UIColor {
         // Default matches the first candidate's green.
@@ -10,10 +11,14 @@ enum KeyboardColors {
         set { set(newValue, forKey: "color_pinyin") }
     }
 
-    static var symbol: UIColor {
-        // Default matches the letter color (.label).
-        get { migrate(); return color(forKey: "color_symbol") ?? .label }
-        set { set(newValue, forKey: "color_symbol") }
+    static var letter: UIColor {
+        get { migrate(); return color(forKey: "color_letter") ?? .label }
+        set { set(newValue, forKey: "color_letter") }
+    }
+
+    static var candidate: UIColor {
+        get { migrate(); return color(forKey: "color_candidate") ?? .label }
+        set { set(newValue, forKey: "color_candidate") }
     }
 
     /// One-time: drop colors picked before the defaults were
@@ -27,6 +32,8 @@ enum KeyboardColors {
 
     static func reset() {
         UserDefaults.standard.removeObject(forKey: "color_pinyin")
+        UserDefaults.standard.removeObject(forKey: "color_letter")
+        UserDefaults.standard.removeObject(forKey: "color_candidate")
         UserDefaults.standard.removeObject(forKey: "color_symbol")
     }
 
