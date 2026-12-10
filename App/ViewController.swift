@@ -132,6 +132,26 @@ private struct HomeView: View {
                     Text("上屏一个词后，键盘会把光标前最近一小段文字发给模型，候选栏出它预测的下个词。只发当前上下文，不发剪贴板。配置保存在本机，键盘通过 App Group 读取。")
                 }
 
+                Section {
+                    promptEditor("联想提示词", text: $config.associationPrompt)
+                    promptEditor("纠错提示词", text: $config.correctionPrompt)
+                    promptEditor("整句提示词", text: $config.sentencePrompt)
+                    Button("保存提示词") { save() }
+                    Button("恢复默认提示词") {
+                        config.associationPrompt =
+                            LLMClient.defaultAssociationPrompt
+                        config.correctionPrompt =
+                            LLMClient.defaultCorrectionPrompt
+                        config.sentencePrompt =
+                            LLMClient.defaultSentencePrompt
+                        save()
+                    }
+                } header: {
+                    Text("大模型提示词")
+                } footer: {
+                    Text("改完保存即可，调优不用更新 App。输出格式的硬性限定内置在键盘里，改提示词不会破坏它。App Group 不通时，改完点上面「复制配置到键盘」，去键盘齿轮里导入。")
+                }
+
                 Section("输入测试") {
                     TextField("点这里测试输入", text: $testText)
                     TextEditor(text: $testText)
@@ -150,7 +170,31 @@ private struct HomeView: View {
             .navigationTitle("自然双拼")
             .navigationBarTitleDisplayMode(.inline)
             .onChange(of: config.enabled) { _ in save() }
+            .onAppear {
+                if config.associationPrompt.isEmpty {
+                    config.associationPrompt =
+                        LLMClient.defaultAssociationPrompt
+                }
+                if config.correctionPrompt.isEmpty {
+                    config.correctionPrompt =
+                        LLMClient.defaultCorrectionPrompt
+                }
+                if config.sentencePrompt.isEmpty {
+                    config.sentencePrompt = LLMClient.defaultSentencePrompt
+                }
+            }
             .onDisappear { save() }
+        }
+    }
+
+    private func promptEditor(_ title: String,
+                              text: Binding<String>) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.subheadline.weight(.medium))
+            TextEditor(text: text)
+                .frame(minHeight: 110)
+                .font(.footnote)
+                .autocorrectionDisabled()
         }
     }
 
