@@ -1025,7 +1025,7 @@ final class KeyboardViewController: UIInputViewController {
             button.titleLabel?.adjustsFontSizeToFitWidth =
                 textWidth > gridWidth - 28
             if offset == 0, !expandSingleOnly {
-                button.setTitleColor(UIColor.systemGreen, for: .normal)
+                button.setTitleColor(KeyboardColors.pinyin, for: .normal)
             }
             button.addAction(UIAction { [weak self] _ in
                 guard let self, self.expandDragDistance < 10,
@@ -1403,7 +1403,7 @@ final class KeyboardViewController: UIInputViewController {
         if button.titleLabel?.font != font {
             button.titleLabel?.font = font
         }
-        let color: UIColor = green ? .systemGreen : .label
+        let color: UIColor = green ? KeyboardColors.pinyin : KeyboardColors.candidate
         if button.titleColor(for: .normal) != color {
             button.setTitleColor(color, for: .normal)
         }
@@ -1439,7 +1439,7 @@ final class KeyboardViewController: UIInputViewController {
         longPress.minimumPressDuration = 1.0
         button.addGestureRecognizer(longPress)
         button.titleLabel?.font = Self.stripFont
-        button.setTitleColor(.label, for: .normal)
+        button.setTitleColor(KeyboardColors.candidate, for: .normal)
         button.contentEdgeInsets = UIEdgeInsets(
             top: 15, left: 12, bottom: 9, right: 12)
         // Never let the stack squeeze buttons to fit the frame:
@@ -1564,7 +1564,7 @@ final class KeyboardViewController: UIInputViewController {
     private func letterKey(_ letter: String, alternate: String?) -> KeyButton {
         let key = KeyButton(title: letter, alternate: alternate)
         key.keyBackground = keyColor
-        key.setTitleColor(.label)
+        key.setTitleColor(KeyboardColors.letter)
         key.onTap = { [weak self] in
             guard let self else { return }
             // Touch-down counts immediately (WeChat/system style).
@@ -1636,7 +1636,7 @@ final class KeyboardViewController: UIInputViewController {
                              action: @escaping () -> Void) -> KeyButton {
         let key = KeyButton(title: title, fontSize: fontSize)
         key.keyBackground = functionKeyColor
-        key.setTitleColor(.label)
+        key.setTitleColor(KeyboardColors.letter)
         key.onTap = { [weak self] in
             self?.feedback()
             action()
@@ -1690,7 +1690,7 @@ final class KeyboardViewController: UIInputViewController {
     private func makeSpaceKey(title: String) -> KeyButton {
         let space = KeyButton(title: title, fontSize: 15)
         space.keyBackground = keyColor
-        space.setTitleColor(.secondaryLabel)
+        space.setTitleColor(KeyboardColors.letter)
         space.onTap = { [weak self] in self?.spaceTapped() }
         attachCursorDrag(to: space)
         spaceButton = space
@@ -1886,7 +1886,7 @@ final class KeyboardViewController: UIInputViewController {
 
         let comma = KeyButton(title: "，", alternate: "。", fontSize: 20)
         comma.keyBackground = keyColor
-        comma.setTitleColor(.label)
+        comma.setTitleColor(KeyboardColors.letter)
         comma.widthAnchor.constraint(equalToConstant: 46).isActive = true
         comma.onTap = { [weak self] in
             guard let self else { return }
@@ -1989,7 +1989,7 @@ final class KeyboardViewController: UIInputViewController {
             let key = KeyButton(title: title, alternate: alternate,
                                 fontSize: fontSize ?? (function ? 17 : 24))
             key.keyBackground = function ? functionKeyColor : keyColor
-            key.setTitleColor(.label)
+            key.setTitleColor(KeyboardColors.letter)
             key.onTap = { [weak self] in
                 self?.feedback()
                 action()
@@ -2098,7 +2098,7 @@ final class KeyboardViewController: UIInputViewController {
         backKey.keyBackground = .clear
         backKey.solidBackground = false
         backKey.highlightedBackground = UIColor(white: 0.5, alpha: 0.18)
-        backKey.setTitleColor(.label)
+        backKey.setTitleColor(KeyboardColors.letter)
         backKey.onTap = { [weak self] in
             self?.feedback()
             self?.showPanel(.letters)
@@ -2132,7 +2132,7 @@ final class KeyboardViewController: UIInputViewController {
         let deleteKey = makeDeleteKey()
         let spaceKey = KeyButton(title: "空格", fontSize: 17)
         spaceKey.keyBackground = functionKeyColor
-        spaceKey.setTitleColor(.label)
+        spaceKey.setTitleColor(KeyboardColors.letter)
         // spaceTapped does its own haptic and commits a pending
         // calculation candidate first, like the letter space key.
         spaceKey.onTap = { [weak self] in self?.spaceTapped() }
