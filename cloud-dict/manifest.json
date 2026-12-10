@@ -1,0 +1,14 @@
+{
+  "dictionaries": [
+    {
+      "id": "fullpinyin-standard",
+      "name": "全拼标准词库",
+      "version": "2026.12.08.1",
+      "url": "https://jtcdm.xyz/fullpinyin/fullpinyin-standard.db",
+      "sha256": "6d143c2d16d48b00b4079fb3862e8063daaa379b409f7220b1b6af613fc94654",
+      "bytes": 12029952,
+      "entries": 268502,
+      "description": "雾凇拼音 8105 + base，全拼版专用，不含成人增量包"
+    }
+  ]
+}
