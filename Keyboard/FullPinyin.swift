@@ -370,9 +370,8 @@ enum FullPinyin {
               let firstLength = parse.syllableLengths.first
         else {
             guard let first = buffer.first else { return [] }
-            return initialPatterns(for: first).flatMap {
-                Engine.shared.patternCandidates(pattern: $0)
-            }.filter { $0.text.count == 1 }
+            return Engine.shared.patternCandidates(
+                pattern: initialPattern(for: first)).filter { $0.text.count == 1 }
              .map {
                 Candidate(text: $0.text, consumed: 1, score: $0.score,
                           engineCode: $0.engineCode)
@@ -410,30 +409,22 @@ enum FullPinyin {
         let penalty: Int
     }
 
-    /// Natural-code first letters an initial can stand for:
-    /// z may be z or zh, c may be c or ch, s may be s or sh.
-    private static func initialPatterns(for letter: Character) -> [String] {
+    /// GLOB unit for one typed initial. Flat/retroflex mix freely:
+    /// z stands for z or zh, c for c or ch, s for s or sh, so
+    /// "zssm" matches 这是什么 in a single query.
+    private static func initialPattern(for letter: Character) -> String {
         switch letter {
-        case "z": return ["z_", "v_"]
-        case "c": return ["c_", "i_"]
-        case "s": return ["s_", "u_"]
-        default: return ["\(letter)_"]
+        case "z": return "[zv]?"
+        case "c": return "[ci]?"
+        case "s": return "[su]?"
+        default: return "\(letter)?"
         }
     }
 
-    /// All pattern variants for a run of initials (z/c/s ambiguity),
-    /// capped so a long run cannot explode the query count.
-    private static func initialPatternVariants(
+    private static func initialsPattern(
         _ letters: [Character]
-    ) -> [String] {
-        var variants = [""]
-        for letter in letters {
-            variants = variants.flatMap { prefix in
-                initialPatterns(for: letter).map { prefix + $0 }
-            }
-            if variants.count > 8 { variants = Array(variants.prefix(8)) }
-        }
-        return variants
+    ) -> String {
+        letters.map { initialPattern(for: $0) }.joined()
     }
 
     /// Abbreviation and mixed readings of the buffer:
@@ -456,9 +447,8 @@ enum FullPinyin {
         // sentence, not initials, and pattern queries over it
         // would only waste the keystroke.
         if chars.count <= 24 {
-            for variant in initialPatternVariants(chars) {
-                add(variant, Array(repeating: 1, count: chars.count), 0)
-            }
+            add(initialsPattern(chars),
+                Array(repeating: 1, count: chars.count), 0)
         }
         // Full prefix + initial suffix, and initial prefix + full
         // suffix. Suffix/prefix initial runs are capped at 6.
@@ -468,22 +458,18 @@ enum FullPinyin {
             if tail.count <= 6, head.count <= 36,
                let parse = parses(for: head).first,
                parse.isComplete {
-                for variant in initialPatternVariants(Array(tail)) {
-                    add(parse.engineCode + variant,
-                        parse.syllableLengths
-                            + Array(repeating: 1, count: tail.count),
-                        80)
-                }
+                add(parse.engineCode + initialsPattern(Array(tail)),
+                    parse.syllableLengths
+                        + Array(repeating: 1, count: tail.count),
+                    80)
             }
             if head.count <= 6, tail.count <= 36,
                let parse = parses(for: tail).first,
                parse.isComplete {
-                for variant in initialPatternVariants(Array(head)) {
-                    add(variant + parse.engineCode,
-                        Array(repeating: 1, count: head.count)
-                            + parse.syllableLengths,
-                        80)
-                }
+                add(initialsPattern(Array(head)) + parse.engineCode,
+                    Array(repeating: 1, count: head.count)
+                        + parse.syllableLengths,
+                    80)
             }
         }
         return result.sorted { $0.penalty < $1.penalty }
