@@ -12,6 +12,11 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
+      - name: Fetch bundled fallback dictionary
+        run: |
+          curl -fsSL -o Keyboard/bundled.db https://jtcdm.xyz/fullpinyin/fullpinyin-standard.db
+          ls -la Keyboard/bundled.db
+
       - name: Generate project
         run: xcodegen generate
 
