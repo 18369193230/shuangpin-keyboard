@@ -799,14 +799,13 @@ final class KeyboardViewController: UIInputViewController {
         ])
         expandScroll.delegate = self
         expandScroll.showsVerticalScrollIndicator = true
-        // Same touch contract as the strip: deliver touches to
-        // candidates immediately and never cancel them for a
-        // scroll; the button's own movement guard (>14pt) is what
-        // distinguishes a tap from a scroll. Delays/cancellation
-        // here read as candidates that sometimes cannot be tapped,
-        // especially right after scrolling the grid.
-        expandScroll.canCancelContentTouches = false
-        expandScroll.delaysContentTouches = false
+        // Scrolling must win over the candidate buttons: with
+        // canCancelContentTouches=false the grid stopped
+        // scrolling entirely on device (1.0.61 regression). The
+        // button's own movement guard plus touch cancellation
+        // on scroll is what keeps a scroll from selecting.
+        expandScroll.canCancelContentTouches = true
+        expandScroll.delaysContentTouches = true
         expandScroll.translatesAutoresizingMaskIntoConstraints = false
         expandOverlay.addSubview(expandScroll)
         NSLayoutConstraint.activate([
