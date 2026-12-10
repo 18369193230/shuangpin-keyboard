@@ -1,0 +1,368 @@
+import Foundation
+
+/// Full-pinyin front end for this branch.
+///
+/// The dictionary and ranking engine still use natural-code codes
+/// internally: a full-pinyin buffer is segmented into syllables,
+/// each syllable is converted to its two-letter natural code, and
+/// Engine candidates are mapped back to full-pinyin letter counts.
+/// That keeps the imported dictionary, learning tables and ranking
+/// behaviour identical to the double-pinyin build while the user
+/// only ever types full pinyin.
+enum FullPinyin {
+    struct Parse {
+        /// Canonical syllables (aliases such as jv are stored as ju).
+        let syllables: [String]
+        /// Letter count of each typed syllable, in order. This can
+        /// differ from syllables[i].count for aliases (lue -> lve).
+        let syllableLengths: [Int]
+        /// Unfinished final syllable, e.g. "h" in "nih" or "qio"
+        /// in "qio". Empty for a complete parse.
+        let tail: String
+        /// Natural-code code for the complete syllables.
+        let engineCode: String
+        let penalty: Int
+
+        var boundaries: [Int] {
+            var result: [Int] = []
+            var total = 0
+            for length in syllableLengths {
+                total += length
+                result.append(total)
+            }
+            return result
+        }
+
+        var isComplete: Bool { tail.isEmpty }
+    }
+
+    // MARK: - Syllables
+
+    private static let syllableList = """
+    a ai an ang ao ba bai ban bang bao bei ben beng bi bian biang biao bie bin bing bo bu ca cai can cang cao ce cei cen ceng cha chai chan chang chao che chen cheng chi chong chou chu chua chuai chuan chuang chui chun chuo ci cong cou cu cuan cui cun cuo da dai dan dang dao de dei den deng di dia dian diao die ding diu dong dou du duan dui dun duo e ei en eng er fa fan fang fei fen feng fiao fo fou fu ga gai gan gang gao ge gei gen geng gong gou gu gua guai guan guang gui gun guo ha hai han hang hao he hei hen heng hong hou hu hua huai huan huang hui hun huo ji jia jian jiang jiao jie jin jing jiong jiu ju juan jue jun ka kai kan kang kao ke kei ken keng kong kou ku kua kuai kuan kuang kui kun kuo la lai lan lang lao le lei leng li lia lian liang liao lie lin ling liu lo long lou lu luan lun luo lv lve ma mai man mang mao me mei men meng mi mian miao mie min ming miu mo mou mu na nai nan nang nao ne nei nen neng ni nian niang niao nie nin ning niu nong nou nu nuan nuo nv nve o ou pa pai pan pang pao pei pen peng pi pian piao pie pin ping po pou pu qi qia qian qiang qiao qie qin qing qiong qiu qu quan que qun ran rang rao re ren reng ri rong rou ru rua ruan rui run ruo sa sai san sang sao se sen seng sha shai shan shang shao she shei shen sheng shi shou shu shua shuai shuan shuang shui shun shuo si song sou su suan sui sun suo ta tai tan tang tao te tei teng ti tian tiao tie ting tong tou tu tuan tui tun tuo wa wai wan wang wei wen weng wo wu xi xia xian xiang xiao xie xin xing xiong xiu xu xuan xue xun ya yan yang yao ye yi yin ying yo yong you yu yuan yue yun za zai zan zang zao ze zei zen zeng zha zhai zhan zhang zhao zhe zhei zhen zheng zhi zhong zhou zhu zhua zhuai zhuan zhuang zhui zhun zhuo zi zong zou zu zuan zui zun zuo
+    """
+
+    private static let syllables: Set<String> = Set(
+        syllableList.split(separator: " ").map(String.init))
+
+    /// Spellings people type for ü syllables, mapped to the
+    /// dictionary's canonical syllable.
+    private static let aliases: [String: String] = [
+        "jv": "ju", "qv": "qu", "xv": "xu", "yv": "yu",
+        "lue": "lve", "nue": "nve",
+        "jvan": "juan", "qvan": "quan", "xvan": "xuan", "yvan": "yuan",
+        "jve": "jue", "qve": "que", "xve": "xue", "yve": "yue",
+        "jvn": "jun", "qvn": "qun", "xvn": "xun", "yvn": "yun",
+    ]
+
+    private static func canonical(_ typed: String) -> String? {
+        if syllables.contains(typed) { return typed }
+        return aliases[typed]
+    }
+
+    private static func isSyllablePrefix(_ text: String) -> Bool {
+        if syllables.contains(where: { $0.hasPrefix(text) }) { return true }
+        return aliases.keys.contains { $0.hasPrefix(text) }
+    }
+
+    // MARK: - Natural-code conversion
+
+    private static let zeroInitialCodes: [String: String] = [
+        "a": "aa", "ai": "al", "an": "aj", "ang": "ah", "ao": "ak",
+        "e": "ee", "ei": "ez", "en": "ef", "eng": "eg", "er": "er",
+        "o": "oo", "ou": "ob",
+    ]
+
+    private static let finalCodes: [String: String] = [
+        "a": "a", "ai": "l", "an": "j", "ang": "h", "ao": "k",
+        "e": "e", "ei": "z", "en": "f", "eng": "g",
+        "i": "i", "ia": "w", "ian": "m", "iang": "d", "iao": "c",
+        "ie": "x", "in": "n", "ing": "y", "iong": "s", "iu": "q",
+        "o": "o", "ong": "s", "ou": "b",
+        "u": "u", "ua": "w", "uai": "y", "uan": "r", "uang": "d",
+        "ue": "t", "ui": "v", "un": "p", "uo": "o",
+        "v": "v", "ve": "t",
+    ]
+
+    static func naturalCode(for syllable: String) -> String? {
+        if let code = zeroInitialCodes[syllable] { return code }
+        let initials = ["zh", "ch", "sh", "b", "p", "m", "f", "d", "t",
+                        "n", "l", "g", "k", "h", "j", "q", "x", "r",
+                        "z", "c", "s", "y", "w"]
+        for initial in initials where syllable.hasPrefix(initial) {
+            let final = String(syllable.dropFirst(initial.count))
+            guard let finalCode = finalCodes[final] else { return nil }
+            let initialCode: String
+            switch initial {
+            case "zh": initialCode = "v"
+            case "ch": initialCode = "i"
+            case "sh": initialCode = "u"
+            default: initialCode = initial
+            }
+            return initialCode + finalCode
+        }
+        return nil
+    }
+
+    // MARK: - Parsing
+
+    static func parses(for buffer: String) -> [Parse] {
+        let chars = Array(buffer.lowercased())
+        guard !chars.isEmpty else { return [] }
+        var found: [Parse] = []
+
+        func walk(index: Int, syllables: [String], lengths: [Int],
+                  engineCode: String) {
+            guard found.count < 24 else { return }
+            if index == chars.count {
+                // Prefer fewer, longer syllables: xian is 先 first,
+                // xi'an (西安) second.
+                found.append(Parse(
+                    syllables: syllables, syllableLengths: lengths,
+                    tail: "", engineCode: engineCode,
+                    penalty: max(0, syllables.count - 1) * 120))
+                return
+            }
+            // Unfinished final syllable: nih, zh, qio, ...
+            let rest = String(chars[index...])
+            if rest.count <= 5, canonical(rest) == nil,
+               isSyllablePrefix(rest) {
+                found.append(Parse(
+                    syllables: syllables, syllableLengths: lengths,
+                    tail: rest, engineCode: engineCode,
+                    penalty: 240 + max(0, syllables.count - 1) * 120))
+            }
+            let maxLength = min(6, chars.count - index)
+            guard maxLength >= 1 else { return }
+            for length in stride(from: maxLength, through: 1, by: -1) {
+                let typed = String(chars[index..<(index + length)])
+                guard let syllable = canonical(typed),
+                      let code = naturalCode(for: syllable)
+                else { continue }
+                walk(index: index + length,
+                     syllables: syllables + [syllable],
+                     lengths: lengths + [length],
+                     engineCode: engineCode + code)
+            }
+        }
+
+        walk(index: 0, syllables: [], lengths: [], engineCode: "")
+        // Dedupe identical engine codes, keeping the best penalty.
+        var bestByCode: [String: Parse] = [:]
+        for parse in found {
+            let key = parse.engineCode + "|" + parse.tail
+            if let existing = bestByCode[key],
+               existing.penalty <= parse.penalty { continue }
+            bestByCode[key] = parse
+        }
+        return bestByCode.values
+            .sorted {
+                if $0.penalty != $1.penalty { return $0.penalty < $1.penalty }
+                return $0.syllables.count < $1.syllables.count
+            }
+            .prefix(8)
+            .map { $0 }
+    }
+
+    static func primaryParse(for buffer: String) -> Parse? {
+        parses(for: buffer).first
+    }
+
+    /// Segmented preview: "ni hao", "zhong guo", "nih" -> "ni h".
+    static func preview(for buffer: String) -> String {
+        guard let parse = primaryParse(for: buffer) else { return buffer }
+        var parts = parse.syllables
+        if !parse.tail.isEmpty { parts.append(parse.tail) }
+        return parts.isEmpty ? buffer : parts.joined(separator: " ")
+    }
+
+    /// Full letter counts at each syllable boundary, for the
+    /// expanded panel's sidebar. Includes the unfinished tail.
+    static func boundaries(for buffer: String) -> [Int] {
+        guard let parse = primaryParse(for: buffer) else { return [] }
+        var result = parse.boundaries
+        if !parse.tail.isEmpty { result.append(buffer.count) }
+        return result
+    }
+
+    static func sidebarTitles(for buffer: String) -> [String] {
+        guard let parse = primaryParse(for: buffer) else { return [] }
+        var titles = parse.syllables
+        if !parse.tail.isEmpty { titles.append(parse.tail) }
+        return titles
+    }
+
+    /// Pinyin + syllable count for the LLM sentence request, only
+    /// for a complete parse of at least four syllables.
+    static func llmPinyin(for buffer: String) -> (String, Int)? {
+        guard let parse = primaryParse(for: buffer),
+              parse.isComplete, parse.syllables.count >= 4
+        else { return nil }
+        return (parse.syllables.joined(separator: " "),
+                parse.syllables.count)
+    }
+
+    // MARK: - Candidates
+
+    private static func mapCandidate(
+        _ candidate: Candidate, parse: Parse, queriedCode: String,
+        bufferCount: Int, penalty: Int
+    ) -> Candidate? {
+        // Engine's raw-letter English candidate carries the natural
+        // code, not what the user typed; the full-pinyin English
+        // candidate is added separately below.
+        if candidate.text == queriedCode { return nil }
+        if candidate.text.allSatisfy({ $0.isASCII && $0.isLetter }) {
+            return nil
+        }
+        let consumedFull: Int
+        if candidate.consumed >= queriedCode.count {
+            consumedFull = bufferCount
+        } else {
+            let syllableCount = candidate.consumed / 2
+            if syllableCount <= 0 {
+                consumedFull = parse.syllableLengths.first ?? bufferCount
+            } else if syllableCount <= parse.boundaries.count {
+                consumedFull = parse.boundaries[syllableCount - 1]
+            } else {
+                consumedFull = bufferCount
+            }
+        }
+        let engineCode = String(
+            queriedCode.prefix(min(candidate.consumed, queriedCode.count)))
+        return Candidate(
+            text: candidate.text, consumed: consumedFull,
+            score: candidate.score - penalty, engineCode: engineCode)
+    }
+
+    private static func candidates(for parse: Parse,
+                                   bufferCount: Int) -> [Candidate] {
+        var queries: [(code: String, penalty: Int)] = []
+        if parse.tail.isEmpty {
+            queries.append((parse.engineCode, parse.penalty))
+        } else if parse.tail.count == 1 {
+            // One letter into the next syllable. z/c/s may still
+            // become zh/ch/sh, so query those initials too.
+            let keys: [String]
+            switch parse.tail {
+            case "z": keys = ["z", "v"]
+            case "c": keys = ["c", "i"]
+            case "s": keys = ["s", "u"]
+            default: keys = [parse.tail]
+            }
+            for (offset, key) in keys.enumerated() {
+                queries.append((parse.engineCode + key,
+                                parse.penalty + offset * 160))
+            }
+        } else {
+            // Longer unfinished syllable (qio, zhon): complete it
+            // every way it can still go and merge the predictions.
+            let completions = syllables
+                .filter { $0.hasPrefix(parse.tail) && $0 != parse.tail }
+                .sorted { $0.count < $1.count }
+                .prefix(12)
+            for completion in completions {
+                guard let code = naturalCode(for: completion) else { continue }
+                queries.append((parse.engineCode + code,
+                                parse.penalty + 320
+                                    + (completion.count - parse.tail.count) * 40))
+            }
+            if queries.isEmpty, let initial = parse.tail.first {
+                queries.append((parse.engineCode + String(initial),
+                                parse.penalty + 320))
+            }
+        }
+
+        var result: [Candidate] = []
+        var seen = Set<String>()
+        for query in queries {
+            for candidate in Engine.shared.candidates(for: query.code) {
+                guard let mapped = mapCandidate(
+                    candidate, parse: parse, queriedCode: query.code,
+                    bufferCount: bufferCount, penalty: query.penalty)
+                else { continue }
+                let key = "\(mapped.text)|\(mapped.consumed)"
+                guard seen.insert(key).inserted else { continue }
+                result.append(mapped)
+            }
+        }
+        return result
+    }
+
+    static func candidates(for buffer: String) -> [Candidate] {
+        let buffer = buffer.lowercased()
+        guard !buffer.isEmpty else { return [] }
+        let allParses = parses(for: buffer)
+        guard let primary = allParses.first else {
+            return englishCandidate(for: buffer, into: [])
+        }
+        var result = candidates(for: primary, bufferCount: buffer.count)
+        var seen = Set(result.map { "\($0.text)|\($0.consumed)" })
+        // Secondary segmentations (xi'an behind xian): their
+        // full-buffer candidates join after the primary parse's
+        // full-buffer candidates; partials append at the end.
+        for parse in allParses.dropFirst() {
+            for candidate in candidates(for: parse,
+                                        bufferCount: buffer.count) {
+                let key = "\(candidate.text)|\(candidate.consumed)"
+                guard seen.insert(key).inserted else { continue }
+                if candidate.consumed == buffer.count {
+                    let insertAt = result.lastIndex {
+                        $0.consumed == buffer.count
+                    }.map { $0 + 1 } ?? result.count
+                    result.insert(candidate, at: insertAt)
+                } else {
+                    result.append(candidate)
+                }
+            }
+        }
+        result = englishCandidate(for: buffer, into: result)
+        return Array(result.prefix(60))
+    }
+
+    /// Mixed Chinese/English: the raw letters stay one tap away.
+    private static func englishCandidate(
+        for buffer: String, into result: [Candidate]
+    ) -> [Candidate] {
+        guard buffer.count >= 3,
+              !result.contains(where: {
+                  $0.text == buffer && $0.consumed == buffer.count
+              })
+        else { return result }
+        var result = result
+        let isWord = EnglishWordList.shared.lookup(buffer) != nil
+        let index = isWord ? min(1, result.count) : min(4, result.count)
+        result.insert(
+            Candidate(text: buffer, consumed: buffer.count, score: 0,
+                      engineCode: ""),
+            at: index)
+        return result
+    }
+
+    /// Single characters for the first syllable （单字 tab).
+    static func singleCharacters(for buffer: String) -> [Candidate] {
+        guard let parse = primaryParse(for: buffer),
+              let firstLength = parse.syllableLengths.first
+        else { return [] }
+        return Engine.shared.singleCharacters(for: parse.engineCode)
+            .map {
+                Candidate(text: $0.text, consumed: firstLength,
+                          score: $0.score,
+                          engineCode: String(parse.engineCode.prefix(2)))
+            }
+    }
+
+    /// Partial words for the expanded panel's 全部 tab.
+    static func prefixPartialCandidates(
+        for buffer: String, limit: Int
+    ) -> [Candidate] {
+        guard let parse = primaryParse(for: buffer) else { return [] }
+        return Engine.shared
+            .prefixPartialCandidates(for: parse.engineCode, limit: limit)
+            .compactMap {
+                mapCandidate($0, parse: parse,
+                             queriedCode: parse.engineCode,
+                             bufferCount: buffer.count, penalty: 0)
+            }
+    }
+}
