@@ -1908,7 +1908,7 @@ final class KeyboardViewController: UIInputViewController {
 
         let space = makeSpaceKey(title: chineseMode ? "全拼" : "English")
 
-        let toggle = functionKey(chineseMode ? "双" : "英", fontSize: 16) { [weak self] in
+        let toggle = functionKey(chineseMode ? "拼" : "英", fontSize: 16) { [weak self] in
             guard let self else { return }
             self.commitBuffer()
             self.chineseMode.toggle()
@@ -2939,7 +2939,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func updateToggleTitles() {
-        toggleButton?.setTitle(chineseMode ? "双" : "英")
+        toggleButton?.setTitle(chineseMode ? "拼" : "英")
         if panel == .letters || panel == .numbers {
             spaceButton?.setTitle(chineseMode ? "全拼" : "English")
         }
