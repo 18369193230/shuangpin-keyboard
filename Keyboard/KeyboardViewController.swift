@@ -2541,8 +2541,10 @@ final class KeyboardViewController: UIInputViewController {
                 // for its context while it holds our marked text
                 // (some hosts then commit the marked text as real
                 // text, leaving the raw pinyin in the document).
-                composeContextBefore = Self.contextTail(
-                    textDocumentProxy.documentContextBeforeInput ?? "")
+                composeContextBefore = Self.keepContext(
+                    contextHint
+                        ?? textDocumentProxy.documentContextBeforeInput
+                        ?? "")
             }
             // setMarkedText is IPC to the host app; skip repeats.
             if !markedTextActive || display != lastMarkedDisplay {
@@ -2582,8 +2584,12 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func selectCandidate(_ candidate: Candidate) {
-        textDocumentProxy.insertText(
-            autoSpaced(Self.spacedBoundaries(candidate.text)))
+        let inserted = autoSpaced(Self.spacedBoundaries(candidate.text))
+        textDocumentProxy.insertText(inserted)
+        contextHint = lastAutoSpaceContext.map {
+            Self.keepContext($0 + inserted)
+        }
+        defer { contextHint = nil }
         markedTextActive = false
         // A mixed pick (很nice) is remembered only as a personal phrase
         // for its code; it must not feed Chinese word, sentence or
@@ -2670,6 +2676,24 @@ final class KeyboardViewController: UIInputViewController {
         String(text.suffix(24))
     }
 
+    /// How much text before the cursor is kept: the scheduleLLMPrediction
+    /// context is the last 64 characters, the spot comparison uses the
+    /// last 24 of those.
+    private static func keepContext(_ text: String) -> String {
+        String(text.suffix(64))
+    }
+
+    /// The context autoSpaced worked from for the text it was just
+    /// asked about (nil when it did not need one). Only meaningful
+    /// right after that call.
+    private var lastAutoSpaceContext: String?
+    /// Text before the cursor right after our own insert, known
+    /// without asking the host again. Set only while selectCandidate /
+    /// selectAssoc run, so the snapshot read in updateMarkedText and
+    /// the one in scheduleLLMPrediction reuse it: at most one host
+    /// read per commit.
+    private var contextHint: String?
+
     /// Text before the cursor taken just before the current marked
     /// text was first shown (see updateMarkedText).
     private var composeContextBefore: String?
@@ -2681,7 +2705,8 @@ final class KeyboardViewController: UIInputViewController {
     /// appeared is used, or nil (no auto space) if there is none.
     private func committedContextBefore() -> String? {
         if markedTextActive { return composeContextBefore }
-        return textDocumentProxy.documentContextBeforeInput ?? ""
+        return Self.keepContext(
+            textDocumentProxy.documentContextBeforeInput ?? "")
     }
 
     /// The text to insert at the cursor: with a leading space when
@@ -2690,9 +2715,16 @@ final class KeyboardViewController: UIInputViewController {
     /// auto space at exactly this spot. Nothing at the start of the
     /// text or next to whitespace / punctuation.
     private func autoSpaced(_ text: String) -> String {
-        guard let first = text.first else { return text }
-        guard let before = committedContextBefore(),
-              let previous = before.last,
+        lastAutoSpaceContext = nil
+        // Only a Chinese character, ASCII letter or digit can form a
+        // boundary: anything else (punctuation, emoji, symbols) needs
+        // no look at the host's context at all.
+        guard let first = text.first,
+              Self.isHan(first) || Self.isLatinOrDigit(first)
+        else { return text }
+        guard let before = committedContextBefore() else { return text }
+        lastAutoSpaceContext = before
+        guard let previous = before.last,
               Self.needsAutoSpace(previous, first) else { return text }
         if Self.contextTail(before) == autoSpaceSuppressedTail {
             return text
@@ -2722,7 +2754,12 @@ final class KeyboardViewController: UIInputViewController {
     private func selectAssoc(_ title: String) {
         Engine.shared.learnBigram(previous: lastCommittedWord, next: title)
         lastCommittedWord = title
-        textDocumentProxy.insertText(autoSpaced(title))
+        let inserted = autoSpaced(title)
+        textDocumentProxy.insertText(inserted)
+        contextHint = lastAutoSpaceContext.map {
+            Self.keepContext($0 + inserted)
+        }
+        defer { contextHint = nil }
         showLocalAssociations()
         scheduleLLMPrediction()
     }
@@ -2768,7 +2805,8 @@ final class KeyboardViewController: UIInputViewController {
         let config = currentLLMConfig()
         guard config.isReady, panel == .letters, chineseMode,
               buffer.isEmpty,
-              let before = textDocumentProxy.documentContextBeforeInput,
+              let before = contextHint
+                ?? textDocumentProxy.documentContextBeforeInput,
               !before.isEmpty else { return }
         // Up to 64 chars of context: tone and topic often live in
         // the previous clause/sentence, and 32 chars cut real
