@@ -205,7 +205,7 @@ final class Engine {
             guard let version = versions?[dictionary.id],
                   let baseID = activeDictionaryID,
                   let baseVersion = versions?[baseID],
-                  versions[dictionary.id + "@base"]
+                  versions?[dictionary.id + "@base"]
                     == baseID + "|" + baseVersion
             else { return nil }
             return version
