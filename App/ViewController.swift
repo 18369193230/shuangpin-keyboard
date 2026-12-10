@@ -26,7 +26,7 @@ private struct HomeView: View {
     @State private var fetchingModels = false
     @State private var modelStatus = ""
     @State private var testText = ""
-    @State private var promptStatus = ""
+    @State private var promptAlert: String?
 
     var body: some View {
         NavigationStack {
@@ -138,8 +138,18 @@ private struct HomeView: View {
                     promptEditor("纠错提示词", text: $config.correctionPrompt)
                     promptEditor("整句提示词", text: $config.sentencePrompt)
                     Button("保存提示词") {
-                        save()
-                        promptStatus = "已保存。App Group 不通时，再点上面「复制配置到键盘」并在键盘里导入。"
+                        let prompts = [config.associationPrompt,
+                                       config.correctionPrompt,
+                                       config.sentencePrompt]
+                        if prompts.contains(where: {
+                            $0.trimmingCharacters(
+                                in: .whitespacesAndNewlines).isEmpty
+                        }) {
+                            promptAlert = "保存失败：提示词不能为空。"
+                        } else {
+                            save()
+                            promptAlert = "已保存。App Group 不通时，再点上面「复制配置到键盘」并在键盘里导入。"
+                        }
                     }
                     Button("恢复默认提示词") {
                         config.associationPrompt =
@@ -149,12 +159,7 @@ private struct HomeView: View {
                         config.sentencePrompt =
                             LLMClient.defaultSentencePrompt
                         save()
-                        promptStatus = "已恢复默认并保存。"
-                    }
-                    if !promptStatus.isEmpty {
-                        Text(promptStatus)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
+                        promptAlert = "已恢复默认并保存。"
                     }
                 } header: {
                     Text("大模型提示词")
@@ -177,6 +182,40 @@ private struct HomeView: View {
                 }
                 .font(.subheadline)
             }
+            .overlay {
+                if let promptAlert {
+                    ZStack {
+                        Color.black.opacity(0.25)
+                            .ignoresSafeArea()
+                        VStack(spacing: 16) {
+                            Text(promptAlert)
+                                .font(.body)
+                                .multilineTextAlignment(.center)
+                            Button("确定") { self.promptAlert = nil }
+                                .font(.body.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(.ultraThinMaterial,
+                                            in: RoundedRectangle(
+                                                cornerRadius: 14))
+                        }
+                        .padding(22)
+                        .frame(maxWidth: 300)
+                        .background(.ultraThinMaterial,
+                                    in: RoundedRectangle(cornerRadius: 24))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 24)
+                                .strokeBorder(.white.opacity(0.35),
+                                              lineWidth: 1)
+                        }
+                        .shadow(color: .black.opacity(0.2),
+                                radius: 24, y: 8)
+                        .padding(.horizontal, 32)
+                    }
+                    .transition(.opacity)
+                }
+            }
+            .animation(.easeInOut(duration: 0.2), value: promptAlert)
             .navigationTitle("自然双拼")
             .navigationBarTitleDisplayMode(.inline)
             .onChange(of: config.enabled) { _ in save() }
