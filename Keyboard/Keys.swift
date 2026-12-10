@@ -1,21 +1,9 @@
 import UIKit
 
-/// iOS 26+ Liquid Glass backing for keys; nil on older systems.
-func makeGlassView() -> UIVisualEffectView? {
-    if #available(iOS 26.0, *) {
-        let effect = UIGlassEffect(style: .clear)
-        // Non-interactive: interactive glass tracks touches and forces
-        // every key to recomposite continuously, which made typing lag.
-        effect.isInteractive = false
-        effect.tintColor = UIColor.white.withAlphaComponent(0)
-        let view = UIVisualEffectView(effect: effect)
-        view.isUserInteractionEnabled = false
-        view.layer.cornerRadius = 11
-        view.clipsToBounds = true
-        return view
-    }
-    return nil
-}
+/// Keys are plain translucent color, no Liquid Glass refraction
+/// (user asked for transparency only). Returning nil keeps every
+/// key on its keyBackground color.
+func makeGlassView() -> UIVisualEffectView? { nil }
 
 /// A keyboard key: tap fires `onTap`, swipe up fires `onAlternate`,
 /// long press fires `onLongPress` when set. Shows a popup preview while touched.
@@ -107,7 +95,7 @@ final class KeyButton: UIControl {
 
         altLabel.text = alternate
         altLabel.font = .systemFont(ofSize: 11)
-        altLabel.textColor = .secondaryLabel
+        altLabel.textColor = KeyboardColors.symbol
         altLabel.textAlignment = .center
         altLabel.isUserInteractionEnabled = false
         if alternate != nil { addSubview(altLabel) }
