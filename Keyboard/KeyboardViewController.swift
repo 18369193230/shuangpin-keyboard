@@ -251,6 +251,9 @@ final class KeyboardViewController: UIInputViewController {
     private var stripPanDragging = false
     private var stripPanStartTranslationX: CGFloat = 0
     private var stripPanMomentumUntil = Date.distantPast
+    private var expandPanStartOffset: CGFloat = 0
+    private var expandPanDragging = false
+    private var expandPanMomentumUntil = Date.distantPast
     private var stripWidthCache: [String: CGFloat] = [:]
     private var stripTrailingToExpand: NSLayoutConstraint?
     private var stripTrailingToClear: NSLayoutConstraint?
@@ -771,6 +774,20 @@ final class KeyboardViewController: UIInputViewController {
         // scrolling on device (1.0.61 regression) - never again.
         expandScroll.canCancelContentTouches = true
         expandScroll.delaysContentTouches = false
+        // Exactly like the horizontal strip: the system scroll
+        // pan never wins against CandidateButton touches, so it
+        // is disabled and a custom pan drives contentOffset 1:1
+        // without cancelling candidate touches. Tap vs scroll is
+        // decided by the button's >14pt movement guard plus
+        // drag-touch suppression on pan end.
+        expandScroll.panGestureRecognizer.isEnabled = false
+        let expandPan = UIPanGestureRecognizer(
+            target: self, action: #selector(expandPanned(_:)))
+        expandPan.cancelsTouchesInView = false
+        expandPan.delaysTouchesBegan = false
+        expandPan.delaysTouchesEnded = false
+        expandPan.delegate = self
+        expandScroll.addGestureRecognizer(expandPan)
         expandScroll.translatesAutoresizingMaskIntoConstraints = false
         expandOverlay.addSubview(expandScroll)
         NSLayoutConstraint.activate([
@@ -1797,6 +1814,77 @@ final class KeyboardViewController: UIInputViewController {
         default:
             break
         }
+    }
+
+
+    /// Expanded-grid pan, copied from the strip: measure in the
+    /// non-scrolling overlay so mapping is 1:1, drive
+    /// contentOffset directly, momentum on flick, and suppress
+    /// only the drag's own touch from selecting on release.
+    @objc private func expandPanned(_ recognizer: UIPanGestureRecognizer) {
+        let translation = recognizer.translation(in: expandOverlay)
+        switch recognizer.state {
+        case .began:
+            if Date() < expandPanMomentumUntil,
+               let presentation = expandScroll.layer.presentation() {
+                expandScroll.contentOffset = CGPoint(
+                    x: 0, y: presentation.bounds.origin.y)
+                expandScroll.layer.removeAllAnimations()
+            }
+            expandPanMomentumUntil = .distantPast
+            expandPanStartOffset = expandScroll.contentOffset.y
+            expandPanDragging = true
+            applyExpandPanOffset(translationY: translation.y)
+        case .changed:
+            applyExpandPanOffset(translationY: translation.y)
+        case .ended, .cancelled, .failed:
+            if expandPanDragging, abs(translation.y) > 4 {
+                CandidateButton.suppressTapSetAt = Date()
+                CandidateButton.suppressTapUntil =
+                    Date().addingTimeInterval(0.25)
+                let maxOffset = max(
+                    0, expandScroll.contentSize.height
+                        - expandScroll.bounds.height)
+                let velocity = recognizer.velocity(in: expandOverlay).y
+                let current = expandScroll.contentOffset.y
+                let target = min(
+                    max(current - velocity * 0.42, 0), maxOffset)
+                if target != current {
+                    let duration = min(
+                        max(abs(target - current)
+                            / max(abs(velocity), 1) * 1.6, 0.25), 0.9)
+                    expandPanMomentumUntil =
+                        Date().addingTimeInterval(duration)
+                    UIView.animate(
+                        withDuration: duration, delay: 0,
+                        options: [.curveEaseOut, .allowUserInteraction]
+                    ) {
+                        self.expandScroll.contentOffset =
+                            CGPoint(x: 0, y: target)
+                    }
+                }
+            }
+            expandPanDragging = false
+        default:
+            break
+        }
+    }
+
+    private func applyExpandPanOffset(translationY: CGFloat) {
+        let maxOffset = max(
+            0, expandScroll.contentSize.height
+                - expandScroll.bounds.height)
+        let target = expandPanStartOffset - translationY
+        // Rubber-band past the ends like the strip.
+        let clamped: CGFloat
+        if target < 0 {
+            clamped = target * 0.35
+        } else if target > maxOffset {
+            clamped = maxOffset + (target - maxOffset) * 0.35
+        } else {
+            clamped = target
+        }
+        expandScroll.contentOffset = CGPoint(x: 0, y: clamped)
     }
 
     /// Pan starting in the gaps between keys (keys handle their own drag;
@@ -3037,6 +3125,7 @@ extension KeyboardViewController: UIGestureRecognizerDelegate {
         // The strip's own pan lives on candidateScroll; let it see
         // touches on the candidate buttons it must slide.
         if gestureRecognizer.view === candidateScroll { return true }
+        if gestureRecognizer.view === expandScroll { return true }
         // The number pad's symbol column pan likewise lives on its
         // scroll view and must see touches on the symbol keys.
         if gestureRecognizer.view === numberSymbolScroll { return true }
