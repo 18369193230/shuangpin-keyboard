@@ -998,15 +998,9 @@ final class KeyboardViewController: UIInputViewController {
             }
             let button = candidateButton(title: candidate.text)
             // Whole cell must be a real touch surface, not just
-            // the glyphs: 1% fill over the full cell plus a
-            // 10%-opacity border.
+            // the glyphs: invisible 1% fill over the full cell,
+            // no visible border.
             button.backgroundColor = UIColor(white: 0, alpha: 0.01)
-            button.layer.borderWidth = 0.5
-            button.layer.borderColor = UIColor {
-                $0.userInterfaceStyle == .dark
-                    ? UIColor(white: 1, alpha: 0.10)
-                    : UIColor(white: 0, alpha: 0.10)
-            }.cgColor
             button.contentEdgeInsets = UIEdgeInsets(
                 top: 11, left: 2, bottom: 11, right: 2)
             button.titleLabel?.font = font
