@@ -273,14 +273,14 @@ final class KeyboardViewController: UIInputViewController {
         // image shows through; without one they stay near-opaque.
         let wallpaper = WallpaperStore.hasWallpaper
         return UIColor { $0.userInterfaceStyle == .dark
-            ? UIColor(white: 1, alpha: wallpaper ? 0.16 : 0.10)
-            : UIColor(white: 1, alpha: wallpaper ? 0.45 : 0.96) }
+            ? UIColor(white: 1, alpha: wallpaper ? 0.01 : 0.10)
+            : UIColor(white: 1, alpha: wallpaper ? 0.01 : 0.96) }
     }
     private var functionKeyColor: UIColor {
         let wallpaper = WallpaperStore.hasWallpaper
         return UIColor { $0.userInterfaceStyle == .dark
-            ? UIColor(white: 1, alpha: wallpaper ? 0.14 : 0.09)
-            : UIColor(white: 0.72, alpha: wallpaper ? 0.35 : 0.85) }
+            ? UIColor(white: 1, alpha: wallpaper ? 0.01 : 0.09)
+            : UIColor(white: 0.72, alpha: wallpaper ? 0.01 : 0.85) }
     }
 
     private func applyWallpaper() {
