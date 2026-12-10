@@ -77,11 +77,15 @@ final class KeyButton: UIControl {
         isExclusiveTouch = false
         isMultipleTouchEnabled = true
         layer.cornerRadius = 11
-        layer.borderWidth = 0.5
+        // With a wallpaper the key face is fully transparent
+        // (1% alpha only, so touches stay in the extension):
+        // no border, no shadow block over the image.
+        let wallpaper = WallpaperStore.hasWallpaper
+        layer.borderWidth = wallpaper ? 0 : 0.5
         layer.borderColor = UIColor(white: 1, alpha: 0.22).cgColor
         layer.shadowColor = UIColor.black.cgColor
         layer.shadowOffset = CGSize(width: 0, height: 1.5)
-        layer.shadowOpacity = glassView == nil ? 0.28 : 0.12
+        layer.shadowOpacity = wallpaper ? 0 : 0.28
         layer.shadowRadius = 0.5
         backgroundColor = keyBackground
         if let glassView { addSubview(glassView) }
@@ -519,11 +523,15 @@ final class DeleteKey: UIControl {
         super.init(frame: .zero)
         isExclusiveTouch = false
         layer.cornerRadius = 11
-        layer.borderWidth = 0.5
+        // With a wallpaper the key face is fully transparent
+        // (1% alpha only, so touches stay in the extension):
+        // no border, no shadow block over the image.
+        let wallpaper = WallpaperStore.hasWallpaper
+        layer.borderWidth = wallpaper ? 0 : 0.5
         layer.borderColor = UIColor(white: 1, alpha: 0.22).cgColor
         layer.shadowColor = UIColor.black.cgColor
         layer.shadowOffset = CGSize(width: 0, height: 1.5)
-        layer.shadowOpacity = glassView == nil ? 0.28 : 0.12
+        layer.shadowOpacity = wallpaper ? 0 : 0.28
         layer.shadowRadius = 0.5
         backgroundColor = keyBackground
         isMultipleTouchEnabled = true
