@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 import UIKit
 
@@ -27,6 +28,8 @@ private struct HomeView: View {
     @State private var modelStatus = ""
     @State private var testText = ""
     @State private var promptAlert: String?
+    @State private var wallpaperItem: PhotosPickerItem?
+    @State private var wallpaperStatus = ""
 
     var body: some View {
         NavigationStack {
@@ -167,6 +170,22 @@ private struct HomeView: View {
                     Text("改完保存即可，调优不用更新 App。输出格式的硬性限定内置在键盘里，改提示词不会破坏它。App Group 不通时，改完点上面「复制配置到键盘」，去键盘齿轮里导入。")
                 }
 
+                Section {
+                    PhotosPicker(selection: $wallpaperItem,
+                                 matching: .images) {
+                        Text("选择背景图")
+                    }
+                    if !wallpaperStatus.isEmpty {
+                        Text(wallpaperStatus)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("键盘背景图")
+                } footer: {
+                    Text("选好图片会复制到剪贴板，然后打开键盘点齿轮，在「背景图」里点「从剪贴板导入背景图」。浓度也在那里调。")
+                }
+
                 Section("输入测试") {
                     TextField("点这里测试输入", text: $testText)
                     TextEditor(text: $testText)
@@ -174,7 +193,8 @@ private struct HomeView: View {
                 }
 
                 Section("功能") {
-                    feature("全拼连打选词，空格上屏", "textformat")
+                    feature("全拼连打选词，空格上屏；拼音首字母简拼（nh = 你好）", "textformat")
+                    feature("键盘背景图可自选上传", "photo")
                     feature("整个键盘滑动移光标，删除键左滑删、右滑恢复", "cursorarrow.motionlines")
                     feature("剪贴板历史、表情、符号多分类", "doc.on.clipboard")
                     feature("数字键盘输算式，候选栏直接出结果", "calculator")
@@ -219,6 +239,20 @@ private struct HomeView: View {
             .navigationTitle("自然双拼")
             .navigationBarTitleDisplayMode(.inline)
             .onChange(of: config.enabled) { _ in save() }
+            .onChange(of: wallpaperItem) { item in
+                guard let item else { return }
+                Task {
+                    if let data = try? await item.loadTransferable(
+                        type: Data.self),
+                       let image = UIImage(data: data) {
+                        UIPasteboard.general.image = image
+                        wallpaperStatus =
+                            "图片已复制，去键盘齿轮里点「从剪贴板导入背景图」"
+                    } else {
+                        wallpaperStatus = "读取图片失败，换一张试试"
+                    }
+                }
+            }
             .onAppear {
                 if config.associationPrompt.isEmpty {
                     config.associationPrompt =
