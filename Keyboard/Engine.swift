@@ -150,7 +150,7 @@ final class Engine {
     private let userPhrasesURL: URL
     private let dictsURL: URL
 
-    static let catalogURL = URL(string: "https://jtcdm.xyz/shuangpin/manifest.json")!
+    static let catalogURL = URL(string: "https://jtcdm.xyz/fullpinyin/manifest.json")!
 
     var hasDictionary: Bool { db != nil }
 
@@ -176,7 +176,8 @@ final class Engine {
         // keystroke, reading UserDefaults there was a typing lag source.
         lastLearned = (UserDefaults.standard.dictionary(
             forKey: "user_last_learned") as? [String: Double]) ?? [:]
-        if let active = activeDictionaryID {
+        if let active = activeDictionaryID,
+           active == "fullpinyin-standard" {
             openDictionary(id: active)
         }
     }
@@ -300,7 +301,8 @@ final class Engine {
                     completion(.failure(EngineError.badCatalog))
                     return
                 }
-                completion(.success(catalog.dictionaries))
+                // This branch has no addon packs (no adult dictionary).
+                completion(.success(catalog.dictionaries.filter { !$0.isAddon }))
             }
         }.resume()
     }
@@ -790,6 +792,178 @@ final class Engine {
             }
         }
         return result
+    }
+
+
+    // MARK: - Abbreviation （简拼） pattern candidates
+
+    /// Rows whose code matches a pattern with "_" wildcards, e.g.
+    /// "n_h_" for nh （你好）. Length is fixed by the pattern.
+    private func patternRows(_ pattern: String,
+                             limit: Int) -> [(String, Int)] {
+        cachedRows("a|\(pattern)|\(limit)") {
+            guard let db else { return [] }
+            let sql = """
+                SELECT word, score FROM entries
+                WHERE length(code) = ? AND code LIKE ?
+                ORDER BY score DESC LIMIT ?
+                """
+            let stmt: OpaquePointer?
+            if let cached = stmtCache[sql] {
+                stmt = cached
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+            } else {
+                var prepared: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &prepared, nil)
+                        == SQLITE_OK else { return [] }
+                stmt = prepared
+                stmtCache[sql] = prepared
+            }
+            let transient = unsafeBitCast(
+                -1, to: sqlite3_destructor_type.self)
+            sqlite3_bind_int(stmt, 1, Int32(pattern.count))
+            sqlite3_bind_text(stmt, 2, pattern, -1, transient)
+            sqlite3_bind_int(stmt, 3, Int32(limit))
+            var rows: [(String, Int)] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let cText = sqlite3_column_text(stmt, 0) {
+                    rows.append((String(cString: cText),
+                                 Int(sqlite3_column_int(stmt, 1))))
+                }
+            }
+            return rows
+        }
+    }
+
+    /// Candidates for an abbreviation/mixed pattern: one unit per
+    /// syllable, two pattern characters per unit ("n_h_" = nh,
+    /// "nihkm_" = nihao+m). Exact pattern words first, then a beam
+    /// sentence over the units for long input, then partial words.
+    /// Candidate.consumed counts units; the caller maps units back
+    /// to typed letters. engineCode carries the pattern itself so
+    /// phrase learning is keyed by the abbreviation typed.
+    func patternCandidates(pattern: String) -> [Candidate] {
+        let units = pattern.count / 2
+        guard units >= 1, pattern.count % 2 == 0 else { return [] }
+        var result: [Candidate] = []
+        var seen = Set<String>()
+        func add(_ text: String, _ consumedUnits: Int, _ score: Int) {
+            let key = "\(text)|\(consumedUnits)"
+            guard seen.insert(key).inserted else { return }
+            result.append(Candidate(
+                text: text, consumed: consumedUnits, score: score,
+                engineCode: String(pattern.prefix(consumedUnits * 2))))
+        }
+        func boosted(_ rows: [(String, Int)]) -> [(String, Int)] {
+            rows.map { ($0.0, $0.1 + userBoost($0.0)) }
+                .sorted { $0.1 > $1.1 }
+        }
+        trackCodes.insert(pattern.hashValue)
+        if let phrases = userPhrases[pattern] {
+            for (text, count) in phrases
+                .sorted(by: { $0.value > $1.value }).prefix(3) {
+                add(text, units, 100_000 + count)
+            }
+        }
+        // A few chat-common phrases raw dictionary scores bury
+        // under abbreviation collisions (nh: 女孩/你会 above 你好）.
+        let boosts = Self.abbreviationBoosts[pattern] ?? [:]
+        let exactRows = Array(
+            boosted(patternRows(pattern, limit: 60))
+                .map { ($0.0, $0.1 + (boosts[$0.0] ?? 0)) }
+                .sorted { $0.1 > $1.1 }
+                .prefix(30))
+        for row in exactRows.prefix(units >= 3 ? 10 : 30) {
+            add(row.0, units, row.1)
+        }
+        if units >= 2 {
+            for sentence in patternSentences(pattern).prefix(3) {
+                add(sentence.0, units, sentence.1)
+            }
+        }
+        if units >= 3 {
+            for row in exactRows.dropFirst(10) {
+                add(row.0, units, row.1)
+            }
+        }
+        if units >= 2 {
+            for length in stride(
+                from: min(4, units - 1), through: 1, by: -1) {
+                let sub = String(pattern.prefix(length * 2))
+                for row in boosted(patternRows(sub, limit: 16)).prefix(8) {
+                    add(row.0, length, row.1)
+                }
+            }
+        }
+        return Array(result.prefix(60))
+    }
+
+    private static let abbreviationBoosts: [String: [String: Int]] = [
+        "n_h_": ["你好": 400],
+        "x_x_": ["谢谢": 100],
+        "v_d_l_": ["知道了": 800],
+        "z_d_l_": ["知道了": 800],
+    ]
+
+    /// Beam sentence over abbreviation units, mirroring
+    /// bestSentences: word rows per segment length, pair bonuses
+    /// for dictionary phrases and learned bigrams.
+    private func patternSentences(
+        _ pattern: String
+    ) -> [(String, Int)] {
+        let units = pattern.count / 2
+        let chars = Array(pattern)
+        var dp: [[(Int, String, String)]] = Array(
+            repeating: [], count: units + 1)
+        dp[0] = [(0, "", "")]
+        var pairMemo: [String: Int] = [:]
+        for i in 0..<units {
+            var rowsByLength: [Int: [(String, Int)]] = [:]
+            for length in 1...4 where i + length <= units {
+                let sub = String(chars[(i * 2)..<((i + length) * 2)])
+                rowsByLength[length] = Array(
+                    patternRows(sub, limit: 16)
+                        .map { ($0.0, $0.1 + userBoost($0.0) - 8500) }
+                        .sorted { $0.1 > $1.1 }.prefix(8))
+            }
+            for current in dp[i] {
+                for length in 1...4 {
+                    let j = i + length
+                    if j > units { break }
+                    for row in rowsByLength[length] ?? [] {
+                        var bonus = 0
+                        if !current.2.isEmpty {
+                            let pairKey = current.2 + "\u{1}" + row.0
+                            if let memo = pairMemo[pairKey] {
+                                bonus = memo
+                            } else {
+                                if isDictionaryWord(current.2 + row.0) {
+                                    bonus += 2500
+                                }
+                                trackPrevs.insert(current.2.hashValue)
+                                if let count = bigrams[current.2]?[row.0] {
+                                    bonus += min(count, 4) * 700
+                                }
+                                pairMemo[pairKey] = bonus
+                            }
+                        }
+                        dp[j].append((current.0 + row.1 + bonus,
+                                      current.1 + row.0, row.0))
+                    }
+                }
+            }
+            if i + 1 <= units {
+                dp[i + 1] = Array(dp[i + 1]
+                    .sorted { $0.0 > $1.0 }.prefix(40))
+            }
+        }
+        var seen = Set<String>()
+        return dp[units]
+            .map { ($0.0 + userBoost($0.1), $0.1) }
+            .sorted { $0.0 > $1.0 }.filter {
+                !$0.1.isEmpty && seen.insert($0.1).inserted
+            }.prefix(5).map { ($0.1, $0.0) }
     }
 
     private func exact(_ code: String, limit: Int) -> [(String, Int)] {
