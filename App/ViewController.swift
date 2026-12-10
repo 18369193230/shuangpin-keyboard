@@ -112,6 +112,10 @@ private struct HomeView: View {
                     .disabled(testing)
                     Button {
                         save()
+                        // Plain string on purpose: this is the proven
+                        // transfer path when App Group does not meet.
+                        // The keyboard excludes this JSON from clipboard
+                        // history and clears it after a successful import.
                         UIPasteboard.general.string = config.exportJSON()
                         testStatus = "配置已复制，去键盘齿轮里点「从剪贴板导入大模型配置」"
                     } label: {
