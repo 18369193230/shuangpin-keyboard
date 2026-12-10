@@ -186,7 +186,6 @@ final class KeyboardViewController: UIInputViewController {
     private var expandSingleOnly = false
     private var expandFilterConsumed = 0  // 0 = all
     private var expandSignature = ""
-    private var markedTextActive = false
     private var pendingTouchDownCount = 0
     private var candidateRefreshScheduled = false
     private var heightConstraint: NSLayoutConstraint?
@@ -209,6 +208,10 @@ final class KeyboardViewController: UIInputViewController {
     private let topBar = UIView()
     private let toolbarStack = UIStackView()
     private let candidateContainer = UIView()
+    /// Composing pinyin preview, small text at the top-left of the
+    /// candidate area (inside the strip's 46pt, no extra height). It
+    /// is drawn here and never sent to the host as marked text.
+    private let previewLabel = UILabel()
     private let numberPunctuationStack = UIStackView()
     private var emojiReturnPanel: Panel = .letters
     private let candidateScroll = CandidateStripScrollView()
@@ -243,7 +246,6 @@ final class KeyboardViewController: UIInputViewController {
     private var stripTrailingToClear: NSLayoutConstraint?
     private var stripTrailingToEdge: NSLayoutConstraint?
     private var stripSignature = ""
-    private var lastMarkedDisplay: String?
     private var chevronDownImage: UIImage?
     private var chevronUpImage: UIImage?
     private var calcCacheKey: String?
@@ -311,8 +313,7 @@ final class KeyboardViewController: UIInputViewController {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         // A touch lost across hide/panel switch must not leave the
-        // count stuck > 0, which would freeze marked text forever
-        // and read as dropped letters.
+        // touch-down count stuck > 0.
         pendingTouchDownCount = 0
         applyLeavesSetting()
         hapticGenerator.prepare()
@@ -511,6 +512,26 @@ final class KeyboardViewController: UIInputViewController {
             clearAssocButton.trailingAnchor.constraint(
                 equalTo: candidateContainer.trailingAnchor),
             clearAssocButton.widthAnchor.constraint(equalToConstant: 48)
+        ])
+
+        // Pinyin preview: small, top-left of the candidate area, above
+        // the 20pt candidate text (which starts ~11pt below the top).
+        // Never takes touches; hidden when nothing is composing.
+        previewLabel.font = .systemFont(ofSize: 10.5, weight: .medium)
+        previewLabel.textColor = .secondaryLabel
+        previewLabel.lineBreakMode = .byTruncatingHead
+        previewLabel.isUserInteractionEnabled = false
+        previewLabel.isHidden = true
+        previewLabel.translatesAutoresizingMaskIntoConstraints = false
+        candidateContainer.addSubview(previewLabel)
+        NSLayoutConstraint.activate([
+            previewLabel.topAnchor.constraint(
+                equalTo: candidateContainer.topAnchor, constant: 1),
+            previewLabel.leadingAnchor.constraint(
+                equalTo: candidateContainer.leadingAnchor, constant: 12),
+            previewLabel.trailingAnchor.constraint(
+                lessThanOrEqualTo: candidateContainer.trailingAnchor,
+                constant: -60)
         ])
 
         // Transparent expand zone marker: right 56pt of the top
@@ -1074,7 +1095,10 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func refreshTopBar() {
-        if buffer.isEmpty { candidateExpanded = false }
+        if buffer.isEmpty {
+            candidateExpanded = false
+            if !previewLabel.isHidden { previewLabel.isHidden = true }
+        }
         refreshExpandOverlay()
         // Expanded grid covers the strip; don't rebuild hidden buttons.
         if candidateExpanded, !buffer.isEmpty, !candidates.isEmpty { return }
@@ -1517,9 +1541,7 @@ final class KeyboardViewController: UIInputViewController {
         key.setTitleColor(.label)
         key.onTap = { [weak self] in
             guard let self else { return }
-            // Touch-down counts immediately (WeChat/system style), but
-            // marked text waits for touch-up so an alternate swipe or
-            // cursor drag never shows insert-then-delete.
+            // Touch-down counts immediately (WeChat/system style).
             self.pendingTouchDownCount += 1
             self.letterTapped(letter)
         }
@@ -1539,7 +1561,7 @@ final class KeyboardViewController: UIInputViewController {
         key.onTouchUp = { [weak self] in
             guard let self else { return }
             self.pendingTouchDownCount = max(0, self.pendingTouchDownCount - 1)
-            self.updateMarkedText()
+            self.updateComposingPreview()
         }
         key.firesOnTouchDown = true
         key.onUndoTouchDown = { [weak self] in
@@ -2424,7 +2446,7 @@ final class KeyboardViewController: UIInputViewController {
     private func refreshCandidates() {
         candidateRefreshScheduled = false
         candidates = Engine.shared.candidates(for: buffer)
-        updateMarkedText()
+        updateComposingPreview()
         refreshTopBar()
         requestLLMSentence()
     }
@@ -2522,48 +2544,22 @@ final class KeyboardViewController: UIInputViewController {
         return PinyinDisplay.preview(for: buffer)
     }
 
-    /// Show the composing pinyin in the host text field as full pinyin
-    /// (marked text), e.g. typing nihk displays nihao in the input box.
-    private func updateMarkedText() {
-        if pendingTouchDownCount > 0 { return }
+    /// Show the composing preview (composingPreview()) in our own label
+    /// at the top of the keyboard, WeChat style. Nothing is sent to the
+    /// host while composing; commits are plain insertText.
+    private func updateComposingPreview() {
         if buffer.isEmpty {
-            if markedTextActive {
-                textDocumentProxy.setMarkedText(
-                    "", selectedRange: NSRange(location: 0, length: 0))
-                markedTextActive = false
-            }
-        } else {
-            let display = composingPreview()
-            if !markedTextActive {
-                // Last chance to read the text before the cursor
-                // without marked text in it: auto spacing at commit
-                // time uses this snapshot instead of asking the host
-                // for its context while it holds our marked text
-                // (some hosts then commit the marked text as real
-                // text, leaving the raw pinyin in the document).
-                composeContextBefore = Self.keepContext(
-                    contextHint
-                        ?? textDocumentProxy.documentContextBeforeInput
-                        ?? "")
-            }
-            // setMarkedText is IPC to the host app; skip repeats.
-            if !markedTextActive || display != lastMarkedDisplay {
-                textDocumentProxy.setMarkedText(
-                    display,
-                    selectedRange: NSRange(
-                        location: display.utf16.count, length: 0))
-                lastMarkedDisplay = display
-            }
-            markedTextActive = true
+            if !previewLabel.isHidden { previewLabel.isHidden = true }
+            return
         }
+        let display = composingPreview()
+        if previewLabel.text != display { previewLabel.text = display }
+        if previewLabel.isHidden { previewLabel.isHidden = false }
     }
 
-    /// Commit the buffer as displayed full pinyin, replacing marked text.
+    /// Commit the buffer as typed letters.
     private func insertRawLetters() {
-        let inserted = autoSpaced(buffer)
-        endMarkedTextForCommit()
-        textDocumentProxy.insertText(inserted)
-        markedTextActive = false
+        textDocumentProxy.insertText(autoSpaced(buffer))
         buffer = ""
         resetComposingPicks()
         refreshCandidates()
@@ -2571,30 +2567,11 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func insertRawBuffer() {
-        let inserted = autoSpaced(PinyinDisplay.fullPinyin(for: buffer))
-        endMarkedTextForCommit()
-        textDocumentProxy.insertText(inserted)
-        markedTextActive = false
+        textDocumentProxy.insertText(
+            autoSpaced(PinyinDisplay.fullPinyin(for: buffer)))
         buffer = ""
         resetComposingPicks()
         refreshCandidates()
-    }
-
-    /// Remove our marked text (the pinyin preview) from the host and
-    /// end the composition before the commit is inserted. Some hosts
-    /// (seen in an AI chat app) do not replace marked text on
-    /// insertText: the preview stayed as real text in front of the
-    /// commit ("er qie而且"). Those hosts do replace marked text on
-    /// setMarkedText (the preview updates while typing), so clearing
-    /// it to "" first and then inserting works there and in standard
-    /// UIKit hosts alike. Call after autoSpaced (which relies on the
-    /// snapshot while the marked text is still showing).
-    private func endMarkedTextForCommit() {
-        guard markedTextActive else { return }
-        textDocumentProxy.setMarkedText(
-            "", selectedRange: NSRange(location: 0, length: 0))
-        textDocumentProxy.unmarkText()
-        markedTextActive = false
     }
 
     private func resetComposingPicks() {
@@ -2605,13 +2582,11 @@ final class KeyboardViewController: UIInputViewController {
 
     private func selectCandidate(_ candidate: Candidate) {
         let inserted = autoSpaced(Self.spacedBoundaries(candidate.text))
-        endMarkedTextForCommit()
         textDocumentProxy.insertText(inserted)
         contextHint = lastAutoSpaceContext.map {
             Self.keepContext($0 + inserted)
         }
         defer { contextHint = nil }
-        markedTextActive = false
         // A mixed pick (很nice) is remembered only as a personal phrase
         // for its code; it must not feed Chinese word, sentence or
         // pair frequencies.
@@ -2710,24 +2685,14 @@ final class KeyboardViewController: UIInputViewController {
     private var lastAutoSpaceContext: String?
     /// Text before the cursor right after our own insert, known
     /// without asking the host again. Set only while selectCandidate /
-    /// selectAssoc run, so the snapshot read in updateMarkedText and
-    /// the one in scheduleLLMPrediction reuse it: at most one host
-    /// read per commit.
+    /// selectAssoc run, so the read in scheduleLLMPrediction reuses it:
+    /// at most one host read per commit.
     private var contextHint: String?
 
-    /// Text before the cursor taken just before the current marked
-    /// text was first shown (see updateMarkedText).
-    private var composeContextBefore: String?
-
-    /// Text before the cursor, excluding our own marked text. While
-    /// marked text is showing the host is NOT asked for its context
-    /// (some hosts commit the marked text when queried, which left
-    /// the raw pinyin in the document): the snapshot taken before it
-    /// appeared is used, or nil (no auto space) if there is none.
-    private func committedContextBefore() -> String? {
-        if markedTextActive { return composeContextBefore }
-        return Self.keepContext(
-            textDocumentProxy.documentContextBeforeInput ?? "")
+    /// Text before the cursor (the last 64 characters). No marked text
+    /// is ever in the host, so this is simply what the host reports.
+    private func committedContextBefore() -> String {
+        Self.keepContext(textDocumentProxy.documentContextBeforeInput ?? "")
     }
 
     /// The text to insert at the cursor: with a leading space when
@@ -2743,7 +2708,7 @@ final class KeyboardViewController: UIInputViewController {
         guard let first = text.first,
               Self.isHan(first) || Self.isLatinOrDigit(first)
         else { return text }
-        guard let before = committedContextBefore() else { return text }
+        let before = committedContextBefore()
         lastAutoSpaceContext = before
         guard let previous = before.last,
               Self.needsAutoSpace(previous, first) else { return text }
