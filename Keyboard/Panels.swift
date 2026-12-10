@@ -851,6 +851,7 @@ final class SettingsPanelView: UIView {
     var onHeightChanged: ((Double) -> Void)?
     var onLeavesChanged: ((Bool) -> Void)?
     var onLeavesStyleChanged: ((FallingLeavesStyle) -> Void)?
+    var onWallpaperChanged: (() -> Void)?
 
     private let slider = UISlider()
     private let valueLabel = UILabel()
@@ -1008,8 +1009,59 @@ final class SettingsPanelView: UIView {
         leavesRow.axis = .horizontal
         leavesRow.alignment = .center
 
+        // Background image: imported from the clipboard (App Group
+        // does not work for this user). Pick the photo in the host
+        // app, which copies it, then import here.
+        let wallpaperTitle = UILabel()
+        wallpaperTitle.text = "背景图"
+        wallpaperTitle.font = .systemFont(ofSize: 17, weight: .semibold)
+        let wallpaperStatus = UILabel()
+        wallpaperStatus.text = WallpaperStore.hasWallpaper ? "已设置" : "未设置"
+        wallpaperStatus.font = .systemFont(ofSize: 14)
+        wallpaperStatus.textColor = .secondaryLabel
+        wallpaperStatus.textAlignment = .right
+        let wallpaperRow = UIStackView(
+            arrangedSubviews: [wallpaperTitle, wallpaperStatus])
+        wallpaperRow.axis = .horizontal
+        let wallpaperImport = UIButton(type: .system)
+        wallpaperImport.setTitle("从剪贴板导入背景图", for: .normal)
+        wallpaperImport.titleLabel?.font = .systemFont(ofSize: 14)
+        wallpaperImport.contentHorizontalAlignment = .left
+        wallpaperImport.addAction(UIAction { [weak self] _ in
+            if WallpaperStore.importFromPasteboard() {
+                wallpaperStatus.text = "已设置"
+                self?.onWallpaperChanged?()
+            } else {
+                wallpaperStatus.text = "剪贴板里没有图片"
+            }
+        }, for: .touchUpInside)
+        let wallpaperRemove = UIButton(type: .system)
+        wallpaperRemove.setTitle("移除背景图", for: .normal)
+        wallpaperRemove.titleLabel?.font = .systemFont(ofSize: 14)
+        wallpaperRemove.contentHorizontalAlignment = .left
+        wallpaperRemove.addAction(UIAction { [weak self] _ in
+            WallpaperStore.remove()
+            wallpaperStatus.text = "未设置"
+            self?.onWallpaperChanged?()
+        }, for: .touchUpInside)
+        let wallpaperOpacityTitle = UILabel()
+        wallpaperOpacityTitle.text = "背景图浓度"
+        wallpaperOpacityTitle.font = .systemFont(ofSize: 14)
+        wallpaperOpacityTitle.textColor = .secondaryLabel
+        let wallpaperOpacity = UISlider()
+        wallpaperOpacity.minimumValue = 0.1
+        wallpaperOpacity.maximumValue = 1
+        wallpaperOpacity.value = Float(WallpaperStore.opacity)
+        wallpaperOpacity.addAction(UIAction { [weak self] action in
+            guard let slider = action.sender as? UISlider else { return }
+            WallpaperStore.opacity = Double(slider.value)
+            self?.onWallpaperChanged?()
+        }, for: .valueChanged)
+
         let stack = UIStackView(arrangedSubviews: [
             titleRow, slider, leavesRow, leavesStyleSegment,
+            wallpaperRow, wallpaperImport, wallpaperRemove,
+            wallpaperOpacityTitle, wallpaperOpacity,
             dictionaryRow, dictionaryStack,
             heightTitle, heightSlider, llmRow, importButton, bulkButton
         ])
