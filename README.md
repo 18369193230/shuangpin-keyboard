@@ -21,6 +21,8 @@
 目录 + SQLite 文件），键盘设置（齿轮）里一键导入，可维护多个词库、
 服务端更新后重新导入即可，不用更新 App。词库来自雾凇拼音 rime-ice
 （GPL-3.0），由 tools/build_dict.py --cloud 转成自然码双拼编码。
+中英混输用的英文词表 Keyboard/en_words.txt 同样来自 rime-ice 的
+en_dicts/en.dict.yaml（GPL-3.0），由 tools/build_en_words.py 清洗生成。
 
 工程由 XcodeGen 生成（project.yml），GitHub Actions 手动触发打包未签名 IPA，
 BariStore 侧载安装。LiveContainer 不行，键盘扩展必须被系统注册。

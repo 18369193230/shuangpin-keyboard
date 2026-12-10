@@ -2517,12 +2517,18 @@ final class KeyboardViewController: UIInputViewController {
     private func selectCandidate(_ candidate: Candidate) {
         textDocumentProxy.insertText(candidate.text)
         markedTextActive = false
-        Engine.shared.learn(candidate.text)
+        // A mixed pick (很nice) is remembered only as a personal phrase
+        // for its code; it must not feed Chinese word, sentence or
+        // pair frequencies.
+        let mixed = Self.isMixedChineseEnglish(candidate.text)
+        if !mixed { Engine.shared.learn(candidate.text) }
         let pickedCode = String(buffer.prefix(
             min(candidate.consumed, buffer.count)))
         Engine.shared.learnPhrase(code: pickedCode, text: candidate.text)
-        Engine.shared.learnSentence(candidate.text)
-        Engine.shared.learnBigram(previous: lastCommittedWord, next: candidate.text)
+        if !mixed {
+            Engine.shared.learnSentence(candidate.text)
+            Engine.shared.learnBigram(previous: lastCommittedWord, next: candidate.text)
+        }
         lastCommittedWord = candidate.text
         composingPickCode += pickedCode
         composingPickText += candidate.text
@@ -2542,6 +2548,14 @@ final class KeyboardViewController: UIInputViewController {
             showLocalAssociations()
             scheduleLLMPrediction()
         }
+    }
+
+    private static func isMixedChineseEnglish(_ text: String) -> Bool {
+        text.contains { $0.isASCII && $0.isLetter }
+            && text.unicodeScalars.contains {
+                (0x4E00...0x9FFF).contains($0.value)
+                    || (0x3400...0x4DBF).contains($0.value)
+            }
     }
 
     private func selectAssoc(_ title: String) {

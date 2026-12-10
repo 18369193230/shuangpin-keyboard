@@ -975,7 +975,43 @@ final class Engine {
                 Candidate(text: buffer, consumed: buffer.count, score: 0),
                 at: index)
         }
+        // Chinese prefix + English word at the end (hfnice -> 很nice).
+        // Only added, never replacing anything: it ranks second, so
+        // space still commits the usual first candidate. Once picked,
+        // learnPhrase puts it first for this exact code.
+        let mixed = mixedCandidates(buffer).filter {
+            !seen.contains("\($0.text)|\($0.consumed)")
+        }
+        if !mixed.isEmpty {
+            result.insert(contentsOf: mixed, at: min(1, result.count))
+        }
         return Array(result.prefix(60))
+    }
+
+    /// hfnice -> 很nice. The buffer splits at an even point into a
+    /// 1-3 syllable prefix that is a real dictionary word and a tail
+    /// of at least 3 letters that is exactly an English word-list
+    /// entry (no completion: hfnic gives nothing). Consumes the whole
+    /// buffer. At most 2, best prefix score first. The word list is
+    /// checked first, so a split costs a SQL query only on a hit.
+    private func mixedCandidates(_ buffer: String) -> [Candidate] {
+        let chars = Array(buffer)
+        guard chars.count >= 5 else { return [] }
+        var found: [Candidate] = []
+        var split = 2
+        while split <= 6, chars.count - split >= 3 {
+            if let english = EnglishWordList.shared.lookup(
+                String(chars[split...])),
+               let best = exact(String(chars[..<split]), limit: 8)
+                .map({ ($0.0, $0.1 + userBoost($0.0)) })
+                .max(by: { $0.1 < $1.1 }) {
+                found.append(Candidate(
+                    text: best.0 + english, consumed: chars.count,
+                    score: best.1))
+            }
+            split += 2
+        }
+        return Array(found.sorted { $0.score > $1.score }.prefix(2))
     }
 
     /// Common English words for mixed input: when the buffer is
