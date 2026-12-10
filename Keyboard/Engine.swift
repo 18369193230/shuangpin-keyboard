@@ -865,15 +865,17 @@ final class Engine {
 
     // MARK: - Abbreviation （简拼） pattern candidates
 
-    /// Rows whose code matches a pattern with "_" wildcards, e.g.
-    /// "n_h_" for nh （你好）. Length is fixed by the pattern.
-    private func patternRows(_ pattern: String,
+    /// Rows whose code matches a GLOB pattern, e.g. "n?h?" for nh
+    /// （你好） and "[zv]?[su]?" for zs （这是/只是/暂时…): one query
+    /// covers every flat/retroflex reading of the initials, ranked
+    /// together by score. codeLength is units * 2.
+    private func patternRows(_ pattern: String, codeLength: Int,
                              limit: Int) -> [(String, Int)] {
         cachedRows("a|\(pattern)|\(limit)") {
             guard let db else { return [] }
             let sql = """
                 SELECT word, score FROM entries
-                WHERE length(code) = ? AND code LIKE ?
+                WHERE length(code) = ? AND code GLOB ?
                 ORDER BY score DESC LIMIT ?
                 """
             let stmt: OpaquePointer?
@@ -890,7 +892,7 @@ final class Engine {
             }
             let transient = unsafeBitCast(
                 -1, to: sqlite3_destructor_type.self)
-            sqlite3_bind_int(stmt, 1, Int32(pattern.count))
+            sqlite3_bind_int(stmt, 1, Int32(codeLength))
             sqlite3_bind_text(stmt, 2, pattern, -1, transient)
             sqlite3_bind_int(stmt, 3, Int32(limit))
             var rows: [(String, Int)] = []
@@ -904,16 +906,40 @@ final class Engine {
         }
     }
 
+    /// Split a pattern into per-syllable units: an exact unit is
+    /// two code letters ("ni"), an initial unit is a letter or a
+    /// flat/retroflex class plus "?" ("n?", "[zv]?").
+    static func patternUnits(_ pattern: String) -> [String] {
+        var units: [String] = []
+        var rest = Substring(pattern)
+        while !rest.isEmpty {
+            if rest.first == "[",
+               let close = rest.firstIndex(of: "]") {
+                let end = rest.index(after: close)
+                let after = end < rest.endIndex
+                    ? rest.index(after: end) : end
+                units.append(String(rest[..<after]))
+                rest = rest[after...]
+            } else {
+                units.append(String(rest.prefix(2)))
+                rest = rest.dropFirst(2)
+            }
+        }
+        return units
+    }
+
     /// Candidates for an abbreviation/mixed pattern: one unit per
-    /// syllable, two pattern characters per unit ("n_h_" = nh,
-    /// "nihkm_" = nihao+m). Exact pattern words first, then a beam
-    /// sentence over the units for long input, then partial words.
-    /// Candidate.consumed counts units; the caller maps units back
-    /// to typed letters. engineCode carries the pattern itself so
-    /// phrase learning is keyed by the abbreviation typed.
+    /// syllable ("n?h?" = nh, "nihkm?" = nihao+m, "[zv]?[su]?" =
+    /// zs with flat/retroflex mixed). Exact pattern words first,
+    /// then a beam sentence over the units for long input, then
+    /// partial words. Candidate.consumed counts units; the caller
+    /// maps units back to typed letters. engineCode carries the
+    /// pattern itself so phrase learning is keyed by the
+    /// abbreviation typed.
     func patternCandidates(pattern: String) -> [Candidate] {
-        let units = pattern.count / 2
-        guard units >= 1, pattern.count % 2 == 0 else { return [] }
+        let unitStrings = Self.patternUnits(pattern)
+        let units = unitStrings.count
+        guard units >= 1 else { return [] }
         var result: [Candidate] = []
         var seen = Set<String>()
         func add(_ text: String, _ consumedUnits: Int, _ score: Int) {
@@ -921,7 +947,7 @@ final class Engine {
             guard seen.insert(key).inserted else { return }
             result.append(Candidate(
                 text: text, consumed: consumedUnits, score: score,
-                engineCode: String(pattern.prefix(consumedUnits * 2))))
+                engineCode: unitStrings.prefix(consumedUnits).joined()))
         }
         func boosted(_ rows: [(String, Int)]) -> [(String, Int)] {
             rows.map { ($0.0, $0.1 + userBoost($0.0)) }
@@ -938,7 +964,8 @@ final class Engine {
         // under abbreviation collisions (nh: 女孩/你会 above 你好）.
         let boosts = Self.abbreviationBoosts[pattern] ?? [:]
         let exactRows = Array(
-            boosted(patternRows(pattern, limit: 60))
+            boosted(patternRows(pattern, codeLength: units * 2,
+                                limit: 60))
                 .map { ($0.0, $0.1 + (boosts[$0.0] ?? 0)) }
                 .sorted { $0.1 > $1.1 }
                 .prefix(30))
@@ -958,8 +985,9 @@ final class Engine {
         if units >= 2 {
             for length in stride(
                 from: min(4, units - 1), through: 1, by: -1) {
-                let sub = String(pattern.prefix(length * 2))
-                for row in boosted(patternRows(sub, limit: 16)).prefix(8) {
+                let sub = unitStrings.prefix(length).joined()
+                for row in boosted(patternRows(
+                    sub, codeLength: length * 2, limit: 16)).prefix(8) {
                     add(row.0, length, row.1)
                 }
             }
@@ -968,10 +996,9 @@ final class Engine {
     }
 
     private static let abbreviationBoosts: [String: [String: Int]] = [
-        "n_h_": ["你好": 400],
-        "x_x_": ["谢谢": 100],
-        "v_d_l_": ["知道了": 800],
-        "z_d_l_": ["知道了": 800],
+        "n?h?": ["你好": 400],
+        "x?x?": ["谢谢": 100],
+        "[zv]?d?l?": ["知道了": 800],
     ]
 
     /// Beam sentence over abbreviation units, mirroring
@@ -980,8 +1007,8 @@ final class Engine {
     private func patternSentences(
         _ pattern: String
     ) -> [(String, Int)] {
-        let units = pattern.count / 2
-        let chars = Array(pattern)
+        let unitStrings = Self.patternUnits(pattern)
+        let units = unitStrings.count
         var dp: [[(Int, String, String)]] = Array(
             repeating: [], count: units + 1)
         dp[0] = [(0, "", "")]
@@ -989,9 +1016,9 @@ final class Engine {
         for i in 0..<units {
             var rowsByLength: [Int: [(String, Int)]] = [:]
             for length in 1...4 where i + length <= units {
-                let sub = String(chars[(i * 2)..<((i + length) * 2)])
+                let sub = unitStrings[i..<(i + length)].joined()
                 rowsByLength[length] = Array(
-                    patternRows(sub, limit: 16)
+                    patternRows(sub, codeLength: length * 2, limit: 16)
                         .map { ($0.0, $0.1 + userBoost($0.0) - 8500) }
                         .sorted { $0.1 > $1.1 }.prefix(8))
             }
