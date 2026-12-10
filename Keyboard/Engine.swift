@@ -1022,6 +1022,12 @@ final class Engine {
         "n?d?l?m?": ["你到了吗"],
         "n?h?m?": ["你好吗"],
         "x?x?n?": ["谢谢你"],
+        // niss (ni + s + s) and nss: 你说啥 is absent from the
+        // standard dictionary and buried at rank ~15 even in the
+        // extended one; beam segments （说啥/啥） are cut from the
+        // pool, so importing the big dictionary does not fix it.
+        "ni[su]?[su]?": ["你说啥"],
+        "n?[su]?[su]?": ["你说啥"],
     ]
 
     private static let abbreviationBoosts: [String: [String: Int]] = [
