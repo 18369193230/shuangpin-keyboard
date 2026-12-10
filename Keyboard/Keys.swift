@@ -91,6 +91,7 @@ final class KeyButton: UIControl {
         if let glassView { addSubview(glassView) }
 
         mainLabel.text = title
+        mainLabel.textColor = KeyboardColors.letter
         mainLabel.font = bold ? .systemFont(ofSize: fontSize, weight: .medium)
                               : .systemFont(ofSize: fontSize)
         mainLabel.textAlignment = .center
@@ -99,7 +100,7 @@ final class KeyButton: UIControl {
 
         altLabel.text = alternate
         altLabel.font = .systemFont(ofSize: 11)
-        altLabel.textColor = KeyboardColors.symbol
+        altLabel.textColor = KeyboardColors.letter
         altLabel.textAlignment = .center
         altLabel.isUserInteractionEnabled = false
         if alternate != nil { addSubview(altLabel) }
