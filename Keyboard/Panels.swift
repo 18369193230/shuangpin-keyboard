@@ -1296,6 +1296,10 @@ final class SettingsPanelView: UIView {
             if isActive && imported == dictionary.version {
                 button.setTitle("已最新", for: .normal)
                 button.isEnabled = false
+            } else if isActive {
+                // Bundled fallback in use, cloud copy not imported yet.
+                button.setTitle("使用中", for: .normal)
+                button.isEnabled = false
             } else if imported == dictionary.version {
                 button.setTitle("使用", for: .normal)
             } else if imported != nil {
