@@ -122,6 +122,43 @@ private final class CandidateStripScrollView: UIScrollView {
     }
 }
 
+/// Expanded-grid scroll view. Rows are only as wide as their
+/// cells, so the blank tail of a row (and the 0.5pt separators)
+/// used to swallow taps that visually landed on the row. Route
+/// those to the nearest candidate in the same row band.
+private final class ExpandScrollView: UIScrollView {
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        let hit = super.hitTest(point, with: event)
+        guard hit === self || hit is UIStackView
+                || (hit != nil && !(hit is CandidateButton)
+                    && !(hit is UIButton))
+        else { return hit }
+        var buttons: [CandidateButton] = []
+        func collect(_ view: UIView) {
+            for subview in view.subviews {
+                if let button = subview as? CandidateButton,
+                   !button.isHidden {
+                    buttons.append(button)
+                } else {
+                    collect(subview)
+                }
+            }
+        }
+        collect(self)
+        // Point is in scroll-view coordinates; button frames must
+        // be converted into the same space (content offset included).
+        let inRow = buttons.compactMap { button -> (CandidateButton, CGRect)? in
+            let frame = button.convert(button.bounds, to: self)
+            return frame.minY - 1 <= point.y && point.y <= frame.maxY + 1
+                ? (button, frame) : nil
+        }
+        guard let nearest = inRow.min(by: {
+            abs($0.1.midX - point.x) < abs($1.1.midX - point.x)
+        }) else { return hit }
+        return nearest.0
+    }
+}
+
 /// Expand zone marker: transparent 56x54 block at the keyboard's
 /// top-right (WeChat width, user-set). It no longer handles touches
 /// itself: relying on this view winning hit-testing kept failing on
@@ -228,7 +265,7 @@ final class KeyboardViewController: UIInputViewController {
     private let expandTouchOverlay = ExpandTouchOverlay()
     private let clearAssocButton = UIButton(type: .system)
     private let expandOverlay = UIView()
-    private let expandScroll = UIScrollView()
+    private let expandScroll = ExpandScrollView()
     private let expandStack = UIStackView()
     private let expandCodeLabel = UILabel()
     private let expandSegment = UISegmentedControl(items: ["词频", "单字"])
@@ -762,8 +799,14 @@ final class KeyboardViewController: UIInputViewController {
         ])
         expandScroll.delegate = self
         expandScroll.showsVerticalScrollIndicator = true
-        expandScroll.canCancelContentTouches = true
-        expandScroll.delaysContentTouches = true
+        // Same touch contract as the strip: deliver touches to
+        // candidates immediately and never cancel them for a
+        // scroll; the button's own movement guard (>14pt) is what
+        // distinguishes a tap from a scroll. Delays/cancellation
+        // here read as candidates that sometimes cannot be tapped,
+        // especially right after scrolling the grid.
+        expandScroll.canCancelContentTouches = false
+        expandScroll.delaysContentTouches = false
         expandScroll.translatesAutoresizingMaskIntoConstraints = false
         expandOverlay.addSubview(expandScroll)
         NSLayoutConstraint.activate([
@@ -1027,13 +1070,18 @@ final class KeyboardViewController: UIInputViewController {
             if offset == 0, !expandSingleOnly {
                 button.setTitleColor(KeyboardColors.pinyin, for: .normal)
             }
-            button.addAction(UIAction { [weak self] _ in
-                guard let self, self.expandDragDistance < 10,
+            // Select via the button's own touch handling (record
+            // on down, cancel past 14pt, fire on up), not
+            // touchUpInside plus a drag-distance guard: after
+            // scrolling, the guard stayed set and swallowed the
+            // next deliberate tap.
+            button.onTap = { [weak self, weak button] in
+                guard let self, let button,
                       !button.didLongPressReset
                 else { return }
                 self.feedback()
                 self.selectCandidate(candidate)
-            }, for: .touchUpInside)
+            }
             button.widthAnchor.constraint(
                 equalToConstant: cellWidth).isActive = true
             button.heightAnchor.constraint(
