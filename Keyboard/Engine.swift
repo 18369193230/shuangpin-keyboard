@@ -190,7 +190,15 @@ final class Engine {
                 at: dictsURL, withIntermediateDirectories: true)
             try? FileManager.default.copyItem(at: bundled, to: target)
         }
-        if FileManager.default.fileExists(atPath: target.path) {
+        // Reopen whichever full-pinyin dictionary was active (the
+        // cloud full dictionary stays active across launches);
+        // otherwise fall back to the seeded bundled standard.
+        if let active = activeDictionaryID,
+           active.hasPrefix("fullpinyin-"),
+           FileManager.default.fileExists(
+               atPath: dictionaryURL(id: active).path) {
+            openDictionary(id: active)
+        } else if FileManager.default.fileExists(atPath: target.path) {
             openDictionary(id: bundledID)
         }
     }
