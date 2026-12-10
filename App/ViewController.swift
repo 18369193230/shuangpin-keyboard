@@ -26,6 +26,7 @@ private struct HomeView: View {
     @State private var fetchingModels = false
     @State private var modelStatus = ""
     @State private var testText = ""
+    @State private var promptStatus = ""
 
     var body: some View {
         NavigationStack {
@@ -136,7 +137,10 @@ private struct HomeView: View {
                     promptEditor("联想提示词", text: $config.associationPrompt)
                     promptEditor("纠错提示词", text: $config.correctionPrompt)
                     promptEditor("整句提示词", text: $config.sentencePrompt)
-                    Button("保存提示词") { save() }
+                    Button("保存提示词") {
+                        save()
+                        promptStatus = "已保存。App Group 不通时，再点上面「复制配置到键盘」并在键盘里导入。"
+                    }
                     Button("恢复默认提示词") {
                         config.associationPrompt =
                             LLMClient.defaultAssociationPrompt
@@ -145,6 +149,12 @@ private struct HomeView: View {
                         config.sentencePrompt =
                             LLMClient.defaultSentencePrompt
                         save()
+                        promptStatus = "已恢复默认并保存。"
+                    }
+                    if !promptStatus.isEmpty {
+                        Text(promptStatus)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
                     }
                 } header: {
                     Text("大模型提示词")
