@@ -333,7 +333,8 @@ enum LLMClient {
     /// Most likely sentence for a full-pinyin string, used when the
     /// local dictionary segmentation cannot know phrases like
     /// 白日依山尽.
-    static func sentence(pinyin: String, config: LLMConfig) async throws -> String {
+    static func sentence(pinyin: String, syllableCount: Int? = nil,
+                         config: LLMConfig) async throws -> String {
         var base = config.baseURL.trimmingCharacters(in: .whitespaces)
         while base.hasSuffix("/") { base.removeLast() }
         let endpoint = base.hasSuffix("/chat/completions")
@@ -380,7 +381,7 @@ enum LLMClient {
                 .union(CharacterSet(charactersIn: "\"'“”‘’《》")))
         // Length guard: one character per syllable, give or take.
         // Explanations and runaway output never reach the candidate bar.
-        let syllables = max(pinyin.count / 2, 1)
+        let syllables = max(syllableCount ?? pinyin.count / 2, 1)
         guard !sentence.isEmpty,
               sentence.count <= syllables + 2,
               sentence.count >= max(syllables - 2, 1),
