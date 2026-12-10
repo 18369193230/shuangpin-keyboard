@@ -1,3 +1,4 @@
+import Compression
 import CryptoKit
 import Foundation
 import SQLite3
@@ -28,6 +29,14 @@ struct CloudDictionary: Codable {
     /// package merged into the active base dictionary (hot update).
     let kind: String?
     var isAddon: Bool { kind == "addon" }
+    /// Optional gzip copy of the same DB. The extended dictionary
+    /// is 80MB raw but 30MB gzipped; downloading the raw file in
+    /// the keyboard extension stalls near the end and then gets
+    /// the extension killed for memory. Older builds ignore these
+    /// fields and keep using url/sha256 above.
+    let gzipURL: String?
+    let gzipSha256: String?
+    let gzipBytes: Int?
     /// Incremental updates: small JSON patches chained from an older
     /// version to this one, so updating never re-downloads the full DB.
     let patches: [DictionaryPatch]?
@@ -404,10 +413,13 @@ final class Engine {
                 return
             }
         }
-        guard let url = URL(string: dictionary.url) else {
+        let gzipURL = dictionary.gzipURL.flatMap { URL(string: $0) }
+        guard let url = gzipURL ?? URL(string: dictionary.url) else {
             completion(.failure(EngineError.badCatalog))
             return
         }
+        let expectedSHA = (gzipURL != nil
+            ? dictionary.gzipSha256 : nil) ?? dictionary.sha256
         var request = URLRequest(url: url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.timeoutInterval = 120
@@ -424,10 +436,9 @@ final class Engine {
                 finish(.failure(error))
                 return
             }
-            report(0.88)
+            report(0.84)
             guard let tempURL,
-                  Self.sha256(of: tempURL) == dictionary.sha256.lowercased(),
-                  Self.isValidDictionary(at: tempURL)
+                  Self.sha256(of: tempURL) == expectedSHA.lowercased()
             else {
                 finish(.failure(EngineError.badDictionary))
                 return
@@ -438,25 +449,45 @@ final class Engine {
                 try FileManager.default.createDirectory(
                     at: self.dictsURL, withIntermediateDirectories: true)
                 try? FileManager.default.removeItem(at: stagingURL)
-                try FileManager.default.copyItem(at: tempURL, to: stagingURL)
-                // Build indexes here on the background thread so the
-                // main-thread open finds them and returns immediately.
+                if gzipURL != nil {
+                    report(0.88)
+                    guard Self.gunzip(tempURL, to: stagingURL) else {
+                        finish(.failure(EngineError.badDictionary))
+                        return
+                    }
+                } else {
+                    // Move, not copy: copying an 80MB DB inside the
+                    // extension is needless IO and page-cache churn.
+                    do {
+                        try FileManager.default.moveItem(
+                            at: tempURL, to: stagingURL)
+                    } catch {
+                        try FileManager.default.copyItem(
+                            at: tempURL, to: stagingURL)
+                    }
+                }
+                guard Self.isValidDictionary(at: stagingURL) else {
+                    finish(.failure(EngineError.badDictionary))
+                    return
+                }
+                // Indexes ship prebuilt in the cloud DB; this only
+                // backfills if a future dictionary lacks them.
                 Self.ensureWordIndex(atPath: stagingURL.path)
             } catch {
                 finish(.failure(error))
                 return
             }
-            report(0.95)
+            report(0.96)
             self.swapInDictionary(
                 stagingURL: stagingURL, id: dictionary.id,
                 recordVersions: [dictionary.id: dictionary.version],
                 completion: completion)
         }
-        // Download is the long part: map it to 0...0.85, leaving
-        // the rest for verification, indexing and the swap.
+        // Download is the long part: map it to 0...0.80, leaving
+        // the rest for verification, decompression and the swap.
         observation = task.progress.observe(
             \.fractionCompleted, options: [.new]) { progress, _ in
-            report(progress.fractionCompleted * 0.85)
+            report(progress.fractionCompleted * 0.80)
         }
         task.resume()
     }
@@ -673,11 +704,97 @@ final class Engine {
         defer { try? handle.close() }
         var hasher = SHA256()
         while true {
-            let chunk = handle.readData(ofLength: 1 << 20)
+            let chunk = autoreleasepool {
+                handle.readData(ofLength: 1 << 20)
+            }
             if chunk.isEmpty { break }
             hasher.update(data: chunk)
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Stream-decompress a gzip file to disk in 256KB chunks.
+    /// The input is memory-mapped and the output never sits in
+    /// memory whole: the extended dictionary expands to 80MB,
+    /// which the extension cannot afford to hold.
+    private static func gunzip(_ source: URL, to destination: URL) -> Bool {
+        guard let data = try? Data(
+                contentsOf: source, options: .mappedIfSafe),
+              data.count > 18
+        else { return false }
+        // Parse the gzip header to find the deflate stream.
+        let head = [UInt8](data.prefix(65_536))
+        guard head[0] == 0x1f, head[1] == 0x8b, head[2] == 8
+        else { return false }
+        let flags = head[3]
+        var offset = 10
+        if flags & 0x04 != 0 {  // FEXTRA
+            guard offset + 2 <= head.count else { return false }
+            offset += 2 + Int(head[offset])
+                + (Int(head[offset + 1]) << 8)
+        }
+        for flag: UInt8 in [0x08, 0x10] where flags & flag != 0 {
+            // FNAME / FCOMMENT: zero-terminated.
+            while offset < head.count, head[offset] != 0 {
+                offset += 1
+            }
+            offset += 1
+        }
+        if flags & 0x02 != 0 { offset += 2 }  // FHCRC
+        guard offset < data.count - 8 else { return false }
+
+        guard FileManager.default.createFile(
+            atPath: destination.path, contents: nil),
+              let output = try? FileHandle(forWritingTo: destination)
+        else { return false }
+        defer { try? output.close() }
+
+        var stream = compression_stream(
+            dst_ptr: UnsafeMutablePointer<UInt8>(bitPattern: 1)!,
+            dst_size: 0,
+            src_ptr: UnsafePointer<UInt8>(bitPattern: 1)!,
+            src_size: 0, state: nil)
+        guard compression_stream_init(
+            &stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB)
+            == COMPRESSION_STATUS_OK
+        else { return false }
+        defer { compression_stream_destroy(&stream) }
+
+        var outBuffer = [UInt8](repeating: 0, count: 262_144)
+        var success = false
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?
+                    .assumingMemoryBound(to: UInt8.self)
+            else { return }
+            stream.src_ptr = base.advanced(by: offset)
+            // Exclude the 8-byte CRC/size trailer.
+            stream.src_size = data.count - offset - 8
+            while true {
+                var produced = 0
+                var status = COMPRESSION_STATUS_ERROR
+                outBuffer.withUnsafeMutableBufferPointer { buffer in
+                    stream.dst_ptr = buffer.baseAddress!
+                    stream.dst_size = buffer.count
+                    status = compression_stream_process(
+                        &stream,
+                        Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                    produced = buffer.count - stream.dst_size
+                    if produced > 0 {
+                        output.write(Data(
+                            bytes: buffer.baseAddress!,
+                            count: produced))
+                    }
+                }
+                if status == COMPRESSION_STATUS_END {
+                    success = true
+                    return
+                }
+                guard status == COMPRESSION_STATUS_OK,
+                      produced > 0 || stream.src_size > 0
+                else { return }
+            }
+        }
+        return success
     }
 
     private static func isValidDictionary(at fileURL: URL) -> Bool {
@@ -688,13 +805,15 @@ final class Engine {
         else { return false }
         defer { sqlite3_close(handle) }
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(handle, "SELECT count(*) FROM entries",
-                                 -1, &stmt, nil) == SQLITE_OK,
+        // Existence check only: count(*) scans the whole index of
+        // a 768k-row dictionary for no benefit.
+        guard sqlite3_prepare_v2(handle,
+                "SELECT 1 FROM entries LIMIT 1",
+                -1, &stmt, nil) == SQLITE_OK,
               let stmt
         else { return false }
         defer { sqlite3_finalize(stmt) }
         return sqlite3_step(stmt) == SQLITE_ROW
-            && sqlite3_column_int(stmt, 0) > 0
     }
 
     /// Swap a validated staging DB in for `id` on the main thread,

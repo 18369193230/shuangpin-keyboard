@@ -8,7 +8,10 @@
       "sha256": "97689e1b6054891c8e54963ffdb44a6a42f26de528353bb0138ab7fca41bc486",
       "bytes": 25100288,
       "entries": 268502,
-      "description": "雾凇拼音 8105 + base，全拼版专用，不含成人增量包"
+      "description": "雾凇拼音 8105 + base，全拼版专用，不含成人增量包",
+      "gzipURL": "https://jtcdm.xyz/fullpinyin/fullpinyin-standard.db.gz",
+      "gzipSha256": "8c6bd42c76612bb40bd0342096c54886a0962dd39649a8c65f01250cf533efc8",
+      "gzipBytes": 10366948
     },
     {
       "id": "fullpinyin-extended",
@@ -18,7 +21,10 @@
       "sha256": "24459e0f18dddf7c69405a64d8826e02501b6a7d648ffc96376896806004adc7",
       "bytes": 80400384,
       "entries": 768376,
-      "description": "雾凇拼音 8105 + base + ext 全量，76.8 万条，全拼版专用，不含成人增量包"
+      "description": "雾凇拼音 8105 + base + ext 全量，76.8 万条，全拼版专用，不含成人增量包",
+      "gzipURL": "https://jtcdm.xyz/fullpinyin/fullpinyin-extended.db.gz",
+      "gzipSha256": "8fcd09e5ceb37d1f7f2d2180b30949f1043efd0fced6eff9b86287f61e85f475",
+      "gzipBytes": 30384734
     }
   ]
 }
