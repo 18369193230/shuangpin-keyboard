@@ -1107,17 +1107,35 @@ final class SettingsPanelView: UIView {
         }, for: .valueChanged)
 
         // Color wheel rows: pinyin preview color, key symbol color.
+        // The wheel itself is built lazily on first tap: generating
+        // its image during panel construction made opening settings
+        // visibly lag, especially on older phones.
         let colorTitle = UILabel()
         colorTitle.text = "颜色"
         colorTitle.font = .systemFont(ofSize: 15, weight: .semibold)
-        let wheel = ColorWheelView()
-        wheel.translatesAutoresizingMaskIntoConstraints = false
-        wheel.heightAnchor.constraint(equalToConstant: 190).isActive = true
-        wheel.isHidden = true
+        let stack = UIStackView()
+        let colorReset = UIButton(type: .system)
+        var wheel: ColorWheelView?
         var colorTarget: ((UIColor) -> Void)?
-        wheel.onPick = { [weak self] color in
-            colorTarget?(color)
-            self?.onColorsChanged?()
+        func toggleWheel() {
+            if let wheel {
+                wheel.isHidden.toggle()
+                return
+            }
+            let created = ColorWheelView()
+            created.translatesAutoresizingMaskIntoConstraints = false
+            created.heightAnchor.constraint(
+                equalToConstant: 190).isActive = true
+            created.onPick = { [weak self] color in
+                colorTarget?(color)
+                self?.onColorsChanged?()
+            }
+            wheel = created
+            // Sit above the reset row, where it always was.
+            let index = stack.arrangedSubviews
+                .firstIndex(of: colorReset)
+                ?? stack.arrangedSubviews.count
+            stack.insertArrangedSubview(created, at: index)
         }
         func colorRow(
             _ title: String, current: @escaping () -> UIColor,
@@ -1141,7 +1159,7 @@ final class SettingsPanelView: UIView {
                     apply(color)
                     swatch.backgroundColor = color
                 }
-                wheel.isHidden.toggle()
+                toggleWheel()
             }, for: .touchUpInside)
             let row = UIStackView(arrangedSubviews: [label, swatch])
             row.axis = .horizontal
@@ -1158,7 +1176,6 @@ final class SettingsPanelView: UIView {
         let candidateColorRow = colorRow(
             "候选字颜色", current: { KeyboardColors.candidate },
             apply: { KeyboardColors.candidate = $0 })
-        let colorReset = UIButton(type: .system)
         colorReset.setTitle("恢复默认颜色", for: .normal)
         colorReset.titleLabel?.font = .systemFont(ofSize: 14)
         colorReset.contentHorizontalAlignment = .left
@@ -1167,15 +1184,15 @@ final class SettingsPanelView: UIView {
             self?.onColorsChanged?()
         }, for: .touchUpInside)
 
-        let stack = UIStackView(arrangedSubviews: [
+        [
             titleRow, slider, leavesRow, leavesStyleSegment,
             wallpaperRow, wallpaperImport, wallpaperRemove,
             wallpaperOpacityTitle, wallpaperOpacity,
-            colorTitle, letterColorRow, pinyinColorRow, candidateColorRow, wheel,
+            colorTitle, letterColorRow, pinyinColorRow, candidateColorRow,
             colorReset,
             dictionaryRow, dictionaryStack,
             heightTitle, heightSlider, llmRow, importButton, bulkButton
-        ])
+        ].forEach { stack.addArrangedSubview($0) }
         stack.axis = .vertical
         stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -1792,7 +1809,7 @@ final class ColorWheelView: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        wheelView.image = Self.wheelImage(size: 180)
+        wheelView.image = Self.sharedWheelImage
         wheelView.contentMode = .scaleAspectFit
         wheelView.isUserInteractionEnabled = true
         wheelView.translatesAutoresizingMaskIntoConstraints = false
@@ -1858,24 +1875,55 @@ final class ColorWheelView: UIView {
                         alpha: 1))
     }
 
-    private static func wheelImage(size: Int) -> UIImage {
-        let renderer = UIGraphicsImageRenderer(
-            size: CGSize(width: size, height: size))
-        return renderer.image { _ in
-            let center = CGFloat(size) / 2
-            for y in 0..<size {
-                for x in 0..<size {
-                    let dx = CGFloat(x) - center
-                    let dy = CGFloat(y) - center
-                    let dist = hypot(dx, dy) / center
-                    guard dist <= 1 else { continue }
-                    var angle = atan2(dy, dx) / (2 * .pi)
-                    if angle < 0 { angle += 1 }
-                    UIColor(hue: angle, saturation: dist,
-                            brightness: 1, alpha: 1).setFill()
-                    UIRectFill(CGRect(x: x, y: y, width: 1, height: 1))
+    /// Generated once per process, straight into a pixel buffer.
+    /// The old version filled ~25k one-point rects through
+    /// UIRectFill on every settings open, which is what made the
+    /// panel lag on older phones.
+    private static let sharedWheelImage = makeWheelImage(size: 360)
+
+    private static func makeWheelImage(size: Int) -> UIImage {
+        var pixels = [UInt8](repeating: 0, count: size * size * 4)
+        let center = Double(size) / 2
+        for y in 0..<size {
+            for x in 0..<size {
+                let dx = Double(x) - center
+                let dy = Double(y) - center
+                let saturation = hypot(dx, dy) / center
+                guard saturation <= 1 else { continue }
+                var hue = atan2(dy, dx) / (2 * .pi)
+                if hue < 0 { hue += 1 }
+                let chroma = saturation
+                let second = chroma * (1 - abs(
+                    (hue * 6).truncatingRemainder(dividingBy: 2) - 1))
+                let match = 1 - chroma
+                let (r, g, b): (Double, Double, Double)
+                switch Int(hue * 6) % 6 {
+                case 0: (r, g, b) = (chroma, second, 0)
+                case 1: (r, g, b) = (second, chroma, 0)
+                case 2: (r, g, b) = (0, chroma, second)
+                case 3: (r, g, b) = (0, second, chroma)
+                case 4: (r, g, b) = (second, 0, chroma)
+                default: (r, g, b) = (chroma, 0, second)
                 }
+                let offset = (y * size + x) * 4
+                pixels[offset] = UInt8((r + match) * 255)
+                pixels[offset + 1] = UInt8((g + match) * 255)
+                pixels[offset + 2] = UInt8((b + match) * 255)
+                pixels[offset + 3] = 255
             }
         }
+        guard let provider = CGDataProvider(
+                data: Data(pixels) as CFData),
+              let cgImage = CGImage(
+                width: size, height: size,
+                bitsPerComponent: 8, bitsPerPixel: 32,
+                bytesPerRow: size * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue:
+                    CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider, decode: nil,
+                shouldInterpolate: true, intent: .defaultIntent)
+        else { return UIImage() }
+        return UIImage(cgImage: cgImage, scale: 2, orientation: .up)
     }
 }
