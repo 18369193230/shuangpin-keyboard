@@ -899,10 +899,23 @@ final class KeyboardViewController: UIInputViewController {
         }
         // A syllable filter queries that prefix directly, so it always
         // has words even when the full buffer is odd-length.
-        let baseCandidates = expandFilterConsumed == 0
+        var baseCandidates = expandFilterConsumed == 0
             ? candidates
             : Engine.shared.candidates(
                 for: String(buffer.prefix(expandFilterConsumed)))
+        // 全部: the shared candidate list keeps only 8 partial words
+        // per prefix length (strip-sized), which cut the first
+        // syllable's single characters short. Append the rest here,
+        // deduped by text + consumed; the strip list is untouched.
+        if expandFilterConsumed == 0, !expandSingleOnly {
+            var seenKeys = Set(baseCandidates.map { "\($0.text)|\($0.consumed)" })
+            for candidate in Engine.shared.prefixPartialCandidates(
+                for: buffer, limit: 200)
+            where seenKeys.insert(
+                "\(candidate.text)|\(candidate.consumed)").inserted {
+                baseCandidates.append(candidate)
+            }
+        }
         let shown = expandSingleOnly
             ? Engine.shared.singleCharacters(for: buffer).enumerated()
                 .map { ($0.offset, $0.element) }

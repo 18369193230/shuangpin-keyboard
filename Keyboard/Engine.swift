@@ -682,6 +682,30 @@ final class Engine {
             .map { Candidate(text: $0.0, consumed: 2, score: $0.1) }
     }
 
+    /// Read-only: words for the buffer's leading 1-4 syllables (never
+    /// the whole buffer), up to limit per prefix length, longest
+    /// prefix first, personal boost applied like the strip's partial
+    /// words. The strip's candidates(for:) keeps only 8 per length;
+    /// the expanded panel's 全部 tab appends these so every single
+    /// character of the first syllable shows. Does not change
+    /// candidates(for:) or any cache it uses.
+    func prefixPartialCandidates(for buffer: String, limit: Int) -> [Candidate] {
+        let syllables = buffer.count / 2
+        guard syllables >= 2 else { return [] }
+        var result: [Candidate] = []
+        for length in stride(from: min(4, syllables - 1), through: 1, by: -1) {
+            let code = String(buffer.prefix(length * 2))
+            let rows = exact(code, limit: limit)
+                .map { ($0.0, $0.1 + userBoost($0.0)) }
+                .sorted { $0.1 > $1.1 }
+            for row in rows {
+                result.append(Candidate(
+                    text: row.0, consumed: length * 2, score: row.1))
+            }
+        }
+        return result
+    }
+
     private func exact(_ code: String, limit: Int) -> [(String, Int)] {
         cachedRows("e|\(code)|\(limit)") {
             query(sql: "SELECT word, score FROM entries WHERE code = ? ORDER BY score DESC LIMIT ?",
