@@ -1146,12 +1146,15 @@ final class SettingsPanelView: UIView {
             row.spacing = 10
             return row
         }
+        let letterColorRow = colorRow(
+            "字母/符号颜色", current: { KeyboardColors.letter },
+            apply: { KeyboardColors.letter = $0 })
         let pinyinColorRow = colorRow(
-            "拼音颜色", current: { KeyboardColors.pinyin },
+            "拼音/首选候选颜色", current: { KeyboardColors.pinyin },
             apply: { KeyboardColors.pinyin = $0 })
-        let symbolColorRow = colorRow(
-            "符号颜色", current: { KeyboardColors.symbol },
-            apply: { KeyboardColors.symbol = $0 })
+        let candidateColorRow = colorRow(
+            "候选字颜色", current: { KeyboardColors.candidate },
+            apply: { KeyboardColors.candidate = $0 })
         let colorReset = UIButton(type: .system)
         colorReset.setTitle("恢复默认颜色", for: .normal)
         colorReset.titleLabel?.font = .systemFont(ofSize: 14)
@@ -1165,7 +1168,7 @@ final class SettingsPanelView: UIView {
             titleRow, slider, leavesRow, leavesStyleSegment,
             wallpaperRow, wallpaperImport, wallpaperRemove,
             wallpaperOpacityTitle, wallpaperOpacity,
-            colorTitle, pinyinColorRow, symbolColorRow, wheel,
+            colorTitle, letterColorRow, pinyinColorRow, candidateColorRow, wheel,
             colorReset,
             dictionaryRow, dictionaryStack,
             heightTitle, heightSlider, llmRow, importButton, bulkButton
