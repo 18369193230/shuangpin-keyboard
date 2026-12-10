@@ -4,9 +4,12 @@ import SQLite3
 
 struct Candidate {
     let text: String
-    /// How many code letters selecting this candidate consumes.
+    /// How many typed letters selecting this candidate consumes.
     let consumed: Int
     let score: Int
+    /// Natural-code code this candidate was picked under, for
+    /// phrase learning. Empty for raw-letter English candidates.
+    var engineCode: String = ""
 }
 
 /// One cloud dictionary in the catalog hosted at jtcdm.xyz/shuangpin/.
