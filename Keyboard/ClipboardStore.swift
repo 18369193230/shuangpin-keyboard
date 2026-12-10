@@ -25,6 +25,13 @@ final class ClipboardStore {
     /// history changed without comparing its contents.
     private(set) var revision = 0
     private var lastChangeCount: Int
+    /// Pasteboard generation the user removed from the history (deleted
+    /// the item that is the current pasteboard content, or cleared the
+    /// history). Automatic capture, force included, skips it until the
+    /// pasteboard changes, so the removed text does not come back when
+    /// the panel reopens. Persisted so it survives extension restarts.
+    private var suppressedChangeCount: Int?
+    private static let suppressedKey = "clipboard_suppressed_change_count"
     private let fileURL: URL
     private let defaults = UserDefaults.standard
     private let maxItems = 5000
@@ -33,6 +40,8 @@ final class ClipboardStore {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         fileURL = docs.appendingPathComponent("clipboard_history.json")
         lastChangeCount = defaults.integer(forKey: "clipboard_last_change_count")
+        suppressedChangeCount = defaults.object(
+            forKey: Self.suppressedKey) as? Int
     }
 
     private enum LoadState { case notStarted, loading, loaded }
@@ -122,6 +131,12 @@ final class ClipboardStore {
         guard hasFullAccess else { return }
         let pasteboard = UIPasteboard.general
         let count = pasteboard.changeCount
+        if let suppressed = suppressedChangeCount {
+            if count == suppressed { return }
+            // The pasteboard changed since the removal: capture normally.
+            suppressedChangeCount = nil
+            defaults.removeObject(forKey: Self.suppressedKey)
+        }
         guard force || count != lastChangeCount else { return }
         lastChangeCount = count
         // Respect the concealed/transient markers password managers set.
@@ -188,12 +203,25 @@ final class ClipboardStore {
 
     func remove(at index: Int) {
         guard items.indices.contains(index) else { return }
+        let removed = items[index].text
         revision &+= 1
         items.remove(at: index)
+        let pasteboard = UIPasteboard.general
+        if pasteboard.string == removed {
+            suppress(pasteboard.changeCount)
+        }
         save()
     }
 
+    private func suppress(_ changeCount: Int) {
+        suppressedChangeCount = changeCount
+        defaults.set(changeCount, forKey: Self.suppressedKey)
+    }
+
     func clear() {
+        // Whatever is on the pasteboard now was cleared with the rest:
+        // reopening the panel must not capture it again.
+        suppress(UIPasteboard.general.changeCount)
         whenLoaded { [self] in
             revision &+= 1
             items = []
