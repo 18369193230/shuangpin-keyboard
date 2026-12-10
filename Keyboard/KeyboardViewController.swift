@@ -115,7 +115,7 @@ private final class CandidateStripScrollView: UIScrollView {
     }
 }
 
-/// Expand zone marker: transparent 56x46 block at the keyboard's
+/// Expand zone marker: transparent 56x54 block at the keyboard's
 /// top-right (WeChat width, user-set). It no longer handles touches
 /// itself: relying on this view winning hit-testing kept failing on
 /// device (any covering view / stale layering stole the tap, only
@@ -209,7 +209,7 @@ final class KeyboardViewController: UIInputViewController {
     private let toolbarStack = UIStackView()
     private let candidateContainer = UIView()
     /// Composing pinyin preview, small text at the top-left of the
-    /// candidate area (inside the strip's 46pt, no extra height). It
+    /// candidate area (inside the strip's 54pt, no extra height). It
     /// is drawn here and never sent to the host as marked text.
     private let previewLabel = UILabel()
     private let numberPunctuationStack = UIStackView()
@@ -371,7 +371,7 @@ final class KeyboardViewController: UIInputViewController {
             topBar.topAnchor.constraint(equalTo: view.topAnchor),
             topBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             topBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            topBar.heightAnchor.constraint(equalToConstant: 46)
+            topBar.heightAnchor.constraint(equalToConstant: 54)
         ])
 
         toolbarStack.axis = .horizontal
@@ -517,8 +517,8 @@ final class KeyboardViewController: UIInputViewController {
         // Pinyin preview: small, top-left of the candidate area, above
         // the 20pt candidate text (which starts ~11pt below the top).
         // Never takes touches; hidden when nothing is composing.
-        previewLabel.font = .systemFont(ofSize: 10.5, weight: .medium)
-        previewLabel.textColor = .secondaryLabel
+        previewLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        previewLabel.textColor = .systemGreen
         previewLabel.lineBreakMode = .byTruncatingHead
         previewLabel.isUserInteractionEnabled = false
         previewLabel.isHidden = true
@@ -526,7 +526,7 @@ final class KeyboardViewController: UIInputViewController {
         candidateContainer.addSubview(previewLabel)
         NSLayoutConstraint.activate([
             previewLabel.topAnchor.constraint(
-                equalTo: candidateContainer.topAnchor, constant: 1),
+                equalTo: candidateContainer.topAnchor),
             previewLabel.leadingAnchor.constraint(
                 equalTo: candidateContainer.leadingAnchor, constant: 12),
             previewLabel.trailingAnchor.constraint(
@@ -541,7 +541,7 @@ final class KeyboardViewController: UIInputViewController {
         // only when candidates > 6.
         // Not fully transparent: the block's only drawn pixels used to
         // be the 15pt chevron, so only touches exactly on it registered
-        // on device. 1% black is invisible but makes the whole 56x46
+        // on device. 1% black is invisible but makes the whole 56x54
         // block a real touch target.
         expandTouchOverlay.backgroundColor = UIColor(white: 0, alpha: 0.01)
         expandTouchOverlay.isHidden = true
@@ -563,13 +563,13 @@ final class KeyboardViewController: UIInputViewController {
         view.addGestureRecognizer(expandTap)
         // View-level, not topBar subview: topBar subview order /
         // hidden state kept defeating this zone on device. Pinned
-        // to the keyboard view's top-right 56x46, brought to front
+        // to the keyboard view's top-right 56x54, brought to front
         // on every refresh while visible.
         view.addSubview(expandTouchOverlay)
         NSLayoutConstraint.activate([
             expandTouchOverlay.topAnchor.constraint(
                 equalTo: view.topAnchor),
-            expandTouchOverlay.heightAnchor.constraint(equalToConstant: 46),
+            expandTouchOverlay.heightAnchor.constraint(equalToConstant: 54),
             expandTouchOverlay.trailingAnchor.constraint(
                 equalTo: view.trailingAnchor),
             expandTouchOverlay.widthAnchor.constraint(equalToConstant: 56)
@@ -1316,7 +1316,7 @@ final class KeyboardViewController: UIInputViewController {
                 } else {
                     width = min(width, 500)
                 }
-                button.frame = CGRect(x: x, y: 0, width: width, height: 46)
+                button.frame = CGRect(x: x, y: 0, width: width, height: 54)
                 x += width + 2
             } else {
                 if !button.isHidden { button.isHidden = true }
@@ -1324,7 +1324,7 @@ final class KeyboardViewController: UIInputViewController {
             }
         }
         let contentWidth = count > 0 ? x - 2 : 0
-        let contentSize = CGSize(width: contentWidth, height: 46)
+        let contentSize = CGSize(width: contentWidth, height: 54)
         if candidateScroll.contentSize != contentSize {
             candidateScroll.contentSize = contentSize
         }
@@ -1405,7 +1405,7 @@ final class KeyboardViewController: UIInputViewController {
         button.titleLabel?.font = Self.stripFont
         button.setTitleColor(.label, for: .normal)
         button.contentEdgeInsets = UIEdgeInsets(
-            top: 11, left: 12, bottom: 11, right: 12)
+            top: 15, left: 12, bottom: 9, right: 12)
         // Never let the stack squeeze buttons to fit the frame:
         // intrinsic widths must overflow into scrollable content.
         button.setContentCompressionResistancePriority(
@@ -1481,8 +1481,8 @@ final class KeyboardViewController: UIInputViewController {
         let fullPage = newPanel == .clipboard || newPanel == .emoji
         topBar.isHidden = fullPage
         // Full-page panels sit at the very top, giving the content the
-        // 46pt the toolbar used to take.
-        contentTopConstraint?.constant = fullPage ? -46 : 0
+        // 54pt the toolbar used to take.
+        contentTopConstraint?.constant = fullPage ? -54 : 0
         contentView.subviews.forEach { $0.removeFromSuperview() }
         let built: UIView
         switch newPanel {
@@ -2979,7 +2979,7 @@ extension KeyboardViewController: UIGestureRecognizerDelegate {
         shouldReceive touch: UITouch
     ) -> Bool {
         if gestureRecognizer === expandTapRecognizer {
-            // Only inside the visible expand zone (56x46 top-right).
+            // Only inside the visible expand zone (56x54 top-right).
             // Marker hidden (candidates <= 6 / no composition)
             // means no interception at all.
             guard !expandTouchOverlay.isHidden,
