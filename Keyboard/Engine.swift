@@ -972,6 +972,12 @@ final class Engine {
         for row in exactRows.prefix(units >= 3 ? 10 : 30) {
             add(row.0, units, row.1)
         }
+        // Common chat sentences abbreviation beam scoring buries
+        // (nzgsm -> 你在干什么 is not a dictionary entry and its
+        // segments lose to high-score single characters).
+        for phrase in Self.abbreviationPhrases[pattern] ?? [] {
+            add(phrase, units, 90_000)
+        }
         if units >= 2 {
             for sentence in patternSentences(pattern).prefix(3) {
                 add(sentence.0, units, sentence.1)
@@ -994,6 +1000,29 @@ final class Engine {
         }
         return Array(result.prefix(60))
     }
+
+    private static let abbreviationPhrases: [String: [String]] = [
+        "n?[zv]?g?[su]?m?": ["你在干什么"],
+        "n?[zv]?g?m?": ["你在干嘛"],
+        "n?z?n?l?": ["你在哪"],
+        "w?b?[zv]?d?": ["我不知道"],
+        "m?[su]?m?": ["没什么"],
+        "[zv]?m?l?": ["怎么了"],
+        "w?[su]?m?": ["为什么"],
+        "[zv]?m?b?": ["怎么办"],
+        "w?x?n?l?": ["我想你了"],
+        "[ci]?f?l?m?": ["吃饭了吗"],
+        "[su]?l?m?": ["睡了吗"],
+        "w?a?n?": ["我爱你"],
+        "d?b?q?": ["对不起"],
+        "m?g?x?": ["没关系"],
+        "d?y?x?": ["等一下"],
+        "m?[su]?d?": ["马上到"],
+        "w?d?l?": ["我到了"],
+        "n?d?l?m?": ["你到了吗"],
+        "n?h?m?": ["你好吗"],
+        "x?x?n?": ["谢谢你"],
+    ]
 
     private static let abbreviationBoosts: [String: [String: Int]] = [
         "n?h?": ["你好": 400],
@@ -1018,9 +1047,10 @@ final class Engine {
             for length in 1...4 where i + length <= units {
                 let sub = unitStrings[i..<(i + length)].joined()
                 rowsByLength[length] = Array(
-                    patternRows(sub, codeLength: length * 2, limit: 16)
-                        .map { ($0.0, $0.1 + userBoost($0.0) - 8500) }
-                        .sorted { $0.1 > $1.1 }.prefix(8))
+                    patternRows(sub, codeLength: length * 2, limit: 32)
+                        .map { ($0.0, min($0.1, 5700)
+                            + userBoost($0.0) - 8500) }
+                        .sorted { $0.1 > $1.1 }.prefix(12))
             }
             for current in dp[i] {
                 for length in 1...4 {
