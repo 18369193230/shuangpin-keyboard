@@ -2483,6 +2483,45 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
+    /// Preview of the composing buffer (see PinyinDisplay.preview):
+    /// syllables separated by spaces. English is shown only when the
+    /// candidates say so, so the preview agrees with the strip:
+    /// - an IOS-9 mixed candidate (Chinese word + English word) covering the whole buffer
+    ///   -> Chinese prefix + space + the English tail ("hen nice");
+    /// - the whole buffer is an English word-list word (>= 3 letters)
+    ///   and either has an odd length or no pure-Chinese candidate
+    ///   covers it -> the word as in the list ("hello", "man").
+    /// Read-only over candidates; ranking is untouched.
+    private func composingPreview() -> String {
+        let chars = Array(buffer)
+        let full = chars.count
+        for candidate in candidates where candidate.consumed == full
+            && Self.isMixedChineseEnglish(candidate.text) {
+            let tail = String(candidate.text.reversed()
+                .prefix { $0.isASCII && $0.isLetter }.reversed())
+            if tail.count >= 3, tail.count < full {
+                return PinyinDisplay.preview(
+                    for: buffer, englishTailLetters: tail.count,
+                    englishTail: tail)
+            }
+        }
+        if full >= 3,
+           let english = EnglishWordList.shared.lookup(buffer.lowercased()) {
+            let oddLength = full % 2 == 1
+            let fullChinese = candidates.contains { candidate in
+                candidate.consumed == full
+                    && !candidate.text.isEmpty
+                    && candidate.text.allSatisfy {
+                        Self.isHan($0) && !$0.isASCII
+                    }
+            }
+            if oddLength || !fullChinese {
+                return english
+            }
+        }
+        return PinyinDisplay.preview(for: buffer)
+    }
+
     /// Show the composing pinyin in the host text field as full pinyin
     /// (marked text), e.g. typing nihk displays nihao in the input box.
     private func updateMarkedText() {
@@ -2494,7 +2533,7 @@ final class KeyboardViewController: UIInputViewController {
                 markedTextActive = false
             }
         } else {
-            let display = PinyinDisplay.fullPinyin(for: buffer)
+            let display = composingPreview()
             if !markedTextActive {
                 // Last chance to read the text before the cursor
                 // without marked text in it: auto spacing at commit

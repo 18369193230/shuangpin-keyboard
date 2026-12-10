@@ -1505,6 +1505,34 @@ enum PinyinDisplay {
         return result
     }
 
+    /// Marked-text preview of a double-pinyin buffer: complete
+    /// syllables in full pinyin, a dangling initial as its pinyin
+    /// letters (v -> zh, i -> ch, u -> sh), separated by spaces
+    /// ("nihk" -> "ni hao", "erq" -> "er q"). If englishTailLetters
+    /// is given, that many letters at the end are an English word and
+    /// are shown as given in englishTail after a space
+    /// ("hfnice" -> "hen nice"). Display only: fullPinyin is unchanged.
+    static func preview(for buffer: String,
+                        englishTailLetters: Int = 0,
+                        englishTail: String = "") -> String {
+        let chars = Array(buffer)
+        let chineseCount = max(0, chars.count - englishTailLetters)
+        var parts: [String] = []
+        var index = 0
+        while index + 1 < chineseCount {
+            parts.append(decodePair(chars[index], chars[index + 1]))
+            index += 2
+        }
+        if index < chineseCount {
+            parts.append(initialName(chars[index]))
+        }
+        var result = parts.joined(separator: " ")
+        if englishTailLetters > 0, !englishTail.isEmpty {
+            result = result.isEmpty ? englishTail : result + " " + englishTail
+        }
+        return result
+    }
+
     private static func initialName(_ key: Character) -> String {
         switch key {
         case "v": return "zh"
