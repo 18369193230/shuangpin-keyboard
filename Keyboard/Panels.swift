@@ -844,6 +844,47 @@ enum Calculator {
     }
 }
 
+/// Button that fills left-to-right as a progress bar while its
+/// work runs, with the percentage in the title.
+final class ProgressButton: UIButton {
+    private let fillView = UIView()
+    private(set) var progress: Double = 0
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        fillView.backgroundColor = UIColor.white.withAlphaComponent(0.35)
+        fillView.isUserInteractionEnabled = false
+        insertSubview(fillView, at: 0)
+        clipsToBounds = true
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        fillView.frame = CGRect(
+            x: 0, y: 0,
+            width: bounds.width * CGFloat(min(max(progress, 0), 1)),
+            height: bounds.height)
+        // Keep the title above the fill.
+        if let titleLabel { bringSubviewToFront(titleLabel) }
+    }
+
+    func setProgress(_ value: Double) {
+        progress = min(max(value, 0), 1)
+        setTitle("导入中 \(Int(progress * 100))%", for: .normal)
+        setTitle("导入中 \(Int(progress * 100))%", for: .disabled)
+        setNeedsLayout()
+    }
+
+    func resetProgress() {
+        progress = 0
+        setNeedsLayout()
+    }
+}
+
 // MARK: - Settings panel
 
 final class SettingsPanelView: UIView {
@@ -1164,7 +1205,13 @@ final class SettingsPanelView: UIView {
                     }
                     self.dictionaryStatusLabel.text =
                         "更新中 \(index + 1)/\(pending.count)…"
-                    Engine.shared.importDictionary(pending[index]) { result in
+                    Engine.shared.importDictionary(
+                        pending[index],
+                        progress: { [weak self] value in
+                            self?.dictionaryStatusLabel.text =
+                                "更新中 \(index + 1)/\(pending.count)"
+                                + " · \(Int(value * 100))%"
+                        }) { result in
                         switch result {
                         case .success: updated += 1
                         case .failure(let error):
@@ -1199,7 +1246,7 @@ final class SettingsPanelView: UIView {
             labels.axis = .vertical
             labels.spacing = 1
 
-            let button = UIButton(type: .system)
+            let button = ProgressButton(type: .system)
             let imported = Engine.shared.importedVersion(dictionary)
             // Addon packs take effect by merging into the base DB, so
             // "merged at this version" counts as active for them.
@@ -1238,16 +1285,22 @@ final class SettingsPanelView: UIView {
         }
     }
 
-    private func importDictionary(_ dictionary: CloudDictionary, button: UIButton) {
+    private func importDictionary(
+        _ dictionary: CloudDictionary, button: ProgressButton
+    ) {
         button.isEnabled = false
-        button.setTitle("导入中…", for: .normal)
-        Engine.shared.importDictionary(dictionary) { [weak self] result in
+        button.backgroundColor = .systemGreen
+        button.setProgress(0)
+        Engine.shared.importDictionary(dictionary, progress: { value in
+            button.setProgress(value)
+        }) { [weak self] result in
             guard let self else { return }
             switch result {
             case .success:
                 self.reloadDictionaryRows()
             case .failure(let error):
                 button.isEnabled = true
+                button.resetProgress()
                 button.setTitle("重试", for: .normal)
                 self.dictionaryStatusLabel.text = error.localizedDescription
             }
