@@ -923,6 +923,11 @@ final class SettingsPanelView: UIView {
         importButton.addAction(UIAction { _ in
             let text = UIPasteboard.general.string ?? ""
             if LLMConfig.importJSON(text) {
+                // The exported JSON contains the API key; do not leave
+                // it sitting on the system pasteboard after import.
+                if UIPasteboard.general.string == text {
+                    UIPasteboard.general.string = ""
+                }
                 let config = LLMConfig.load()
                 llmStatus.text = config.isReady
                     ? "已开启 · \(config.model)" : "已导入，未开启"
