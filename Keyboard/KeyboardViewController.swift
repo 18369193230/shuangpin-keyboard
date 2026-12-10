@@ -2560,7 +2560,9 @@ final class KeyboardViewController: UIInputViewController {
 
     /// Commit the buffer as displayed full pinyin, replacing marked text.
     private func insertRawLetters() {
-        textDocumentProxy.insertText(autoSpaced(buffer))
+        let inserted = autoSpaced(buffer)
+        endMarkedTextForCommit()
+        textDocumentProxy.insertText(inserted)
         markedTextActive = false
         buffer = ""
         resetComposingPicks()
@@ -2569,12 +2571,30 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func insertRawBuffer() {
-        textDocumentProxy.insertText(
-            autoSpaced(PinyinDisplay.fullPinyin(for: buffer)))
+        let inserted = autoSpaced(PinyinDisplay.fullPinyin(for: buffer))
+        endMarkedTextForCommit()
+        textDocumentProxy.insertText(inserted)
         markedTextActive = false
         buffer = ""
         resetComposingPicks()
         refreshCandidates()
+    }
+
+    /// Remove our marked text (the pinyin preview) from the host and
+    /// end the composition before the commit is inserted. Some hosts
+    /// (seen in an AI chat app) do not replace marked text on
+    /// insertText: the preview stayed as real text in front of the
+    /// commit ("er qie而且"). Those hosts do replace marked text on
+    /// setMarkedText (the preview updates while typing), so clearing
+    /// it to "" first and then inserting works there and in standard
+    /// UIKit hosts alike. Call after autoSpaced (which relies on the
+    /// snapshot while the marked text is still showing).
+    private func endMarkedTextForCommit() {
+        guard markedTextActive else { return }
+        textDocumentProxy.setMarkedText(
+            "", selectedRange: NSRange(location: 0, length: 0))
+        textDocumentProxy.unmarkText()
+        markedTextActive = false
     }
 
     private func resetComposingPicks() {
@@ -2585,6 +2605,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func selectCandidate(_ candidate: Candidate) {
         let inserted = autoSpaced(Self.spacedBoundaries(candidate.text))
+        endMarkedTextForCommit()
         textDocumentProxy.insertText(inserted)
         contextHint = lastAutoSpaceContext.map {
             Self.keepContext($0 + inserted)
