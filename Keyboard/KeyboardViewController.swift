@@ -736,7 +736,6 @@ final class KeyboardViewController: UIInputViewController {
                 equalTo: expandOverlay.bottomAnchor),
             expandSidebar.widthAnchor.constraint(equalToConstant: 64)
         ])
-        expandScroll.delegate = self
         expandScroll.showsVerticalScrollIndicator = true
         // Same contract as the horizontal candidate strip:
         // touches reach candidates immediately (no delay), and
