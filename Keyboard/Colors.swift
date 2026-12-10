@@ -5,13 +5,24 @@ import UIKit
 /// settings and stored as hex in UserDefaults.
 enum KeyboardColors {
     static var pinyin: UIColor {
-        get { color(forKey: "color_pinyin") ?? .systemGreen }
+        // Default matches the first candidate's green.
+        get { migrate(); return color(forKey: "color_pinyin") ?? .systemGreen }
         set { set(newValue, forKey: "color_pinyin") }
     }
 
     static var symbol: UIColor {
-        get { color(forKey: "color_symbol") ?? .secondaryLabel }
+        // Default matches the letter color (.label).
+        get { migrate(); return color(forKey: "color_symbol") ?? .label }
         set { set(newValue, forKey: "color_symbol") }
+    }
+
+    /// One-time: drop colors picked before the defaults were
+    /// aligned (pinyin = candidate green, symbol = letter color).
+    private static func migrate() {
+        let key = "color_defaults_v2"
+        guard !UserDefaults.standard.bool(forKey: key) else { return }
+        UserDefaults.standard.set(true, forKey: key)
+        reset()
     }
 
     static func reset() {
