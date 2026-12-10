@@ -176,7 +176,6 @@ final class KeyboardViewController: UIInputViewController {
     private var llmMarkedWords: Set<String> = []
     private var llmTask: Task<Void, Never>?
     private var sentenceTask: Task<Void, Never>?
-    private var expandDragDistance: CGFloat = 0
     private var expandTapRecognizer: TouchDownGestureRecognizer?
     private var llmGeneration = 0
     private var llmCache: [String: [String]] = [:]
@@ -674,6 +673,7 @@ final class KeyboardViewController: UIInputViewController {
         let collapse = UIButton(type: .system)
         collapse.setImage(UIImage(systemName: "chevron.up"), for: .normal)
         collapse.tintColor = .secondaryLabel
+        collapse.backgroundColor = UIColor(white: 0, alpha: 0.01)
         collapse.translatesAutoresizingMaskIntoConstraints = false
         collapse.addAction(UIAction { [weak self] _ in
             self?.candidateExpanded = false
@@ -906,7 +906,8 @@ final class KeyboardViewController: UIInputViewController {
             button.titleLabel?.font = .systemFont(ofSize: 16)
             button.setTitleColor(.label, for: .normal)
             button.backgroundColor = expandFilterConsumed == consumed
-                ? UIColor.systemGray4 : .clear
+                ? UIColor.systemGray4
+                : UIColor(white: 0, alpha: 0.01)
             button.titleLabel?.adjustsFontSizeToFitWidth = true
             button.frame = CGRect(
                 x: 0, y: CGFloat(itemIndex) * sidebarItemHeight,
@@ -996,6 +997,16 @@ final class KeyboardViewController: UIInputViewController {
                 currentRow = row
             }
             let button = candidateButton(title: candidate.text)
+            // Whole cell must be a real touch surface, not just
+            // the glyphs: 1% fill over the full cell plus a
+            // 10%-opacity border.
+            button.backgroundColor = UIColor(white: 0, alpha: 0.01)
+            button.layer.borderWidth = 0.5
+            button.layer.borderColor = UIColor {
+                $0.userInterfaceStyle == .dark
+                    ? UIColor(white: 1, alpha: 0.10)
+                    : UIColor(white: 0, alpha: 0.10)
+            }.cgColor
             button.contentEdgeInsets = UIEdgeInsets(
                 top: 11, left: 2, bottom: 11, right: 2)
             button.titleLabel?.font = font
@@ -1006,13 +1017,15 @@ final class KeyboardViewController: UIInputViewController {
             if offset == 0, !expandSingleOnly {
                 button.setTitleColor(UIColor.systemGreen, for: .normal)
             }
-            button.addAction(UIAction { [weak self] _ in
-                guard let self, self.expandDragDistance < 10,
-                      !button.didLongPressReset
+            // Same touch contract as the strip: tap a cell,
+            // select exactly that cell's candidate. No
+            // post-scroll guard swallowing the first tap.
+            button.onTap = { [weak self] in
+                guard let self, !button.didLongPressReset
                 else { return }
                 self.feedback()
                 self.selectCandidate(candidate)
-            }, for: .touchUpInside)
+            }
             button.widthAnchor.constraint(
                 equalToConstant: cellWidth).isActive = true
             button.heightAnchor.constraint(
@@ -3025,22 +3038,6 @@ extension KeyboardViewController: UIGestureRecognizerDelegate {
         let hit = view.hitTest(point, with: nil)
         return !(hit is KeyButton) && !(hit is DeleteKey)
             && !(hit is UIButton)
-    }
-}
-
-
-extension KeyboardViewController: UIScrollViewDelegate {
-    func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        if scrollView === expandScroll, scrollView.isDragging {
-            expandDragDistance = 20
-        }
-    }
-    func scrollViewDidEndDragging(
-        _ scrollView: UIScrollView, willDecelerate decelerate: Bool
-    ) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-            [weak self] in self?.expandDragDistance = 0
-        }
     }
 }
 
