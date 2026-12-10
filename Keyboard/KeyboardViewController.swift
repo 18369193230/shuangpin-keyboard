@@ -1530,7 +1530,7 @@ final class KeyboardViewController: UIInputViewController {
             self.feedback()
             self.commitBuffer()
             if option.count == 1, option.first!.isLetter {
-                self.textDocumentProxy.insertText(option)
+                self.textDocumentProxy.insertText(self.autoSpaced(option))
             } else {
                 self.insertPairedSymbol(option)
             }
@@ -1552,9 +1552,18 @@ final class KeyboardViewController: UIInputViewController {
                     self.buffer.removeLast()
                     self.refreshCandidates()
                 }
-            } else if (self.textDocumentProxy.documentContextBeforeInput ?? "")
-                .lowercased().hasSuffix(letter.lowercased()) {
-                self.textDocumentProxy.deleteBackward()
+            } else {
+                let before = (self.textDocumentProxy
+                    .documentContextBeforeInput ?? "").lowercased()
+                if before.hasSuffix(letter.lowercased()) {
+                    self.textDocumentProxy.deleteBackward()
+                    // The letter brought an auto space: undo both.
+                    if self.lastLetterAutoSpaced,
+                       before.hasSuffix(" " + letter.lowercased()) {
+                        self.textDocumentProxy.deleteBackward()
+                    }
+                    self.lastLetterAutoSpaced = false
+                }
             }
         }
         attachCursorDrag(to: key)
@@ -1563,7 +1572,13 @@ final class KeyboardViewController: UIInputViewController {
                 guard let self else { return }
                 self.feedback()
                 self.commitBuffer()
-                self.insertPairedSymbol(alternate)
+                if alternate.count == 1, let digit = alternate.first,
+                   digit.isASCII, digit.isNumber {
+                    self.textDocumentProxy.insertText(
+                        self.autoSpaced(alternate))
+                } else {
+                    self.insertPairedSymbol(alternate)
+                }
             }
         }
         return key
@@ -2284,7 +2299,9 @@ final class KeyboardViewController: UIInputViewController {
             }
             let text = (shiftOn || capsLock || autoCap)
                 ? letter : letter.lowercased()
-            textDocumentProxy.insertText(text)
+            let spaced = autoSpaced(text)
+            lastLetterAutoSpaced = spaced != text
+            textDocumentProxy.insertText(spaced)
             if shiftOn && !capsLock {
                 shiftOn = false
                 shiftButton?.setTitle("⇧")
@@ -2312,7 +2329,7 @@ final class KeyboardViewController: UIInputViewController {
     /// candidate-bar calculation.
     private func appendCalc(_ text: String) {
         commitBuffer(clearCalc: false)
-        textDocumentProxy.insertText(text)
+        textDocumentProxy.insertText(autoSpaced(text))
         calcBuffer += text
         // Pure digit entry with no calculation result and no strip
         // currently shown needs no top-bar rebuild per key.
@@ -2492,7 +2509,7 @@ final class KeyboardViewController: UIInputViewController {
 
     /// Commit the buffer as displayed full pinyin, replacing marked text.
     private func insertRawLetters() {
-        textDocumentProxy.insertText(buffer)
+        textDocumentProxy.insertText(autoSpaced(buffer))
         markedTextActive = false
         buffer = ""
         resetComposingPicks()
@@ -2501,7 +2518,8 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func insertRawBuffer() {
-        textDocumentProxy.insertText(PinyinDisplay.fullPinyin(for: buffer))
+        textDocumentProxy.insertText(
+            autoSpaced(PinyinDisplay.fullPinyin(for: buffer)))
         markedTextActive = false
         buffer = ""
         resetComposingPicks()
@@ -2515,7 +2533,8 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func selectCandidate(_ candidate: Candidate) {
-        textDocumentProxy.insertText(candidate.text)
+        textDocumentProxy.insertText(
+            autoSpaced(Self.spacedBoundaries(candidate.text)))
         markedTextActive = false
         // A mixed pick (很nice) is remembered only as a personal phrase
         // for its code; it must not feed Chinese word, sentence or
@@ -2550,6 +2569,96 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
+    // MARK: - Auto spacing between Chinese and English / digits
+
+    /// Context tail (text before the cursor) ending with the auto
+    /// space inserted last, to recognise the user deleting it.
+    private var autoSpaceTail: String?
+    /// Context tail right after the user deleted an auto space. While
+    /// the text before the cursor is exactly this, no auto space is
+    /// added there again; typing on, deleting more or moving the
+    /// cursor changes the context and ends it.
+    private var autoSpaceSuppressedTail: String?
+    /// The last English-mode letter came with an auto space.
+    private var lastLetterAutoSpaced = false
+
+    private static func isHan(_ character: Character) -> Bool {
+        guard let value = character.unicodeScalars.first?.value
+        else { return false }
+        return (0x4E00...0x9FFF).contains(value)
+            || (0x3400...0x4DBF).contains(value)
+            || (0xF900...0xFAFF).contains(value)
+            || (0x20000...0x3134F).contains(value)
+    }
+
+    private static func isLatinOrDigit(_ character: Character) -> Bool {
+        character.isASCII && (character.isLetter || character.isNumber)
+    }
+
+    /// Chinese next to an ASCII letter or digit, either order.
+    /// Whitespace, punctuation and everything else never qualify.
+    private static func needsAutoSpace(_ left: Character,
+                                       _ right: Character) -> Bool {
+        (isHan(left) && isLatinOrDigit(right))
+            || (isLatinOrDigit(left) && isHan(right))
+    }
+
+    /// 很nice -> 很 nice: spaces at the boundaries inside a candidate.
+    private static func spacedBoundaries(_ text: String) -> String {
+        var result = ""
+        var previous: Character?
+        for character in text {
+            if let previous, needsAutoSpace(previous, character) {
+                result.append(" ")
+            }
+            result.append(character)
+            previous = character
+        }
+        return result
+    }
+
+    private static func contextTail(_ text: String) -> String {
+        String(text.suffix(24))
+    }
+
+    /// Text before the cursor without our own composing (marked)
+    /// text, which some hosts include in the context.
+    private func committedContextBefore() -> String {
+        var before = textDocumentProxy.documentContextBeforeInput ?? ""
+        if markedTextActive, let marked = lastMarkedDisplay,
+           !marked.isEmpty, before.hasSuffix(marked) {
+            before.removeLast(marked.count)
+        }
+        return before
+    }
+
+    /// The text to insert at the cursor: with a leading space when
+    /// its first character and the one before the cursor form a
+    /// Chinese / English-digit boundary, unless the user deleted the
+    /// auto space at exactly this spot. Nothing at the start of the
+    /// text or next to whitespace / punctuation.
+    private func autoSpaced(_ text: String) -> String {
+        guard let first = text.first else { return text }
+        let before = committedContextBefore()
+        guard let previous = before.last,
+              Self.needsAutoSpace(previous, first) else { return text }
+        if Self.contextTail(before) == autoSpaceSuppressedTail {
+            return text
+        }
+        autoSpaceSuppressedTail = nil
+        autoSpaceTail = Self.contextTail(before + " ")
+        return " " + text
+    }
+
+    /// Backspace is about to delete the auto space inserted last:
+    /// remember the spot so it is not re-added there.
+    private func noteAutoSpaceDeletion(_ before: String) {
+        guard before.last == " ", let tail = autoSpaceTail,
+              Self.contextTail(before) == tail else { return }
+        autoSpaceTail = nil
+        autoSpaceSuppressedTail = Self.contextTail(String(before.dropLast()))
+    }
+
     private static func isMixedChineseEnglish(_ text: String) -> Bool {
         text.contains { $0.isASCII && $0.isLetter }
             && text.unicodeScalars.contains {
@@ -2561,7 +2670,7 @@ final class KeyboardViewController: UIInputViewController {
     private func selectAssoc(_ title: String) {
         Engine.shared.learnBigram(previous: lastCommittedWord, next: title)
         lastCommittedWord = title
-        textDocumentProxy.insertText(title)
+        textDocumentProxy.insertText(autoSpaced(title))
         showLocalAssociations()
         scheduleLLMPrediction()
     }
@@ -2700,6 +2809,7 @@ final class KeyboardViewController: UIInputViewController {
         clearLLMSuggestions()
         if let before = textDocumentProxy.documentContextBeforeInput,
            let last = before.last {
+            noteAutoSpaceDeletion(before)
             textDocumentProxy.deleteBackward()
             deleteRestoreStack.append(.text(String(last)))
             return String(last)
