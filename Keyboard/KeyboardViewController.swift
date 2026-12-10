@@ -5,6 +5,12 @@ import UIKit
 /// UIButtons + gesture recognizers on every keystroke.
 private final class CandidateButton: UIButton {
     var onTap: (() -> Void)?
+    /// Word whose personal frequency a long press resets. Nil for
+    /// punctuation/calc/paste buttons sharing the strip.
+    var resetWord: String?
+    /// Set when long-press reset fired, so the expanded grid's
+    /// touchUpInside action does not also select the word on release.
+    var didLongPressReset = false
     /// Set when a strip drag ends so the touch-up that ends the
     /// drag does not also select the candidate under the finger.
     static var suppressTapUntil: Date?
@@ -36,6 +42,7 @@ private final class CandidateButton: UIButton {
         // buttons select via .touchUpInside actions, which never
         // fire if the override swallows the touch sequence.
         super.touchesBegan(touches, with: event)
+        didLongPressReset = false
         touchStart = touches.first?.location(in: nil)
         touchStartAt = Date()
         touchStartTimestamp = touches.first?.timestamp
@@ -186,6 +193,8 @@ final class KeyboardViewController: UIInputViewController {
     private var expandSingleOnly = false
     private var expandFilterConsumed = 0  // 0 = all
     private var expandSignature = ""
+    private var resetPopupButton: UIButton?
+    private var resetPopupWord: String?
     private var pendingTouchDownCount = 0
     private var candidateRefreshScheduled = false
     private var heightConstraint: NSLayoutConstraint?
@@ -352,6 +361,7 @@ final class KeyboardViewController: UIInputViewController {
         sentenceTask?.cancel()
         Engine.shared.flushLearning()
         pendingPaste = nil
+        dismissResetPopup()
         super.viewWillDisappear(animated)
         clipboardTimer?.invalidate()
         clipboardTimer = nil
@@ -997,7 +1007,8 @@ final class KeyboardViewController: UIInputViewController {
                 button.setTitleColor(UIColor.systemGreen, for: .normal)
             }
             button.addAction(UIAction { [weak self] _ in
-                guard let self, self.expandDragDistance < 10
+                guard let self, self.expandDragDistance < 10,
+                      !button.didLongPressReset
                 else { return }
                 self.feedback()
                 self.selectCandidate(candidate)
@@ -1089,7 +1100,8 @@ final class KeyboardViewController: UIInputViewController {
         lastPasteboardCount = count
         guard hasFullAccess,
               let text = UIPasteboard.general.string,
-              !text.isEmpty else { return }
+              !text.isEmpty,
+              !LLMConfig.isExportedConfig(text) else { return }
         pendingPaste = text
         refreshTopBar()
     }
@@ -1221,6 +1233,7 @@ final class KeyboardViewController: UIInputViewController {
             let candidate = candidates[index]
             styleStripButton(button, title: candidate.text,
                              green: index == 0, semibold: index == 0)
+            button.resetWord = candidate.text
             button.tag = index
             // Capture the candidate value, not button.tag: a
             // deferred refresh between touch-down and up reassigns
@@ -1288,6 +1301,7 @@ final class KeyboardViewController: UIInputViewController {
         var x: CGFloat = 0
         for (index, button) in stripButtons.enumerated() {
             if index < count {
+                button.resetWord = nil
                 configure(button, index)
                 if button.isHidden { button.isHidden = false }
                 // Intrinsic-width measurement for up to 20 buttons on
@@ -1401,6 +1415,7 @@ final class KeyboardViewController: UIInputViewController {
         // the pan takes over; a stationary hold still resets.
         longPress.delaysTouchesBegan = false
         longPress.allowableMovement = 10
+        longPress.minimumPressDuration = 1.0
         button.addGestureRecognizer(longPress)
         button.titleLabel?.font = Self.stripFont
         button.setTitleColor(.label, for: .normal)
@@ -1419,6 +1434,7 @@ final class KeyboardViewController: UIInputViewController {
     private func candidateButton(title: String) -> CandidateButton {
         let button = makeCandidateButton()
         styleStripButton(button, title: title, green: false, semibold: false)
+        button.resetWord = title
         return button
     }
 
@@ -2305,7 +2321,7 @@ final class KeyboardViewController: UIInputViewController {
             // A fresh composition must not inherit picks from an
             // abandoned one (partial pick, then the rest deleted).
             if buffer.isEmpty { resetComposingPicks() }
-            if buffer.count < 24 {
+            if buffer.count < 36 {
                 buffer += letter.lowercased()
                 scheduleCandidateRefresh()
             }
@@ -2444,6 +2460,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func refreshCandidates() {
+        dismissResetPopup()
         candidateRefreshScheduled = false
         candidates = Engine.shared.candidates(for: buffer)
         updateComposingPreview()
@@ -3029,12 +3046,67 @@ extension KeyboardViewController: UIScrollViewDelegate {
 
 
 extension KeyboardViewController {
+    /// Long press (1s) only reveals a "重置词频" button above the
+    /// candidate; the reset itself happens when that button is tapped.
     @objc func candidateLongPressed(_ gesture: UILongPressGestureRecognizer) {
         guard gesture.state == .began,
-              let button = gesture.view as? UIButton,
-              let title = button.title(for: .normal) else { return }
-        Engine.shared.resetFrequency(title)
+              let button = gesture.view as? CandidateButton,
+              let word = button.resetWord else { return }
+        button.didLongPressReset = true
         feedback(scale: 1.5)
+        showResetPopup(for: word, above: button)
+    }
+
+    private func showResetPopup(for word: String, above candidate: UIButton) {
+        dismissResetPopup()
+        resetPopupWord = word
+        let popup = UIButton(type: .system)
+        popup.setTitle("重置词频", for: .normal)
+        popup.setTitleColor(.white, for: .normal)
+        popup.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
+        popup.backgroundColor = UIColor.black.withAlphaComponent(0.82)
+        popup.layer.cornerRadius = 15
+        popup.layer.shadowColor = UIColor.black.cgColor
+        popup.layer.shadowOpacity = 0.25
+        popup.layer.shadowRadius = 6
+        popup.layer.shadowOffset = CGSize(width: 0, height: 2)
+        popup.addAction(UIAction { [weak self] _ in
+            self?.confirmResetPopup()
+        }, for: .touchUpInside)
+        let candidateFrame = candidate.convert(candidate.bounds, to: view)
+        let width: CGFloat = 96
+        let height: CGFloat = 30
+        let x = min(max(candidateFrame.midX - width / 2, 4),
+                    max(view.bounds.width - width - 4, 4))
+        // Strip candidates sit at the keyboard's top edge, so there is
+        // no room above them: overlap the top of the candidate bar.
+        // Expanded-grid candidates get the button truly above them.
+        let y = candidateFrame.minY >= height + 8
+            ? candidateFrame.minY - height - 4 : 6
+        popup.frame = CGRect(x: x, y: y, width: width, height: height)
+        view.addSubview(popup)
+        view.bringSubviewToFront(popup)
+        resetPopupButton = popup
+    }
+
+    private func confirmResetPopup() {
+        guard let word = resetPopupWord else {
+            dismissResetPopup()
+            return
+        }
+        dismissResetPopup()
+        Engine.shared.resetFrequency(word)
+        feedback(scale: 1.5)
+        flash("已重置「\(word)」词频")
+        // Force the expanded grid to rebuild even if its signature
+        // (count + first word) happens to stay the same.
+        expandSignature = ""
         refreshCandidates()
+    }
+
+    private func dismissResetPopup() {
+        resetPopupButton?.removeFromSuperview()
+        resetPopupButton = nil
+        resetPopupWord = nil
     }
 }
