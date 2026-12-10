@@ -8,6 +8,13 @@ struct LLMConfig {
     var baseURL = ""
     var apiKey = ""
     var model = ""
+    /// User-editable prompts (empty = built-in default). Edited in the
+    /// host app, carried to the keyboard with the rest of the config
+    /// (App Group, or clipboard import when the group does not meet),
+    /// so prompt tuning never needs an app update.
+    var associationPrompt = ""
+    var correctionPrompt = ""
+    var sentencePrompt = ""
 
     var isReady: Bool {
         enabled
@@ -49,7 +56,10 @@ struct LLMConfig {
     func exportJSON() -> String {
         let object: [String: Any] = [
             "shuangpin_llm_config": 1, "enabled": enabled,
-            "baseURL": baseURL, "apiKey": apiKey, "model": model]
+            "baseURL": baseURL, "apiKey": apiKey, "model": model,
+            "associationPrompt": associationPrompt,
+            "correctionPrompt": correctionPrompt,
+            "sentencePrompt": sentencePrompt]
         guard let data = try? JSONSerialization.data(withJSONObject: object),
               let text = String(data: data, encoding: .utf8) else { return "" }
         return text
@@ -76,6 +86,9 @@ struct LLMConfig {
         config.baseURL = object["baseURL"] as? String ?? ""
         config.apiKey = object["apiKey"] as? String ?? ""
         config.model = object["model"] as? String ?? ""
+        config.associationPrompt = object["associationPrompt"] as? String ?? ""
+        config.correctionPrompt = object["correctionPrompt"] as? String ?? ""
+        config.sentencePrompt = object["sentencePrompt"] as? String ?? ""
         guard !config.baseURL.isEmpty, !config.model.isEmpty else { return false }
         config.save()
         return true
@@ -87,7 +100,13 @@ struct LLMConfig {
                 enabled: defaults.bool(forKey: "llm_enabled"),
                 baseURL: defaults.string(forKey: "llm_base_url") ?? "",
                 apiKey: defaults.string(forKey: "llm_api_key") ?? "",
-                model: defaults.string(forKey: "llm_model") ?? "")
+                model: defaults.string(forKey: "llm_model") ?? "",
+                associationPrompt: defaults.string(
+                    forKey: "llm_prompt_association") ?? "",
+                correctionPrompt: defaults.string(
+                    forKey: "llm_prompt_correction") ?? "",
+                sentencePrompt: defaults.string(
+                    forKey: "llm_prompt_sentence") ?? "")
         }
         let fromShared = read(shared)
         if !fromShared.baseURL.isEmpty || !fromShared.model.isEmpty {
@@ -104,6 +123,9 @@ struct LLMConfig {
             defaults.set(baseURL, forKey: "llm_base_url")
             defaults.set(apiKey, forKey: "llm_api_key")
             defaults.set(model, forKey: "llm_model")
+            defaults.set(associationPrompt, forKey: "llm_prompt_association")
+            defaults.set(correctionPrompt, forKey: "llm_prompt_correction")
+            defaults.set(sentencePrompt, forKey: "llm_prompt_sentence")
         }
     }
 }
@@ -131,7 +153,7 @@ enum LLMClient {
     // collocate with the ending and match the tone (而已/罢了).
     // Examples teach ending-collocation, tone-matching and
     // sentence-closing; keep them short, prompt length is latency.
-    static let systemPrompt = """
+    static let defaultAssociationPrompt = """
     输入法联想引擎：续写上文光标处紧接着的下一个词或短语，像真人打字一样自然，必须贴合上文话题、语气和结尾搭配；上文已成句时给收尾词，不要硬接无关的通用词；上文以句号结尾时给下一句的开头；上文是歌词、诗句、名言或固定搭配时，优先按原文往下接。只输出 JSON 字符串数组，最多5个，每项1-8字，按可能性排序，不重复上文结尾已有的词，无标点，不解释。无法预测输出 []。
     例：上文「折腾半天也就这样」→["而已","罢了","没什么意思"]
     例：上文「我明天上午去」→["公司","医院","机场","学校"]
@@ -191,7 +213,7 @@ enum LLMClient {
             var body: [String: Any] = [
                 "model": config.model.trimmingCharacters(in: .whitespaces),
                 "messages": [
-                    ["role": "system", "content": systemPrompt],
+                    ["role": "system", "content": associationPrompt(config)],
                     ["role": "user", "content": "上文「\(context)」"]
                 ],
                 "temperature": 0.3,
@@ -234,7 +256,9 @@ enum LLMClient {
         while base.hasSuffix("/") { base.removeLast() }
         let endpoint = base.hasSuffix("/chat/completions")
             ? base : base + "/chat/completions"
-        guard let url = URL(string: endpoint) else { throw LLMError.badURL }
+        guard let url = URL(string: endpoint),
+              url.scheme == "https" || url.scheme == "http"
+        else { throw LLMError.badURL }
         var request = URLRequest(url: url, timeoutInterval: 15)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -245,10 +269,14 @@ enum LLMClient {
         var body: [String: Any] = [
             "model": config.model.trimmingCharacters(in: .whitespaces),
             "messages": [
-                ["role": "system", "content": "你是输入法纠错引擎。只修正错别字、同音字错误和明显标点错误，不改写、不润色、不增删内容，保持原意和语气。只输出修正后的全文，不要解释。"],
+                ["role": "system", "content": prompt(
+                    custom: config.correctionPrompt,
+                    fallback: defaultCorrectionPrompt,
+                    guardrail: "硬性限定：只输出修正后的全文，不要解释，不要增删内容。")],
                 ["role": "user", "content": text]
             ],
             "temperature": 0.1,
+            "max_tokens": 800,
             "stream": false
         ]
         if url.host?.contains("kado.so") == true {
@@ -262,11 +290,25 @@ enum LLMClient {
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choices = object["choices"] as? [[String: Any]],
               let message = choices.first?["message"] as? [String: Any],
-              let content = message["content"] as? String,
-              !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+              let content = message["content"] as? String else {
             throw LLMError.empty
         }
-        return content.trimmingCharacters(in: .whitespacesAndNewlines)
+        var corrected = content.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        for prefix in ["修正后：", "修正后:", "纠正后：", "纠正后:"]
+        where corrected.hasPrefix(prefix) {
+            corrected = String(corrected.dropFirst(prefix.count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        // Rewrite-amplitude guard: a correction roughly keeps length.
+        // Anything far off is a rewrite/explanation, not a correction.
+        let originalCount = text.count
+        let correctedCount = corrected.count
+        guard correctedCount > 0,
+              correctedCount <= Int(Double(originalCount) * 1.3) + 10,
+              correctedCount >= Int(Double(originalCount) * 0.7) - 10
+        else { throw LLMError.empty }
+        return corrected
     }
 
     /// Most likely sentence for a full-pinyin string, used when the
@@ -277,7 +319,9 @@ enum LLMClient {
         while base.hasSuffix("/") { base.removeLast() }
         let endpoint = base.hasSuffix("/chat/completions")
             ? base : base + "/chat/completions"
-        guard let url = URL(string: endpoint) else { throw LLMError.badURL }
+        guard let url = URL(string: endpoint),
+              url.scheme == "https" || url.scheme == "http"
+        else { throw LLMError.badURL }
         var request = URLRequest(url: url, timeoutInterval: 10)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -288,7 +332,10 @@ enum LLMClient {
         var body: [String: Any] = [
             "model": config.model.trimmingCharacters(in: .whitespaces),
             "messages": [
-                ["role": "system", "content": "你是输入法整句引擎。根据拼音给出最可能的一句中文，优先常用语、成语、诗句。只输出这句中文，不要标点，不要解释。"],
+                ["role": "system", "content": prompt(
+                    custom: config.sentencePrompt,
+                    fallback: defaultSentencePrompt,
+                    guardrail: "硬性限定：只输出这句中文，不要标点，不要解释。")],
                 ["role": "user", "content": pinyin]
             ],
             "temperature": 0.1,
@@ -309,7 +356,19 @@ enum LLMClient {
               let content = message["content"] as? String else {
             throw LLMError.empty
         }
-        return content.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sentence = content.trimmingCharacters(
+            in: CharacterSet.whitespacesAndNewlines
+                .union(CharacterSet(charactersIn: "\"'“”‘’《》")))
+        // Length guard: one character per syllable, give or take.
+        // Explanations and runaway output never reach the candidate bar.
+        let syllables = max(pinyin.count / 2, 1)
+        guard !sentence.isEmpty,
+              sentence.count <= syllables + 2,
+              sentence.count >= max(syllables - 2, 1),
+              !sentence.contains("\n"),
+              !sentence.contains("："), !sentence.contains(":")
+        else { throw LLMError.empty }
+        return sentence
     }
 
     /// Streaming prediction: each word is handed over as soon as its
@@ -336,7 +395,7 @@ enum LLMClient {
         var body: [String: Any] = [
             "model": config.model.trimmingCharacters(in: .whitespaces),
             "messages": [
-                ["role": "system", "content": systemPrompt],
+                ["role": "system", "content": associationPrompt(config)],
                 ["role": "user", "content": "上文「\(context)」"]
             ],
             "temperature": 0.3,
