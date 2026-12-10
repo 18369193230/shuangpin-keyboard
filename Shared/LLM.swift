@@ -55,6 +55,16 @@ struct LLMConfig {
         return text
     }
 
+    /// True for our own exported config JSON. It contains the API key,
+    /// so clipboard history and paste candidates must never retain it.
+    static func isExportedConfig(_ text: String) -> Bool {
+        guard text.contains("shuangpin_llm_config"),
+              let data = text.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data)
+                as? [String: Any] else { return false }
+        return object["shuangpin_llm_config"] != nil
+    }
+
     @discardableResult
     static func importJSON(_ text: String) -> Bool {
         guard let data = text.data(using: .utf8),
