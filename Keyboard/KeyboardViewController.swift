@@ -274,13 +274,13 @@ final class KeyboardViewController: UIInputViewController {
         let wallpaper = WallpaperStore.hasWallpaper
         return UIColor { $0.userInterfaceStyle == .dark
             ? UIColor(white: 1, alpha: wallpaper ? 0.16 : 0.10)
-            : UIColor(white: 1, alpha: wallpaper ? 0.72 : 0.96) }
+            : UIColor(white: 1, alpha: wallpaper ? 0.45 : 0.96) }
     }
     private var functionKeyColor: UIColor {
         let wallpaper = WallpaperStore.hasWallpaper
         return UIColor { $0.userInterfaceStyle == .dark
             ? UIColor(white: 1, alpha: wallpaper ? 0.14 : 0.09)
-            : UIColor(white: 0.72, alpha: wallpaper ? 0.55 : 0.85) }
+            : UIColor(white: 0.72, alpha: wallpaper ? 0.35 : 0.85) }
     }
 
     private func applyWallpaper() {
@@ -552,7 +552,7 @@ final class KeyboardViewController: UIInputViewController {
         // the 20pt candidate text (which starts ~11pt below the top).
         // Never takes touches; hidden when nothing is composing.
         previewLabel.font = .systemFont(ofSize: 13, weight: .medium)
-        previewLabel.textColor = .systemGreen
+        previewLabel.textColor = KeyboardColors.pinyin
         previewLabel.lineBreakMode = .byTruncatingHead
         previewLabel.isUserInteractionEnabled = false
         previewLabel.isHidden = true
@@ -2282,6 +2282,9 @@ final class KeyboardViewController: UIInputViewController {
         }
         panelView.onWallpaperChanged = { [weak self] in
             self?.applyWallpaper()
+        }
+        panelView.onColorsChanged = { [weak self] in
+            self?.previewLabel.textColor = KeyboardColors.pinyin
         }
         return panelView
     }
