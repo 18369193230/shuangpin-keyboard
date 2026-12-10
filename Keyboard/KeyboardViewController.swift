@@ -2495,6 +2495,16 @@ final class KeyboardViewController: UIInputViewController {
             }
         } else {
             let display = PinyinDisplay.fullPinyin(for: buffer)
+            if !markedTextActive {
+                // Last chance to read the text before the cursor
+                // without marked text in it: auto spacing at commit
+                // time uses this snapshot instead of asking the host
+                // for its context while it holds our marked text
+                // (some hosts then commit the marked text as real
+                // text, leaving the raw pinyin in the document).
+                composeContextBefore = Self.contextTail(
+                    textDocumentProxy.documentContextBeforeInput ?? "")
+            }
             // setMarkedText is IPC to the host app; skip repeats.
             if !markedTextActive || display != lastMarkedDisplay {
                 textDocumentProxy.setMarkedText(
@@ -2621,15 +2631,18 @@ final class KeyboardViewController: UIInputViewController {
         String(text.suffix(24))
     }
 
-    /// Text before the cursor without our own composing (marked)
-    /// text, which some hosts include in the context.
-    private func committedContextBefore() -> String {
-        var before = textDocumentProxy.documentContextBeforeInput ?? ""
-        if markedTextActive, let marked = lastMarkedDisplay,
-           !marked.isEmpty, before.hasSuffix(marked) {
-            before.removeLast(marked.count)
-        }
-        return before
+    /// Text before the cursor taken just before the current marked
+    /// text was first shown (see updateMarkedText).
+    private var composeContextBefore: String?
+
+    /// Text before the cursor, excluding our own marked text. While
+    /// marked text is showing the host is NOT asked for its context
+    /// (some hosts commit the marked text when queried, which left
+    /// the raw pinyin in the document): the snapshot taken before it
+    /// appeared is used, or nil (no auto space) if there is none.
+    private func committedContextBefore() -> String? {
+        if markedTextActive { return composeContextBefore }
+        return textDocumentProxy.documentContextBeforeInput ?? ""
     }
 
     /// The text to insert at the cursor: with a leading space when
@@ -2639,8 +2652,8 @@ final class KeyboardViewController: UIInputViewController {
     /// text or next to whitespace / punctuation.
     private func autoSpaced(_ text: String) -> String {
         guard let first = text.first else { return text }
-        let before = committedContextBefore()
-        guard let previous = before.last,
+        guard let before = committedContextBefore(),
+              let previous = before.last,
               Self.needsAutoSpace(previous, first) else { return text }
         if Self.contextTail(before) == autoSpaceSuppressedTail {
             return text
