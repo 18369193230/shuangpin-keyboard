@@ -161,6 +161,25 @@ enum LLMClient {
     例：上文「你这话说的」→["太见外了","我可不爱听","什么意思"]
     """
 
+    static let defaultCorrectionPrompt =
+        "你是输入法纠错引擎。只修正错别字、同音字错误和明显标点错误，不改写、不润色、不增删内容，保持原意和语气。只输出修正后的全文，不要解释。"
+    static let defaultSentencePrompt =
+        "你是输入法整句引擎。根据拼音给出最可能的一句中文，优先常用语、成语、诗句。只输出这句中文，不要标点，不要解释。"
+
+    /// Editable prompt (or default) + non-editable output guardrail.
+    private static func prompt(custom: String, fallback: String,
+                               guardrail: String) -> String {
+        let trimmed = custom.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        return (trimmed.isEmpty ? fallback : trimmed) + "\n" + guardrail
+    }
+
+    private static func associationPrompt(_ config: LLMConfig) -> String {
+        prompt(custom: config.associationPrompt,
+               fallback: defaultAssociationPrompt,
+               guardrail: "硬性限定：只输出 JSON 字符串数组，最多5个，每项1-8字，无标点，不解释。")
+    }
+
     /// Fetch the model list from an OpenAI-compatible /models endpoint.
     static func fetchModels(config: LLMConfig) async throws -> [String] {
         var base = config.baseURL.trimmingCharacters(in: .whitespaces)
