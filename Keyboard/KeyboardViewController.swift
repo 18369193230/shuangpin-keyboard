@@ -1059,6 +1059,14 @@ final class KeyboardViewController: UIInputViewController {
                 currentRow = row
             }
             let button = candidateButton(title: candidate.text)
+            // 10%-opacity cell border: visible tap target for
+            // every candidate in the grid.
+            button.layer.borderWidth = 0.5
+            button.layer.borderColor = UIColor {
+                $0.userInterfaceStyle == .dark
+                    ? UIColor(white: 1, alpha: 0.10)
+                    : UIColor(white: 0, alpha: 0.10)
+            }.cgColor
             button.contentEdgeInsets = UIEdgeInsets(
                 top: 11, left: 2, bottom: 11, right: 2)
             button.titleLabel?.font = font
