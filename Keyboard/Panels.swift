@@ -893,6 +893,7 @@ final class SettingsPanelView: UIView {
     var onLeavesChanged: ((Bool) -> Void)?
     var onLeavesStyleChanged: ((FallingLeavesStyle) -> Void)?
     var onWallpaperChanged: (() -> Void)?
+    var onColorsChanged: (() -> Void)?
 
     private let slider = UISlider()
     private let valueLabel = UILabel()
@@ -1102,10 +1103,70 @@ final class SettingsPanelView: UIView {
             self?.onWallpaperChanged?()
         }, for: .valueChanged)
 
+        // Color wheel rows: pinyin preview color, key symbol color.
+        let colorTitle = UILabel()
+        colorTitle.text = "颜色"
+        colorTitle.font = .systemFont(ofSize: 15, weight: .semibold)
+        let wheel = ColorWheelView()
+        wheel.translatesAutoresizingMaskIntoConstraints = false
+        wheel.heightAnchor.constraint(equalToConstant: 190).isActive = true
+        wheel.isHidden = true
+        var colorTarget: ((UIColor) -> Void)?
+        wheel.onPick = { [weak self] color in
+            colorTarget?(color)
+            self?.onColorsChanged?()
+        }
+        func colorRow(
+            _ title: String, current: @escaping () -> UIColor,
+            apply: @escaping (UIColor) -> Void
+        ) -> UIStackView {
+            let label = UILabel()
+            label.text = title
+            label.font = .systemFont(ofSize: 14)
+            let swatch = UIButton(type: .custom)
+            swatch.backgroundColor = current()
+            swatch.layer.cornerRadius = 12
+            swatch.layer.borderWidth = 0.5
+            swatch.layer.borderColor =
+                UIColor.separator.cgColor
+            swatch.widthAnchor.constraint(
+                equalToConstant: 44).isActive = true
+            swatch.heightAnchor.constraint(
+                equalToConstant: 24).isActive = true
+            swatch.addAction(UIAction { _ in
+                colorTarget = { color in
+                    apply(color)
+                    swatch.backgroundColor = color
+                }
+                wheel.isHidden.toggle()
+            }, for: .touchUpInside)
+            let row = UIStackView(arrangedSubviews: [label, swatch])
+            row.axis = .horizontal
+            row.alignment = .center
+            row.spacing = 10
+            return row
+        }
+        let pinyinColorRow = colorRow(
+            "拼音颜色", current: { KeyboardColors.pinyin },
+            apply: { KeyboardColors.pinyin = $0 })
+        let symbolColorRow = colorRow(
+            "符号颜色", current: { KeyboardColors.symbol },
+            apply: { KeyboardColors.symbol = $0 })
+        let colorReset = UIButton(type: .system)
+        colorReset.setTitle("恢复默认颜色", for: .normal)
+        colorReset.titleLabel?.font = .systemFont(ofSize: 14)
+        colorReset.contentHorizontalAlignment = .left
+        colorReset.addAction(UIAction { [weak self] _ in
+            KeyboardColors.reset()
+            self?.onColorsChanged?()
+        }, for: .touchUpInside)
+
         let stack = UIStackView(arrangedSubviews: [
             titleRow, slider, leavesRow, leavesStyleSegment,
             wallpaperRow, wallpaperImport, wallpaperRemove,
             wallpaperOpacityTitle, wallpaperOpacity,
+            colorTitle, pinyinColorRow, symbolColorRow, wheel,
+            colorReset,
             dictionaryRow, dictionaryStack,
             heightTitle, heightSlider, llmRow, importButton, bulkButton
         ])
@@ -1709,4 +1770,106 @@ extension ClipboardPanelView: UIGestureRecognizerDelegate {
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
     ) -> Bool { false }
+}
+
+// MARK: - Color wheel
+
+/// Hue/saturation disc with a brightness slider; drag on the disc
+/// to pick, continuous like a real color wheel.
+final class ColorWheelView: UIView {
+    var onPick: ((UIColor) -> Void)?
+    private let wheelView = UIImageView()
+    private let marker = UIView()
+    private let brightness = UISlider()
+    private var hue: CGFloat = 0.35
+    private var saturation: CGFloat = 0.8
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        wheelView.image = Self.wheelImage(size: 180)
+        wheelView.contentMode = .scaleAspectFit
+        wheelView.isUserInteractionEnabled = true
+        wheelView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(wheelView)
+        marker.layer.borderWidth = 2
+        marker.layer.borderColor = UIColor.white.cgColor
+        marker.layer.cornerRadius = 9
+        marker.isUserInteractionEnabled = false
+        addSubview(marker)
+        brightness.minimumValue = 0.15
+        brightness.maximumValue = 1
+        brightness.value = 1
+        brightness.translatesAutoresizingMaskIntoConstraints = false
+        brightness.addAction(UIAction { [weak self] _ in
+            self?.emit()
+        }, for: .valueChanged)
+        addSubview(brightness)
+        NSLayoutConstraint.activate([
+            wheelView.topAnchor.constraint(equalTo: topAnchor),
+            wheelView.centerXAnchor.constraint(equalTo: centerXAnchor),
+            wheelView.widthAnchor.constraint(equalToConstant: 150),
+            wheelView.heightAnchor.constraint(equalToConstant: 150),
+            brightness.topAnchor.constraint(
+                equalTo: wheelView.bottomAnchor, constant: 6),
+            brightness.leadingAnchor.constraint(equalTo: leadingAnchor),
+            brightness.trailingAnchor.constraint(
+                equalTo: trailingAnchor),
+        ])
+        let pan = UIPanGestureRecognizer(
+            target: self, action: #selector(handlePan(_:)))
+        wheelView.addGestureRecognizer(pan)
+        let tap = UITapGestureRecognizer(
+            target: self, action: #selector(handlePan(_:)))
+        wheelView.addGestureRecognizer(tap)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @objc private func handlePan(_ gesture: UIGestureRecognizer) {
+        let point = gesture.location(in: wheelView)
+        let center = CGPoint(x: wheelView.bounds.midX,
+                             y: wheelView.bounds.midY)
+        let dx = point.x - center.x
+        let dy = point.y - center.y
+        let radius = min(wheelView.bounds.width,
+                         wheelView.bounds.height) / 2
+        saturation = min(hypot(dx, dy) / radius, 1)
+        var angle = atan2(dy, dx) / (2 * .pi)
+        if angle < 0 { angle += 1 }
+        hue = angle
+        marker.frame = CGRect(
+            x: wheelView.frame.minX + point.x - 9,
+            y: wheelView.frame.minY + point.y - 9,
+            width: 18, height: 18)
+        emit()
+    }
+
+    private func emit() {
+        onPick?(UIColor(hue: hue, saturation: saturation,
+                        brightness: CGFloat(brightness.value),
+                        alpha: 1))
+    }
+
+    private static func wheelImage(size: Int) -> UIImage {
+        let renderer = UIGraphicsImageRenderer(
+            size: CGSize(width: size, height: size))
+        return renderer.image { _ in
+            let center = CGFloat(size) / 2
+            for y in 0..<size {
+                for x in 0..<size {
+                    let dx = CGFloat(x) - center
+                    let dy = CGFloat(y) - center
+                    let dist = hypot(dx, dy) / center
+                    guard dist <= 1 else { continue }
+                    var angle = atan2(dy, dx) / (2 * .pi)
+                    if angle < 0 { angle += 1 }
+                    UIColor(hue: angle, saturation: dist,
+                            brightness: 1, alpha: 1).setFill()
+                    UIRectFill(CGRect(x: x, y: y, width: 1, height: 1))
+                }
+            }
+        }
+    }
 }
