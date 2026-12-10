@@ -54,4 +54,4 @@
 
 - 背景图默认 90% 不透明、按键纯透明无玻璃折射；拼音/符号颜色色盘可调
 
-- 简拼 zh/ch/sh 可打全：`shsm`（sh+s+m）须出「说什么」；`zssm`、`nzgsm` 不回归。
+- 简拼 zh/ch/sh 可打全：`shsm`（sh+s+m）、`sshm`（s+sh+m）须出「说什么」；`zssm`、`nzgsm` 不回归。
