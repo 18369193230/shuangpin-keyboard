@@ -192,13 +192,23 @@ final class Engine {
         return versions?[id]
     }
 
-    /// Addon packs merge into the base DB, so they have no own .db file;
-    /// their recorded version alone counts as imported.
+    /// Addon packs merge into the base DB, so they have no own .db file.
+    /// A recorded addon version only counts while it was merged into
+    /// the CURRENT base id+version: replacing the base DB drops the
+    /// merged rows, so the addon must become pending again instead of
+    /// showing 已最新 forever. Older installs have no marker and will
+    /// re-merge once (upserts/deletes are idempotent), then record it.
     func importedVersion(_ dictionary: CloudDictionary) -> String? {
         if dictionary.isAddon {
             let versions = UserDefaults.standard
                 .dictionary(forKey: "dict_versions") as? [String: String]
-            return versions?[dictionary.id]
+            guard let version = versions?[dictionary.id],
+                  let baseID = activeDictionaryID,
+                  let baseVersion = versions?[baseID],
+                  versions[dictionary.id + "@base"]
+                    == baseID + "|" + baseVersion
+            else { return nil }
+            return version
         }
         return importedVersion(id: dictionary.id)
     }
@@ -293,28 +303,50 @@ final class Engine {
     }
 
     /// Download (or reuse) a dictionary, verify it, and make it active.
+    private var importInProgress = false
+
     func importDictionary(_ dictionary: CloudDictionary,
                           completion: @escaping (Result<Void, Error>) -> Void) {
+        // One import at a time: concurrent imports replace the same DB
+        // file and close each other's handles.
+        guard !importInProgress else {
+            DispatchQueue.main.async {
+                completion(.failure(EngineError.importBusy))
+            }
+            return
+        }
+        importInProgress = true
+        let completion: (Result<Void, Error>) -> Void = { [weak self] result in
+            self?.importInProgress = false
+            completion(result)
+        }
         if dictionary.isAddon {
             importAddon(dictionary, completion: completion)
             return
         }
-        if importedVersion(id: dictionary.id) == dictionary.version {
+        if importedVersion(id: dictionary.id) == dictionary.version,
+           Self.isValidDictionary(at: dictionaryURL(id: dictionary.id)) {
             let ok = openDictionary(id: dictionary.id)
             DispatchQueue.main.async {
                 completion(ok ? .success(()) : .failure(EngineError.badDictionary))
             }
             return
         }
+        // Same version but the file is corrupt: fall through to a full
+        // re-download (patch chain only from a valid local DB).
         // Incremental path: chain patches from the local version.
         if let local = importedVersion(id: dictionary.id),
+           Self.isValidDictionary(at: dictionaryURL(id: dictionary.id)),
            let patches = dictionary.patches, !patches.isEmpty {
             var chain: [DictionaryPatch] = []
             var cursor = local
-            while cursor != dictionary.version,
-                  let next = patches.first(where: { $0.from == cursor }) {
+            var visited: Set<String> = [cursor]
+            while cursor != dictionary.version, chain.count < 32,
+                  let next = patches.first(where: { $0.from == cursor }),
+                  !visited.contains(next.to) {
                 chain.append(next)
                 cursor = next.to
+                visited.insert(cursor)
             }
             if cursor == dictionary.version, !chain.isEmpty {
                 applyPatches(chain, dictionary: dictionary, completion: completion)
@@ -344,29 +376,24 @@ final class Engine {
                 finish(.failure(EngineError.badDictionary))
                 return
             }
+            let stagingURL = self.dictsURL
+                .appendingPathComponent("\(dictionary.id).staging.db")
             do {
                 try FileManager.default.createDirectory(
                     at: self.dictsURL, withIntermediateDirectories: true)
-                let destination = self.dictionaryURL(id: dictionary.id)
-                if FileManager.default.fileExists(atPath: destination.path) {
-                    try FileManager.default.removeItem(at: destination)
-                }
-                try FileManager.default.moveItem(at: tempURL, to: destination)
+                try? FileManager.default.removeItem(at: stagingURL)
+                try FileManager.default.copyItem(at: tempURL, to: stagingURL)
                 // Build indexes here on the background thread so the
                 // main-thread open finds them and returns immediately.
-                Self.ensureWordIndex(atPath: destination.path)
+                Self.ensureWordIndex(atPath: stagingURL.path)
             } catch {
                 finish(.failure(error))
                 return
             }
-            var versions = UserDefaults.standard
-                .dictionary(forKey: "dict_versions") as? [String: String] ?? [:]
-            versions[dictionary.id] = dictionary.version
-            UserDefaults.standard.set(versions, forKey: "dict_versions")
-            DispatchQueue.main.async {
-                let ok = self.openDictionary(id: dictionary.id)
-                completion(ok ? .success(()) : .failure(EngineError.badDictionary))
-            }
+            self.swapInDictionary(
+                stagingURL: stagingURL, id: dictionary.id,
+                recordVersions: [dictionary.id: dictionary.version],
+                completion: completion)
         }.resume()
     }
 
@@ -431,30 +458,15 @@ final class Engine {
                 finish(.failure(EngineError.badDictionary))
                 return
             }
-            DispatchQueue.main.async {
-                do {
-                    let destination = self.dictionaryURL(id: baseID)
-                    for stmt in self.stmtCache.values { sqlite3_finalize(stmt) }
-                    self.stmtCache.removeAll()
-                    self.candidateCache.removeAll()
-                    if let db = self.db { sqlite3_close(db) }
-                    self.db = nil
-                    if FileManager.default.fileExists(atPath: destination.path) {
-                        try FileManager.default.removeItem(at: destination)
-                    }
-                    try FileManager.default.moveItem(at: workURL, to: destination)
-                } catch {
-                    _ = self.openDictionary(id: baseID)
-                    finish(.failure(error))
-                    return
-                }
-                var versions = UserDefaults.standard
-                    .dictionary(forKey: "dict_versions") as? [String: String] ?? [:]
-                versions[dictionary.id] = dictionary.version
-                UserDefaults.standard.set(versions, forKey: "dict_versions")
-                let ok = self.openDictionary(id: baseID)
-                finish(ok ? .success(()) : .failure(EngineError.badDictionary))
-            }
+            let baseVersion = UserDefaults.standard
+                .dictionary(forKey: "dict_versions")
+                .flatMap { ($0 as? [String: String])?[baseID] } ?? ""
+            self.swapInDictionary(
+                stagingURL: workURL, id: baseID,
+                recordVersions: [
+                    dictionary.id: dictionary.version,
+                    dictionary.id + "@base": baseID + "|" + baseVersion],
+                completion: completion)
         }.resume()
     }
 
@@ -485,29 +497,11 @@ final class Engine {
                     finish(.failure(EngineError.badDictionary))
                     return
                 }
-                do {
-                    let destination = dictionaryURL(id: dictionary.id)
-                    for stmt in stmtCache.values { sqlite3_finalize(stmt) }
-                    stmtCache.removeAll()
-                    candidateCache.removeAll()
-                    if let db { sqlite3_close(db) }
-                    self.db = nil
-                    if FileManager.default.fileExists(atPath: destination.path) {
-                        try FileManager.default.removeItem(at: destination)
-                    }
-                    try FileManager.default.moveItem(at: workURL, to: destination)
-                } catch {
-                    finish(.failure(error))
-                    return
-                }
-                var versions = UserDefaults.standard
-                    .dictionary(forKey: "dict_versions") as? [String: String] ?? [:]
-                versions[dictionary.id] = dictionary.version
-                UserDefaults.standard.set(versions, forKey: "dict_versions")
-                DispatchQueue.main.async {
-                    let ok = self.openDictionary(id: dictionary.id)
-                    completion(ok ? .success(()) : .failure(EngineError.badDictionary))
-                }
+                Self.ensureWordIndex(atPath: workURL.path)
+                swapInDictionary(
+                    stagingURL: workURL, id: dictionary.id,
+                    recordVersions: [dictionary.id: dictionary.version],
+                    completion: completion)
                 return
             }
             let patch = chain[index]
@@ -544,34 +538,56 @@ final class Engine {
         guard sqlite3_open_v2(dbURL.path, &handle, SQLITE_OPEN_READWRITE, nil)
                 == SQLITE_OK, let handle else { return false }
         defer { sqlite3_close(handle) }
-        sqlite3_exec(handle, "BEGIN", nil, nil, nil)
+        guard sqlite3_exec(handle, "BEGIN", nil, nil, nil) == SQLITE_OK
+        else { return false }
         var deleteStmt: OpaquePointer?
         var insertStmt: OpaquePointer?
-        sqlite3_prepare_v2(handle,
+        let prepared = sqlite3_prepare_v2(handle,
             "DELETE FROM entries WHERE code=? AND word=?", -1, &deleteStmt, nil)
-        sqlite3_prepare_v2(handle,
+            == SQLITE_OK
+            && sqlite3_prepare_v2(handle,
             "INSERT INTO entries (code, word, score) VALUES (?,?,?)",
-            -1, &insertStmt, nil)
+            -1, &insertStmt, nil) == SQLITE_OK
+        guard prepared, deleteStmt != nil, insertStmt != nil else {
+            sqlite3_finalize(deleteStmt)
+            sqlite3_finalize(insertStmt)
+            sqlite3_exec(handle, "ROLLBACK", nil, nil, nil)
+            return false
+        }
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-        func bindDelete(_ code: String, _ word: String) {
+        func bindDelete(_ code: String, _ word: String) -> Bool {
             sqlite3_reset(deleteStmt)
             sqlite3_bind_text(deleteStmt, 1, code, -1, transient)
             sqlite3_bind_text(deleteStmt, 2, word, -1, transient)
-            sqlite3_step(deleteStmt)
+            return sqlite3_step(deleteStmt) == SQLITE_DONE
         }
-        for row in payload.deletes where row.count == 2 {
-            bindDelete(row[0], row[1])
+        var ok = true
+        for row in payload.deletes {
+            guard row.count == 2, bindDelete(row[0], row[1]) else {
+                ok = false; break
+            }
         }
-        for row in payload.upserts where row.count == 3 {
-            bindDelete(row[0], row[1])
-            sqlite3_reset(insertStmt)
-            sqlite3_bind_text(insertStmt, 1, row[0], -1, transient)
-            sqlite3_bind_text(insertStmt, 2, row[1], -1, transient)
-            sqlite3_bind_int(insertStmt, 3, Int32(row[2]) ?? 0)
-            sqlite3_step(insertStmt)
+        if ok {
+            for row in payload.upserts {
+                guard row.count == 3, let score = Int32(row[2]),
+                      bindDelete(row[0], row[1]) else {
+                    ok = false; break
+                }
+                sqlite3_reset(insertStmt)
+                sqlite3_bind_text(insertStmt, 1, row[0], -1, transient)
+                sqlite3_bind_text(insertStmt, 2, row[1], -1, transient)
+                sqlite3_bind_int(insertStmt, 3, score)
+                guard sqlite3_step(insertStmt) == SQLITE_DONE else {
+                    ok = false; break
+                }
+            }
         }
         sqlite3_finalize(deleteStmt)
         sqlite3_finalize(insertStmt)
+        guard ok else {
+            sqlite3_exec(handle, "ROLLBACK", nil, nil, nil)
+            return false
+        }
         return sqlite3_exec(handle, "COMMIT", nil, nil, nil) == SQLITE_OK
     }
 
@@ -608,16 +624,81 @@ final class Engine {
             && sqlite3_column_int(stmt, 0) > 0
     }
 
+    /// Swap a validated staging DB in for `id` on the main thread,
+    /// keeping the old file as backup until the new one opens. On any
+    /// failure the old DB is restored and reopened, and no version is
+    /// recorded. Versions are recorded only after a successful open.
+    private func swapInDictionary(stagingURL: URL, id: String,
+                                  recordVersions: [String: String],
+                                  completion: @escaping (Result<Void, Error>) -> Void) {
+        DispatchQueue.main.async { [self] in
+            let destination = dictionaryURL(id: id)
+            let backupURL = dictsURL.appendingPathComponent("\(id).backup.db")
+            for stmt in stmtCache.values { sqlite3_finalize(stmt) }
+            stmtCache.removeAll()
+            candidateCache.removeAll()
+            queryCache.removeAll()
+            fuzzyCache.removeAll()
+            pairWordCache.removeAll()
+            shortPrefixCache.removeAll()
+            assocCache.removeAll()
+            if let db { sqlite3_close(db) }
+            db = nil
+            do {
+                try FileManager.default.createDirectory(
+                    at: dictsURL, withIntermediateDirectories: true)
+                try? FileManager.default.removeItem(at: backupURL)
+                let hadOld = FileManager.default.fileExists(
+                    atPath: destination.path)
+                if hadOld {
+                    try FileManager.default.moveItem(
+                        at: destination, to: backupURL)
+                }
+                do {
+                    try FileManager.default.moveItem(
+                        at: stagingURL, to: destination)
+                } catch {
+                    if hadOld {
+                        try? FileManager.default.moveItem(
+                            at: backupURL, to: destination)
+                    }
+                    throw error
+                }
+                guard openDictionary(id: id) else {
+                    try? FileManager.default.removeItem(at: destination)
+                    if hadOld {
+                        try? FileManager.default.moveItem(
+                            at: backupURL, to: destination)
+                        _ = openDictionary(id: id)
+                    }
+                    completion(.failure(EngineError.badDictionary))
+                    return
+                }
+                try? FileManager.default.removeItem(at: backupURL)
+                var versions = UserDefaults.standard
+                    .dictionary(forKey: "dict_versions") as? [String: String] ?? [:]
+                for (key, value) in recordVersions { versions[key] = value }
+                UserDefaults.standard.set(versions, forKey: "dict_versions")
+                completion(.success(()))
+            } catch {
+                _ = openDictionary(id: id)
+                completion(.failure(error))
+            }
+        }
+    }
+
     enum EngineError: LocalizedError {
         case badCatalog
         case badDictionary
         case noBaseDictionary
+        case importBusy
 
         var errorDescription: String? {
             switch self {
             case .badCatalog: return "词库目录读取失败"
             case .badDictionary: return "词库文件校验失败"
             case .noBaseDictionary: return "请先导入基础词库"
+            case .importBusy: return "正在导入词库，请稍候"
             }
         }
     }
@@ -679,6 +760,8 @@ final class Engine {
         let code = String(buffer.prefix(2))
         return exact(code, limit: 200)
             .filter { $0.0.count == 1 }
+            .map { ($0.0, $0.1 + userBoost($0.0)) }
+            .sorted { $0.1 > $1.1 }
             .map { Candidate(text: $0.0, consumed: 2, score: $0.1) }
     }
 
@@ -872,7 +955,7 @@ final class Engine {
 
         let syllables = buffer.count / 2
         if buffer.count % 2 == 0 {
-            let exactRows = boosted(exact(buffer, limit: 30))
+            let exactRows = Array(boosted(exact(buffer, limit: 60)).prefix(30))
             // Adjacent-key typo correction (nihj / nihl -> 你好). Fuzzy
             // rows get NO personal-frequency boost and are capped below
             // the best exact match: a frequently picked 和 (he) must
@@ -890,9 +973,14 @@ final class Engine {
                 // never beat a word the dictionary has verbatim for
                 // the exact code typed. Fuzzy rows likewise stay
                 // behind the exact sentence (see dmha below).
-                for row in exactRows { add(row.0, buffer.count, row.1) }
+                for row in exactRows.prefix(10) {
+                    add(row.0, buffer.count, row.1)
+                }
                 for sentence in sentences.prefix(3) {
                     add(sentence.0, buffer.count, sentence.1)
+                }
+                for row in exactRows.dropFirst(10) {
+                    add(row.0, buffer.count, row.1)
                 }
                 for row in fuzzyRows { add(row.0, buffer.count, row.1) }
             } else {
@@ -913,7 +1001,7 @@ final class Engine {
             if syllables >= 2 {
                 for length in stride(from: min(4, syllables - 1), through: 1, by: -1) {
                     let code = String(buffer.prefix(length * 2))
-                    for row in boosted(exact(code, limit: 8)) {
+                    for row in boosted(exact(code, limit: 16)).prefix(8) {
                         add(row.0, length * 2, row.1)
                     }
                 }
@@ -953,8 +1041,9 @@ final class Engine {
         // characters of its two-code syllables (a -> 啊/按/爱), never
         // multi-character words that merely start with that letter
         // (a -> 爱液 from aiye).
-        for row in boosted(prefix(buffer, limit: 30,
-                                  singleCharacterOnly: buffer.count == 1)) {
+        for row in boosted(prefix(buffer, limit: 60,
+                                  singleCharacterOnly: buffer.count == 1))
+            .prefix(30) {
             add(row.0, buffer.count, row.1)
         }
         // Mixed Chinese/English: offer the raw letters as a visible
@@ -1148,8 +1237,9 @@ final class Engine {
             for length in 1...4 where i + length <= syllables {
                 let code = String(chars[(i * 2)..<((i + length) * 2)])
                 // Boost once per row, not once per beam path per row.
-                rowsByLength[length] = exact(code, limit: 8)
+                rowsByLength[length] = Array(exact(code, limit: 16)
                     .map { ($0.0, $0.1 + userBoost($0.0) - 8500) }
+                    .sorted { $0.1 > $1.1 }.prefix(8))
             }
             for current in dp[i] {
                 for length in 1...4 {
@@ -1229,9 +1319,7 @@ final class Engine {
                 row.sorted { $0.value > $1.value }.prefix(32).map { ($0.key, $0.value) })
         }
         bigrams[previous] = row
-        // Beam scoring read bigrams[previous]; drop just those results.
-        let previousHash = previous.hashValue
-        candidateCache.removeAll { $0.prevs.contains(previousHash) }
+        candidateCache.removeAll()
         assocCache[previous] = nil
         if bigrams.count > 2200 {
             bigrams = Dictionary(uniqueKeysWithValues:
@@ -1268,7 +1356,8 @@ final class Engine {
             if !t.isEmpty, t != word, !result.contains(t) { result.append(t) }
         }
         if let row = bigrams[word] {
-            for (next, _) in row.sorted(by: { $0.value > $1.value }) { add(next) }
+            for (next, _) in row.sorted(by: { $0.value > $1.value })
+                .prefix(8) { add(next) }
         }
         if !word.isEmpty, let db {
             let sql = """
@@ -1453,6 +1542,7 @@ final class Engine {
                 previousWord = matched
                 i += matched.count
             } else {
+                previousWord = ""
                 i += 1
             }
         }
@@ -1461,9 +1551,7 @@ final class Engine {
     func learn(_ word: String) {
         userCounts[word, default: 0] += 1
         lastLearned[word] = Date().timeIntervalSince1970
-        // Only results that consulted this word's boost can change.
-        let wordHash = word.hashValue
-        candidateCache.removeAll { $0.words.contains(wordHash) }
+        candidateCache.removeAll()
         schedulePersist()
     }
 
@@ -1473,6 +1561,19 @@ final class Engine {
     func learnPhrase(code: String, text: String) {
         guard code.count >= 2, !text.isEmpty, text != code else { return }
         userPhrases[code, default: [:]][text, default: 0] += 1
+        if let row = userPhrases[code], row.count > 10 {
+            userPhrases[code] = Dictionary(uniqueKeysWithValues:
+                row.sorted { $0.value > $1.value }.prefix(10)
+                    .map { ($0.key, $0.value) })
+        }
+        if userPhrases.count > 3000 {
+            let keep = userPhrases
+                .sorted { ($0.value.values.max() ?? 0)
+                    > ($1.value.values.max() ?? 0) }
+                .prefix(2500)
+            userPhrases = Dictionary(uniqueKeysWithValues:
+                keep.map { ($0.key, $0.value) })
+        }
         // Only results that consulted this code's phrases can change.
         let codeHash = code.hashValue
         candidateCache.removeAll { $0.codes.contains(codeHash) }
