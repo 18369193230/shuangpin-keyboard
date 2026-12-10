@@ -170,7 +170,9 @@ enum FullPinyin {
 
     /// Segmented preview: "ni hao", "zhong guo", "nih" -> "ni h".
     static func preview(for buffer: String) -> String {
-        guard let parse = primaryParse(for: buffer) else { return buffer }
+        guard let parse = primaryParse(for: buffer) else {
+            return buffer
+        }
         var parts = parse.syllables
         if !parse.tail.isEmpty { parts.append(parse.tail) }
         return parts.isEmpty ? buffer : parts.joined(separator: " ")
@@ -179,14 +181,18 @@ enum FullPinyin {
     /// Full letter counts at each syllable boundary, for the
     /// expanded panel's sidebar. Includes the unfinished tail.
     static func boundaries(for buffer: String) -> [Int] {
-        guard let parse = primaryParse(for: buffer) else { return [] }
+        guard let parse = primaryParse(for: buffer) else {
+            return Array(1...max(buffer.count, 1))
+        }
         var result = parse.boundaries
         if !parse.tail.isEmpty { result.append(buffer.count) }
         return result
     }
 
     static func sidebarTitles(for buffer: String) -> [String] {
-        guard let parse = primaryParse(for: buffer) else { return [] }
+        guard let parse = primaryParse(for: buffer) else {
+            return buffer.map(String.init)
+        }
         var titles = parse.syllables
         if !parse.tail.isEmpty { titles.append(parse.tail) }
         return titles
@@ -195,11 +201,19 @@ enum FullPinyin {
     /// Pinyin + syllable count for the LLM sentence request, only
     /// for a complete parse of at least four syllables.
     static func llmPinyin(for buffer: String) -> (String, Int)? {
-        guard let parse = primaryParse(for: buffer),
-              parse.isComplete, parse.syllables.count >= 4
-        else { return nil }
-        return (parse.syllables.joined(separator: " "),
-                parse.syllables.count)
+        if let parse = primaryParse(for: buffer),
+           parse.isComplete, parse.syllables.count >= 4 {
+            return (parse.syllables.joined(separator: " "),
+                    parse.syllables.count)
+        }
+        // Long abbreviation input: hand the initials to the model.
+        if buffer.count >= 4,
+           !patternParses(for: buffer).isEmpty {
+            let spaced = buffer.map(String.init).joined(separator: " ")
+            return ("\(spaced)（拼音首字母简拼，每字母一个音节）",
+                    buffer.count)
+        }
+        return nil
     }
 
     // MARK: - Candidates
@@ -293,28 +307,39 @@ enum FullPinyin {
         let buffer = buffer.lowercased()
         guard !buffer.isEmpty else { return [] }
         let allParses = parses(for: buffer)
-        guard let primary = allParses.first else {
-            return englishCandidate(for: buffer, into: [])
-        }
-        var result = candidates(for: primary, bufferCount: buffer.count)
-        var seen = Set(result.map { "\($0.text)|\($0.consumed)" })
-        // Secondary segmentations (xi'an behind xian): their
-        // full-buffer candidates join after the primary parse's
-        // full-buffer candidates; partials append at the end.
-        for parse in allParses.dropFirst() {
-            for candidate in candidates(for: parse,
-                                        bufferCount: buffer.count) {
+        var result: [Candidate] = []
+        var seen = Set<String>()
+        func merge(_ candidates: [Candidate], primary: Bool) {
+            for candidate in candidates {
                 let key = "\(candidate.text)|\(candidate.consumed)"
                 guard seen.insert(key).inserted else { continue }
-                if candidate.consumed == buffer.count {
+                if primary || candidate.consumed != buffer.count {
+                    result.append(candidate)
+                } else {
+                    // Secondary readings join after the primary
+                    // parse's full-buffer candidates.
                     let insertAt = result.lastIndex {
                         $0.consumed == buffer.count
                     }.map { $0 + 1 } ?? result.count
                     result.insert(candidate, at: insertAt)
-                } else {
-                    result.append(candidate)
                 }
             }
+        }
+        if let primary = allParses.first {
+            merge(candidates(for: primary, bufferCount: buffer.count),
+                  primary: true)
+            for parse in allParses.dropFirst() {
+                merge(candidates(for: parse, bufferCount: buffer.count),
+                      primary: false)
+            }
+        }
+        // Abbreviation （简拼 nh -> 你好） and mixed full+initial
+        // readings. Primary when no full-pinyin parse exists,
+        // secondary otherwise.
+        let patterns = patternParses(for: buffer)
+        for (index, patternParse) in patterns.enumerated() {
+            merge(patternCandidates(for: patternParse),
+                  primary: result.isEmpty && index == 0)
         }
         result = englishCandidate(for: buffer, into: result)
         return Array(result.prefix(60))
@@ -343,7 +368,16 @@ enum FullPinyin {
     static func singleCharacters(for buffer: String) -> [Candidate] {
         guard let parse = primaryParse(for: buffer),
               let firstLength = parse.syllableLengths.first
-        else { return [] }
+        else {
+            guard let first = buffer.first else { return [] }
+            return initialPatterns(for: first).flatMap {
+                Engine.shared.patternCandidates(pattern: $0)
+            }.filter { $0.text.count == 1 }
+             .map {
+                Candidate(text: $0.text, consumed: 1, score: $0.score,
+                          engineCode: $0.engineCode)
+            }
+        }
         return Engine.shared.singleCharacters(for: parse.engineCode)
             .map {
                 Candidate(text: $0.text, consumed: firstLength,
@@ -363,6 +397,112 @@ enum FullPinyin {
                 mapCandidate($0, parse: parse,
                              queriedCode: parse.engineCode,
                              bufferCount: buffer.count, penalty: 0)
+            }
+    }
+
+    // MARK: - Abbreviation （简拼） and mixed patterns
+
+    struct PatternParse {
+        let pattern: String
+        /// Typed letter count per unit, for mapping consumed
+        /// units back to typed letters.
+        let unitLengths: [Int]
+        let penalty: Int
+    }
+
+    /// Natural-code first letters an initial can stand for:
+    /// z may be z or zh, c may be c or ch, s may be s or sh.
+    private static func initialPatterns(for letter: Character) -> [String] {
+        switch letter {
+        case "z": return ["z_", "v_"]
+        case "c": return ["c_", "i_"]
+        case "s": return ["s_", "u_"]
+        default: return ["\(letter)_"]
+        }
+    }
+
+    /// All pattern variants for a run of initials (z/c/s ambiguity),
+    /// capped so a long run cannot explode the query count.
+    private static func initialPatternVariants(
+        _ letters: [Character]
+    ) -> [String] {
+        var variants = [""]
+        for letter in letters {
+            variants = variants.flatMap { prefix in
+                initialPatterns(for: letter).map { prefix + $0 }
+            }
+            if variants.count > 8 { variants = Array(variants.prefix(8)) }
+        }
+        return variants
+    }
+
+    /// Abbreviation and mixed readings of the buffer:
+    /// - pure initials: nh, wm, zgrm
+    /// - full syllables + trailing initials: nihaom
+    /// - leading initials + full syllables: nhma
+    static func patternParses(for buffer: String) -> [PatternParse] {
+        let chars = Array(buffer)
+        guard chars.count >= 2 else { return [] }
+        var result: [PatternParse] = []
+        var seenPatterns = Set<String>()
+        func add(_ pattern: String, _ unitLengths: [Int],
+                 _ penalty: Int) {
+            guard seenPatterns.insert(pattern).inserted else { return }
+            result.append(PatternParse(
+                pattern: pattern, unitLengths: unitLengths,
+                penalty: penalty))
+        }
+        // Pure abbreviation. Capped: a 70-letter buffer is a full
+        // sentence, not initials, and pattern queries over it
+        // would only waste the keystroke.
+        if chars.count <= 24 {
+            for variant in initialPatternVariants(chars) {
+                add(variant, Array(repeating: 1, count: chars.count), 0)
+            }
+        }
+        // Full prefix + initial suffix, and initial prefix + full
+        // suffix. Suffix/prefix initial runs are capped at 6.
+        for split in 1..<chars.count {
+            let head = String(chars[..<split])
+            let tail = String(chars[split...])
+            if tail.count <= 6, head.count <= 36,
+               let parse = parses(for: head).first,
+               parse.isComplete {
+                for variant in initialPatternVariants(Array(tail)) {
+                    add(parse.engineCode + variant,
+                        parse.syllableLengths
+                            + Array(repeating: 1, count: tail.count),
+                        80)
+                }
+            }
+            if head.count <= 6, tail.count <= 36,
+               let parse = parses(for: tail).first,
+               parse.isComplete {
+                for variant in initialPatternVariants(Array(head)) {
+                    add(variant + parse.engineCode,
+                        Array(repeating: 1, count: head.count)
+                            + parse.syllableLengths,
+                        80)
+                }
+            }
+        }
+        return result.sorted { $0.penalty < $1.penalty }
+            .prefix(6).map { $0 }
+    }
+
+    private static func patternCandidates(
+        for patternParse: PatternParse
+    ) -> [Candidate] {
+        Engine.shared.patternCandidates(pattern: patternParse.pattern)
+            .map { candidate in
+                let units = min(candidate.consumed,
+                                patternParse.unitLengths.count)
+                let consumed = patternParse.unitLengths
+                    .prefix(units).reduce(0, +)
+                return Candidate(
+                    text: candidate.text, consumed: consumed,
+                    score: candidate.score - patternParse.penalty,
+                    engineCode: candidate.engineCode)
             }
     }
 }
