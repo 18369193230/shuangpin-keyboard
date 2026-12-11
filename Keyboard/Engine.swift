@@ -158,6 +158,18 @@ final class Engine {
     static let shared = Engine()
 
     private var db: OpaquePointer?
+    /// code+word keys of addon rows merged into the active base.
+    /// Prefix and beam cap these; exact full-code matching does not,
+    /// so typing an addon word's full code still ranks it first.
+    private var addonKeys = Set<String>()
+    /// Just under the daily-word floor (记不住 4218, cluster ~4200).
+    /// Addon packs sit at 8100–9200; capping only outside exact
+    /// match keeps them available without burying 你好/基本.
+    private static let addonLayerCap = 4000
+    /// Daily words top out around 7000 (那 6996). A second prefix
+    /// fetch at or below this is how daily words survive a prefix
+    /// whose raw top is entirely addon rows.
+    private static let dailyScoreCeiling = 7000
     private var userCounts: [String: Int] = [:]
     private var lastLearned: [String: Double] = [:]
     /// Phrases the user actually picked for an exact code
@@ -479,7 +491,39 @@ final class Engine {
         }
         db = handle
         UserDefaults.standard.set(id, forKey: "active_dict_id")
+        reloadAddonKeys()
         return true
+    }
+
+    /// Rebuild the addon-row set from consistent state files for
+    /// the dictionary just opened. Inconsistent states are ignored:
+    /// the next addon update rebuilds them, and until then we would
+    /// rather not cap rows we cannot prove are overlays.
+    private func reloadAddonKeys() {
+        let versions = UserDefaults.standard
+            .dictionary(forKey: "dict_versions") as? [String: String] ?? [:]
+        let active = activeDictionaryID
+        var keys = Set<String>()
+        for state in allAddonStates() {
+            guard state.baseID == active,
+                  addonStateIsConsistent(state, versions: versions)
+            else { continue }
+            for row in state.rows where row.count >= 2 {
+                keys.insert(Self.rowKey(row[0], row[1]))
+            }
+        }
+        addonKeys = keys
+    }
+
+    private func isAddonRow(_ code: String, _ word: String) -> Bool {
+        addonKeys.contains(Self.rowKey(code, word))
+    }
+
+    /// Score used by prefix completion and beam segmentation.
+    /// Exact full-code rows keep the stored score.
+    private func layeredScore(_ code: String, _ word: String, _ score: Int) -> Int {
+        guard isAddonRow(code, word) else { return score }
+        return min(score, Self.addonLayerCap)
     }
 
     /// Associations and sentence learning look entries up by word, but
@@ -1514,42 +1558,81 @@ final class Engine {
         // The single-character variant filters in SQL, not after LIMIT:
         // high-scored multi-character addon words (aiye 爱液) would
         // otherwise fill the whole page and leave nothing to show.
+        // code is selected so an addon overlay can be capped without
+        // a second lookup. Two fetches: the raw top (addon packs
+        // score 8100–9200 and would fill a single LIMIT) and the
+        // daily band (score <= 7000), merged after capping.
         let sql = singleCharacterOnly ? """
-            SELECT word, score FROM entries
+            SELECT code, word, score FROM entries
             WHERE code >= ? AND code < ? AND code != ?
               AND length(code) = 2 AND length(word) = 1
             ORDER BY score DESC LIMIT ?
             """ : """
-            SELECT word, score FROM entries
+            SELECT code, word, score FROM entries
             WHERE code >= ? AND code < ? AND code != ?
+            ORDER BY score DESC LIMIT ?
+            """
+        let dailySQL = singleCharacterOnly ? """
+            SELECT code, word, score FROM entries
+            WHERE code >= ? AND code < ? AND code != ?
+              AND length(code) = 2 AND length(word) = 1
+              AND score <= \(Self.dailyScoreCeiling)
+            ORDER BY score DESC LIMIT ?
+            """ : """
+            SELECT code, word, score FROM entries
+            WHERE code >= ? AND code < ? AND code != ?
+              AND score <= \(Self.dailyScoreCeiling)
             ORDER BY score DESC LIMIT ?
             """
         // Cached statement: prefix runs every keystroke, re-preparing
         // the SQL each time was wasted main-thread work.
-        let stmt: OpaquePointer?
-        if let cached = stmtCache[sql] {
-            stmt = cached
-            sqlite3_reset(stmt)
-            sqlite3_clear_bindings(stmt)
-        } else {
-            var prepared: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &prepared, nil) == SQLITE_OK
-            else { return [] }
-            stmt = prepared
-            stmtCache[sql] = prepared
-        }
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-        sqlite3_bind_text(stmt, 1, code, -1, transient)
-        sqlite3_bind_text(stmt, 2, code + "{", -1, transient)
-        sqlite3_bind_text(stmt, 3, code, -1, transient)
-        sqlite3_bind_int(stmt, 4, Int32(limit))
-        var rows: [(String, Int)] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            if let cText = sqlite3_column_text(stmt, 0) {
-                rows.append((String(cString: cText), Int(sqlite3_column_int(stmt, 1))))
+        func fetch(_ sql: String) -> [(String, String, Int)] {
+            let stmt: OpaquePointer?
+            if let cached = stmtCache[sql] {
+                stmt = cached
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+            } else {
+                var prepared: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &prepared, nil) == SQLITE_OK
+                else { return [] }
+                stmt = prepared
+                stmtCache[sql] = prepared
+            }
+            sqlite3_bind_text(stmt, 1, code, -1, transient)
+            sqlite3_bind_text(stmt, 2, code + "{", -1, transient)
+            sqlite3_bind_text(stmt, 3, code, -1, transient)
+            sqlite3_bind_int(stmt, 4, Int32(limit))
+            var rows: [(String, String, Int)] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let codeText = sqlite3_column_text(stmt, 0),
+                   let wordText = sqlite3_column_text(stmt, 1) {
+                    rows.append((
+                        String(cString: codeText),
+                        String(cString: wordText),
+                        Int(sqlite3_column_int(stmt, 2))))
+                }
+            }
+            return rows
+        }
+        var merged: [String: Int] = [:]
+        let sources = addonKeys.isEmpty
+            ? [fetch(sql)]
+            : [fetch(sql), fetch(dailySQL)]
+        for rows in sources {
+            for (rowCode, word, score) in rows {
+                let layered = layeredScore(rowCode, word, score)
+                if merged[word] == nil || layered > merged[word]! {
+                    merged[word] = layered
+                }
             }
         }
-        return rows
+        return merged
+            .map { ($0.key, $0.value) }
+            .sorted { $0.1 > $1.1 }
+            .prefix(limit)
+            .map { $0 }
     }
 
     // MARK: - Candidates
@@ -1782,7 +1865,18 @@ final class Engine {
                     // raw score, so widening alone cannot save it.
                     let rows = rowsWithLearnedPhrases(
                         exact(code, limit: 40), code: code)
-                    for row in boosted(rows).prefix(8) {
+                        .map { ($0.0, layeredScore(code, $0.0, $0.1)) }
+                    let ranked = boosted(rows)
+                    var kept = Array(ranked.prefix(8))
+                    // One slot for a learned word the score sort
+                    // pushed out. Common words keep the other seven.
+                    if let learned = rankedPhrases(for: code).first,
+                       !kept.contains(where: { $0.0 == learned.text }),
+                       let row = ranked.first(where: { $0.0 == learned.text }) {
+                        if kept.count >= 8 { kept.removeLast() }
+                        kept.append(row)
+                    }
+                    for row in kept {
                         add(row.0, length * 2, row.1)
                     }
                 }
@@ -2058,11 +2152,20 @@ final class Engine {
                 // segment code, then keep the same 8 rows per
                 // length: beam path count (the expensive part) is
                 // unchanged, only the per-length sort grows.
-                rowsByLength[length] = Array(
-                    rowsWithLearnedPhrases(exact(code, limit: 40),
-                                           code: code)
-                    .map { ($0.0, $0.1 + userBoost($0.0) - 8500) }
-                    .sorted { $0.1 > $1.1 }.prefix(8))
+                let ranked = rowsWithLearnedPhrases(
+                    exact(code, limit: 40), code: code)
+                    .map { ($0.0,
+                            layeredScore(code, $0.0, $0.1)
+                                + userBoost($0.0) - 8500) }
+                    .sorted { $0.1 > $1.1 }
+                var kept = Array(ranked.prefix(8))
+                if let learned = rankedPhrases(for: code).first,
+                   !kept.contains(where: { $0.0 == learned.text }),
+                   let row = ranked.first(where: { $0.0 == learned.text }) {
+                    if kept.count >= 8 { kept.removeLast() }
+                    kept.append(row)
+                }
+                rowsByLength[length] = kept
             }
             for current in dp[i] {
                 for length in 1...4 {
@@ -2142,7 +2245,8 @@ final class Engine {
                 row.sorted { $0.value > $1.value }.prefix(32).map { ($0.key, $0.value) })
         }
         bigrams[previous] = row
-        candidateCache.removeAll()
+        let prevHash = previous.hashValue
+        candidateCache.removeAll { $0.prevs.contains(prevHash) }
         assocCache[previous] = nil
         if bigrams.count > 2200 {
             bigrams = Dictionary(uniqueKeysWithValues:
@@ -2386,7 +2490,10 @@ final class Engine {
     func learn(_ word: String) {
         userCounts[word, default: 0] += 1
         lastLearned[word] = Date().timeIntervalSince1970
-        candidateCache.removeAll()
+        // Only lists that consulted this word's boost can change.
+        // A hash collision only forces an extra recompute.
+        let wordHash = word.hashValue
+        candidateCache.removeAll { $0.words.contains(wordHash) }
         schedulePersist()
     }
 
