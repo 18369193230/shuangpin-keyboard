@@ -2,6 +2,16 @@ import CryptoKit
 import Foundation
 import SQLite3
 
+extension Notification.Name {
+    /// Posted (main queue) after the async overlay load in Engine
+    /// init lands and dictionaryGeneration bumps. The generation
+    /// alone only affects the next flush/tap/keystroke; without
+    /// this, candidates already on screen stay computed against
+    /// the pre-overlay dictionary until the user interacts.
+    static let dictionaryOverlayLoaded =
+        Notification.Name("shuangpin.dictionaryOverlayLoaded")
+}
+
 struct Candidate {
     let text: String
     /// How many code letters selecting this candidate consumes.
@@ -195,6 +205,29 @@ final class Engine {
     /// their way past the boundary cost.
     private static let collocationCap = 1000
     private static let sentenceBonusCap = 2000
+    /// Segment-correction penalty, same as whole-word fuzzy.
+    /// Eval sweep (tools/eval_rank.py --inject, gated reserve):
+    /// 1500 recovers syl3 11/16 syl4 8/8 but puts a corrected
+    /// sentence in the clean top 5 for 130/234 and drops clean
+    /// top5 hits to 210; 4000 recovers 7/16 and 6/8 with zero
+    /// clean pollution; 2600 recovers 9/16 and 7/8, clean
+    /// top1/top5 unchanged at 171/215, corrected-in-top5 15/234
+    /// (gated reserve; see correctionReserveGap).
+    private static let correctionPenalty = 2600
+    /// Position-5 reserve gate: the best corrected sentence is
+    /// reserved into the first five only when it trails the best
+    /// clean sentence by at most this much (or there is no clean
+    /// sentence), fewer than 5 exact rows exist, and a disposable
+    /// slot (not exact, learned, or full-coverage) exists in the
+    /// first five. Truly unconditional reserve (eval control:
+    /// always overwrite position 5) measured 218/234 clean
+    /// corrected-in-top5 and clean top5 215 -> 210; this gate
+    /// measures 15/234 and keeps 215 in the simulator, where no
+    /// disposable slot exists (all assembled rows full-coverage)
+    /// so it never fires offline; on device a partial row in
+    /// the first five is disposable. Injected syl3 top5 is
+    /// 9/16 gated, same as no reserve, 10/16 unconditional.
+    private static let correctionReserveGap = 1500
     /// Daily band ceiling. Prefix fetches this band as a second
     /// page so addon stored scores (8100–9200) cannot fill LIMIT.
     private static let dailyScoreCeiling = 7000
@@ -300,7 +333,35 @@ final class Engine {
         lastLearned = (UserDefaults.standard.dictionary(
             forKey: "user_last_learned") as? [String: Double]) ?? [:]
         if let active = activeDictionaryID {
-            openDictionaryUnlocked(id: active)
+            // Do not decode addon state synchronously in init:
+            // candidates compute without overlay layering for the
+            // first moments, then the index lands, caches drop
+            // and generation bumps so the strip recomputes. With
+            // the binary index this is milliseconds; the legacy
+            // first-launch JSON decode happens off the main
+            // thread instead of spiking memory during launch.
+            openDictionaryUnlocked(id: active, reloadOverlay: false)
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
+                accessLock.lock()
+                reloadAddonKeys()
+                // Every overlay-dependent cache: candidates may
+                // already have computed (and memoized) against
+                // the pre-overlay dictionary in the first moments.
+                candidateCache.removeAll()
+                queryCache.removeAll()
+                shortPrefixCache.removeAll()
+                fuzzyCache.removeAll()
+                fuzzyVariantCache.removeAll()
+                pairWordCache.removeAll()
+                pairFreqCache.removeAll()
+                assocCache.removeAll()
+                dictionaryGenerationValue &+= 1
+                accessLock.unlock()
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(
+                        name: .dictionaryOverlayLoaded, object: nil)
+                }
+            }
         }
     }
 
@@ -548,7 +609,8 @@ final class Engine {
     /// Caller must hold accessLock (init excepted: no other
     /// thread can reach the engine yet).
     @discardableResult
-    private func openDictionaryUnlocked(id: String) -> Bool {
+    private func openDictionaryUnlocked(id: String,
+                                        reloadOverlay: Bool = true) -> Bool {
         for stmt in stmtCache.values { sqlite3_finalize(stmt) }
         stmtCache.removeAll()
         candidateCache.removeAll()
@@ -571,16 +633,154 @@ final class Engine {
             return false
         }
         db = handle
+        // Pin SQLite page cache at its default 2000 KiB
+        // (cache_size = -2000 is the SQLite default, not a
+        // reduction below it): stated explicitly so a future
+        // change is a deliberate memory/latency trade, given
+        // the extension memory ceiling.
+        sqlite3_exec(handle, "PRAGMA cache_size = -2000", nil, nil, nil)
         UserDefaults.standard.set(id, forKey: "active_dict_id")
-        reloadAddonKeys()
+        if reloadOverlay { reloadAddonKeys() }
         dictionaryGenerationValue &+= 1
         return true
+    }
+
+    /// Stable 64-bit FNV-1a over the row key. String.hashValue is
+    /// seeded per process, so it cannot be persisted; the overlay
+    /// index below is written to disk and must hash identically
+    /// across launches.
+    private static func stableHash(_ key: String) -> Int {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in key.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x100000001b3
+        }
+        return Int(bitPattern: UInt(hash))
+    }
+
+    private var overlayIndexURL: URL {
+        dictsURL.appendingPathComponent("overlay-index.bin")
+    }
+
+    /// Cheap fingerprint of everything reloadAddonKeys depends on:
+    /// active base, recorded versions, and each addon state file's
+    /// name/size/mtime. Stat only -- never decodes state JSON.
+    private func overlayFingerprint() -> UInt64 {
+        let versions = UserDefaults.standard
+            .dictionary(forKey: "dict_versions") as? [String: String] ?? [:]
+        var parts = ["active=" + (activeDictionaryID ?? "")]
+        for key in versions.keys.sorted() {
+            parts.append(key + "=" + (versions[key] ?? ""))
+        }
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: dictsURL, includingPropertiesForKeys:
+                [.fileSizeKey, .contentModificationDateKey])) ?? []
+        for file in files
+        where file.lastPathComponent.hasSuffix(".addon.json") {
+            let values = try? file.resourceValues(
+                forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let size = values?.fileSize ?? -1
+            let mtime = values?.contentModificationDate?
+                .timeIntervalSince1970 ?? -1
+            parts.append("\(file.lastPathComponent):\(size):\(mtime)")
+        }
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in parts.sorted().joined(separator: "|").utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x100000001b3
+        }
+        return hash
+    }
+
+    /// Compact binary overlay index: header (magic, version,
+    /// fingerprint, counts), sorted Int64 hashes, then
+    /// (Int64 hash, Int32 frequency) pairs. ~104918 hashes +
+    /// ~12851 pairs is about 1.0MB on disk and reads in
+    /// milliseconds, versus fully JSON-decoding three addon
+    /// state files (104918 rows, 20-40MB transient) on every
+    /// extension launch -- the jetsam peak this replaces.
+    private func loadOverlayIndex(fingerprint: UInt64)
+        -> (Set<Int>, [Int: Int])? {
+        guard let data = try? Data(contentsOf: overlayIndexURL),
+              data.count >= 24 else { return nil }
+        func u32(_ offset: Int) -> UInt32 {
+            data.withUnsafeBytes {
+                $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self)
+            }.littleEndian
+        }
+        func u64(_ offset: Int) -> UInt64 {
+            data.withUnsafeBytes {
+                $0.loadUnaligned(fromByteOffset: offset, as: UInt64.self)
+            }.littleEndian
+        }
+        guard u32(0) == 0x5650_4F53,  // magic, LE bytes "SOPV"
+              u32(4) == 1,
+              u64(8) == fingerprint else { return nil }
+        let hashCount = Int(u32(16))
+        let freqCount = Int(u32(20))
+        guard hashCount >= 0, freqCount >= 0,
+              data.count == 24 + hashCount * 8 + freqCount * 12
+        else { return nil }
+        var hashes = Set<Int>()
+        hashes.reserveCapacity(hashCount)
+        var offset = 24
+        for _ in 0..<hashCount {
+            hashes.insert(Int(bitPattern: UInt(u64(offset))))
+            offset += 8
+        }
+        var frequency: [Int: Int] = [:]
+        frequency.reserveCapacity(freqCount)
+        for _ in 0..<freqCount {
+            let hash = Int(bitPattern: UInt(u64(offset)))
+            let score = Int(Int32(bitPattern: u32(offset + 8)))
+            frequency[hash] = score
+            offset += 12
+        }
+        return (hashes, frequency)
+    }
+
+    private func saveOverlayIndex(fingerprint: UInt64) {
+        var data = Data()
+        func append32(_ value: UInt32) {
+            var v = value.littleEndian
+            withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
+        }
+        func append64(_ value: UInt64) {
+            var v = value.littleEndian
+            withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
+        }
+        append32(0x5650_4F53)  // magic, LE bytes "SOPV"
+        append32(1)
+        append64(fingerprint)
+        append32(UInt32(addonHashes.count))
+        append32(UInt32(addonFrequency.count))
+        for hash in addonHashes.sorted() {
+            append64(UInt64(bitPattern: Int64(hash)))
+        }
+        for (hash, score) in addonFrequency.sorted(by: { $0.key < $1.key }) {
+            append64(UInt64(bitPattern: Int64(hash)))
+            append32(UInt32(bitPattern: Int32(score)))
+        }
+        try? FileManager.default.createDirectory(
+            at: dictsURL, withIntermediateDirectories: true)
+        try? data.write(to: overlayIndexURL, options: .atomic)
     }
 
     /// Rebuild overlay indexes from consistent addon state.
     /// Inconsistent states are ignored: the next update rebuilds
     /// them. Until then we do not relabel rows we cannot prove.
+    /// Fast path reads the binary index when its fingerprint
+    /// still matches; any mismatch (first launch after upgrade,
+    /// addon import/update, corrupt index) falls back to decoding
+    /// state JSON once and rewriting the index (self-healing).
     private func reloadAddonKeys() {
+        let fingerprint = overlayFingerprint()
+        if let (hashes, frequency) = loadOverlayIndex(
+            fingerprint: fingerprint) {
+            addonHashes = hashes
+            addonFrequency = frequency
+            return
+        }
         let versions = UserDefaults.standard
             .dictionary(forKey: "dict_versions") as? [String: String] ?? [:]
         let active = activeDictionaryID
@@ -593,7 +793,7 @@ final class Engine {
             let shadow = Self.rowDict(state.shadow) ?? [:]
             for row in state.rows where row.count >= 2 {
                 let key = Self.rowKey(row[0], row[1])
-                let hash = key.hashValue
+                let hash = Self.stableHash(key)
                 hashes.insert(hash)
                 if let base = shadow[key], base.count >= 3,
                    let score = Int(base[2]) {
@@ -603,10 +803,11 @@ final class Engine {
         }
         addonHashes = hashes
         addonFrequency = frequency
+        saveOverlayIndex(fingerprint: fingerprint)
     }
 
     private func rowHash(_ code: String, _ word: String) -> Int {
-        Self.rowKey(code, word).hashValue
+        Self.stableHash(Self.rowKey(code, word))
     }
 
     private func isAddonRow(_ code: String, _ word: String) -> Bool {
@@ -1508,7 +1709,12 @@ final class Engine {
                     }
                     throw error
                 }
-                guard openDictionaryUnlocked(id: id) else {
+                // Overlay reload deferred until versions/state
+                // are recorded below: reloading here would decode
+                // against the old overlay and then again after,
+                // doubling the transient peak on the main thread.
+                guard openDictionaryUnlocked(id: id,
+                                             reloadOverlay: false) else {
                     try? FileManager.default.removeItem(at: destination)
                     if hadOld {
                         try? FileManager.default.moveItem(
@@ -1524,12 +1730,11 @@ final class Engine {
                 for (key, value) in recordVersions { versions[key] = value }
                 UserDefaults.standard.set(versions, forKey: "dict_versions")
                 onSuccess?()
-                // openDictionaryUnlocked above reloaded the addon
-                // overlay before the new versions/state were
-                // recorded, so it saw the old (or no) overlay.
-                // Reload now that both are saved, and drop caches
-                // built against the pre-import layering, so the
-                // score lanes apply immediately after import.
+                // The single overlay reload for this swap, now
+                // that versions/state are recorded (fingerprint
+                // mismatch forces one decode + binary index
+                // rewrite), so score lanes apply immediately
+                // after import without a restart.
                 reloadAddonKeys()
                 shortPrefixCache.removeAll()
                 queryCache.removeAll()
@@ -1573,6 +1778,7 @@ final class Engine {
         fuzzyVariantCache.removeAll()
         pairWordCache.removeAll()
         pairFreqCache.removeAll()
+        shortPrefixCache.removeAll()
         assocCache.removeAll()
     }
 
@@ -1667,8 +1873,8 @@ final class Engine {
     /// most expensive queries, hit by the first letters of every new
     /// composition. There are at most a few hundred distinct keys and the
     /// rows are raw dictionary rows (no personal boost), so they are kept
-    /// outside the bounded caches: clearCaches() leaves them alone and
-    /// only a dictionary change (openDictionary) drops them.
+    /// outside the bounded caches. clearCaches() (memory warning) and
+    /// dictionary changes drop them; nothing else does.
     private var shortPrefixCache: [String: [(String, Int)]] = [:]
 
     private func prefix(_ code: String, limit: Int,
@@ -1951,13 +2157,20 @@ final class Engine {
         // picked sentence that is not a dictionary entry it is the
         // only path by which the pick can ever resurface.
         trackCodes.insert(buffer.hashValue)
+        // Texts the correction reserve must never displace:
+        // learned phrases for this code and exact whole words
+        // (an adult-package word typed in full included).
+        var protectedTexts = Set<String>()
         for phrase in rankedPhrases(for: buffer).prefix(3) {
+            protectedTexts.insert(phrase.text)
             add(phrase.text, buffer.count,
                 100_000 + Int(phrase.effective * 100))
         }
 
         let syllables = buffer.count / 2
         var correctedSentences: [(String, Int)] = []
+        var cleanSentenceBest: Int?
+        var exactRowCount = 0
         if buffer.count % 2 == 0 {
             // Fetch wider than the 30 kept: the personal boost can
             // only re-rank fetched rows, so a learned word ranked
@@ -1972,9 +2185,22 @@ final class Engine {
             if let bestExact = exactRows.first?.1 {
                 fuzzyRows = fuzzyRows.map { ($0.0, min($0.1, bestExact - 1)) }
             }
-            let sentences = syllables >= 2 ? bestSentences(buffer) : []
-            correctedSentences = syllables >= 3
-                ? correctingSentences(buffer) : []
+            exactRowCount = exactRows.count
+            protectedTexts.formUnion(exactRows.map { $0.0 })
+            // One beam pass: clean and corrected paths share the
+            // dp (state carries a corrected flag). The previous
+            // two passes re-ran the clean dp inside the correcting
+            // beam, ~2.6x the clean expansions per keystroke; the
+            // unified beam measures 1.60x (eval_rank.py --inject).
+            let beamResult: (clean: [(String, Int)],
+                             corrected: [(String, Int)]) =
+                syllables >= 3
+                ? beamSentences(buffer, allowCorrection: true)
+                : (clean: syllables >= 2 ? bestSentences(buffer) : [],
+                   corrected: [])
+            let sentences = beamResult.clean
+            correctedSentences = beamResult.corrected
+            cleanSentenceBest = sentences.first?.1
             let corrected = correctedSentences
             if syllables >= 3 {
                 // Exact whole words first, then beam sentences, then
@@ -1987,12 +2213,22 @@ final class Engine {
                 for row in exactRows.prefix(5) {
                     add(row.0, buffer.count, row.1)
                 }
-                // Clean and corrected sentences merged by score.
-                // The corrected path already carries the 2600
-                // penalty, so a clean sentence wins a close call.
+                // Clean and corrected sentences merged by score,
+                // with one constraint: a corrected sentence never
+                // leads the beam lane while a clean sentence
+                // exists. Exact rows already lead the list, but
+                // with no exact row a corrected sentence could
+                // otherwise become the space-commit candidate on
+                // clean input. The best clean sentence is placed
+                // first; the rest merge by score (the corrected
+                // path already carries the penalty).
+                var placed = Set<String>()
+                if let bestClean = sentences.first {
+                    placed.insert(bestClean.0)
+                    add(bestClean.0, buffer.count, bestClean.1)
+                }
                 let merged = (sentences + corrected)
                     .sorted { $0.1 > $1.1 }
-                var placed = Set<String>()
                 for sentence in merged where placed.count < 5 {
                     if placed.insert(sentence.0).inserted {
                         add(sentence.0, buffer.count, sentence.1)
@@ -2111,51 +2347,88 @@ final class Engine {
         if !mixed.isEmpty {
             result.insert(contentsOf: mixed, at: min(1, result.count))
         }
-        // Full-coverage guarantee. A candidate covers the buffer
-        // when it consumes every letter typed. If any such
-        // candidate exists, at least two of the first five are
-        // full-coverage, and partial/prefix rows cannot push a
-        // full-coverage row out of the 60. The best corrected
-        // sentence, if the score merge did not already place it
-        // in the first five, takes position 5 (index 4): that
-        // puts a one-typo sentence on the first screen without
-        // displacing the clean first candidate.
+        // Gated position-5 reserve for the best corrected
+        // sentence (see correctionReserveGap for the measured
+        // gate). Without the gate this overwrote position 5 on
+        // nearly every clean 3+ syllable input, displacing a
+        // legitimate exact #5 -- including an adult-package word
+        // typed in full.
         let full: (Candidate) -> Bool = { $0.consumed == buffer.count }
         if let bestCorrected = correctedSentences.first,
            !result.prefix(5).contains(where: { $0.text == bestCorrected.0 }) {
-            let row = Candidate(
-                text: bestCorrected.0, consumed: buffer.count,
-                score: bestCorrected.1)
-            if result.count >= 5 {
-                result[4] = row
-            } else {
-                result.append(row)
-            }
-        }
-        let fullRows = result.filter(full)
-        if fullRows.count >= 2 {
-            var need = 2 - result.prefix(5).filter(full).count
-            if need > 0 {
-                for row in fullRows where need > 0 {
-                    if result.prefix(5).contains(where: {
-                        $0.text == row.text && $0.consumed == row.consumed
-                    }) { continue }
-                    let slot = 5 - need
-                    if slot >= 1, slot < result.count {
-                        result[slot] = row
-                        need -= 1
-                    }
+            let gapOK = cleanSentenceBest.map {
+                $0 - bestCorrected.1 <= Self.correctionReserveGap
+            } ?? true
+            if gapOK, exactRowCount < 5 {
+                let row = Candidate(
+                    text: bestCorrected.0, consumed: buffer.count,
+                    score: bestCorrected.1)
+                if result.count < 5 {
+                    result.append(row)
+                } else if let slot = (1..<5).last(where: {
+                    // Never overwrite an exact whole word, a
+                    // learned phrase, or any full-coverage row
+                    // (beam sentence / mixed / English insert):
+                    // exactRowCount < 5 alone does not prove
+                    // result[4] is disposable, because learned,
+                    // mixed and English rows also occupy the
+                    // first five. Insert at the last disposable
+                    // slot instead of overwriting, shifting the
+                    // rest down; no disposable slot, no reserve.
+                    !full(result[$0])
+                        && !protectedTexts.contains(result[$0].text)
+                }) {
+                    result.insert(row, at: slot)
                 }
             }
         }
+        // Dedupe before the guarantee, so the guarantee counts
+        // the list the user actually sees.
         var covered = Set<String>()
         var deduped: [Candidate] = []
         for row in result {
             let key = "\(row.text)|\(row.consumed)"
             if covered.insert(key).inserted { deduped.append(row) }
         }
-        var kept = Array(deduped.prefix(60))
-        for row in deduped.dropFirst(60) where full(row) {
+        result = deduped
+        // Full-coverage guarantee. A candidate covers the buffer
+        // when it consumes every letter typed. If any such
+        // candidate exists, at least min(2, fullCount) of the
+        // first five are full-coverage -- including when only one
+        // exists. Rows are moved, not copied over a blind slot:
+        // the previous slot arithmetic could replace an existing
+        // full-coverage row and report the guarantee met while
+        // the count never rose. Index 0 is never displaced.
+        let fullCount = result.filter(full).count
+        if fullCount > 0 {
+            var need = min(2, fullCount)
+                - result.prefix(5).filter(full).count
+            while need > 0 {
+                guard let from = result.indices.first(where: {
+                    $0 >= 5 && full(result[$0])
+                }) else { break }
+                let row = result.remove(at: from)
+                if result.count < 5 {
+                    result.append(row)
+                } else if let slot = (1..<5).last(where: {
+                    !full(result[$0])
+                }) {
+                    result.insert(row, at: slot)
+                } else {
+                    // First five already all full-coverage except
+                    // possibly index 0; put the row back at 5.
+                    result.insert(row, at: 5)
+                }
+                need -= 1
+            }
+        }
+        // Cut to 60, rescuing full-coverage rows over
+        // partial/prefix rows. If full-coverage rows alone exceed
+        // 60 they keep their original order and the tail is cut;
+        // the guarantee is priority over partial/prefix, not
+        // unlimited retention.
+        var kept = Array(result.prefix(60))
+        for row in result.dropFirst(60) where full(row) {
             if kept.contains(where: {
                 $0.text == row.text && $0.consumed == row.consumed
             }) { continue }
@@ -2251,12 +2524,19 @@ final class Engine {
     /// of variant codes, most with no dictionary entry, and
     /// caching those misses in the shared 800-entry cache evicted
     /// the exact-code rows beam and partial candidates need --
-    /// the same flooding pairWordCache was split out for. Only
-    /// non-empty results are kept here; empty variants are one
-    /// indexed lookup to re-ask, and whole-buffer results are
-    /// already memoized in fuzzyCache.
+    /// the same flooding pairWordCache was split out for.
+    /// Empty results ARE cached here: segment correction re-asks
+    /// the same length-1/2 variant codes on every keystroke
+    /// (~24 variant lookups per syllable), and most variants of
+    /// a mistyped segment are misses, so not caching empties
+    /// meant re-running those SQL lookups per key. Sharing this
+    /// cache with whole-buffer fuzzy is acceptable: segment
+    /// variant keys are 2/4 letters, whole-buffer variant keys
+    /// are buffer-length, so they rarely collide, and the
+    /// half-evicting bound caps the cost either way. Limit
+    /// raised 1500 -> 3000 for the empty entries.
     private var fuzzyVariantCache =
-        HalfEvictingCache<[(String, Int)]>(limit: 1500)
+        HalfEvictingCache<[(String, Int)]>(limit: 3000)
 
     private func fuzzyVariantRows(_ code: String) -> [(String, Int)] {
         if let hit = fuzzyVariantCache[code] { return hit }
@@ -2264,7 +2544,7 @@ final class Engine {
             sql: "SELECT word, score FROM entries WHERE code = ? "
                 + "ORDER BY score DESC LIMIT ?",
             bind: code, limit: 3)
-        if !rows.isEmpty { fuzzyVariantCache[code] = rows }
+        fuzzyVariantCache[code] = rows
         return rows
     }
 
@@ -2362,27 +2642,46 @@ final class Engine {
 
 
     private func bestSentences(_ buffer: String) -> [(String, Int)] {
+        beamSentences(buffer, allowCorrection: false).clean
+    }
+
+    /// Unified beam-search segmentation. State carries the last
+    /// word (adjacent-word context separates homophone
+    /// segmentations raw scores cannot), the bonus already taken
+    /// (collocation + bigram cap over the whole sentence), and a
+    /// corrected flag. With allowCorrection, length 1-2 segments
+    /// may also take one adjacent-key variant row (penalty
+    /// correctionPenalty); a path may correct once. Clean and
+    /// corrected paths share one dp -- the previous two-pass
+    /// version re-ran the clean dp inside the correcting beam,
+    /// ~2.6x the clean expansions per keystroke. Unified measures
+    /// 2463 vs 1540 expansions/sentence (1.60x, eval_rank.py
+    /// --inject; 2603 vs 1629 on 3+ syllables, same ratio).
+    /// Pruning: correction on keeps 32 clean + 8 corrected per
+    /// landing position so an early correction is not pruned
+    /// away; correction off keeps the original 40 clean.
+    /// Clean rows carry codeBoost and learned phrases; corrected
+    /// rows carry neither (the word was learned, if at all, under
+    /// its correct code, not the mistyped segment code).
+    private func beamSentences(
+        _ buffer: String, allowCorrection: Bool
+    ) -> (clean: [(String, Int)], corrected: [(String, Int)]) {
         let syllables = buffer.count / 2
-        // State carries the last word: adjacent-word context is
-        // what separates homophone segmentations the raw scores
-        // cannot (下班回家 vs 下半回家, where an addon-inflated
-        // 下半 outscores 下班 on its own).
-        // State: (score, text, last word, bonus already taken).
-        // The bonus total rides along so collocation + bigram
-        // rewards cap out over the whole sentence instead of
-        // stacking per boundary.
-        var dp: [[(Int, String, String, Int)]] = Array(
+        // (score, text, last word, bonus used, corrected)
+        var dp: [[(Int, String, String, Int, Bool)]] = Array(
             repeating: [], count: syllables + 1)
-        dp[0] = [(0, "", "", 0)]
+        dp[0] = [(0, "", "", 0, false)]
         let chars = Array(buffer)
         // Pair-bonus memo for this call: dozens of beam paths share
         // the same last word, so the same pair was re-checked (and
-        // re-concatenated) for every path.
+        // re-concatenated) for every path. Clean and corrected
+        // paths share it.
         var pairMemo: [String: Int] = [:]
         for i in 0..<syllables {
             // Rows per word length are path-independent: fetch once,
             // not once per beam path (was up to 40x redundant queries).
             var rowsByLength: [Int: [(String, Int)]] = [:]
+            var corrByLength: [Int: [(String, Int)]] = [:]
             for length in 1...4 where i + length <= syllables {
                 let code = String(chars[(i * 2)..<((i + length) * 2)])
                 // Boost once per row, not once per beam path per row.
@@ -2405,12 +2704,26 @@ final class Engine {
                     kept.append(row)
                 }
                 rowsByLength[length] = kept
+                if allowCorrection, length <= 2 {
+                    corrByLength[length] = correctedSegmentRows(
+                        code, penalty: Self.correctionPenalty)
+                }
             }
             for current in dp[i] {
                 for length in 1...4 {
                     let j = i + length
                     if j > syllables { break }
-                    for row in rowsByLength[length] ?? [] {
+                    let cleanRows = rowsByLength[length] ?? []
+                    var pool: [(String, Int, Bool)] = cleanRows.map {
+                        ($0.0, $0.1, false) }
+                    if allowCorrection, !current.4 {
+                        let cleanWords = Set(cleanRows.map { $0.0 })
+                        for row in corrByLength[length] ?? []
+                            where !cleanWords.contains(row.0) {
+                            pool.append((row.0, row.1, true))
+                        }
+                    }
+                    for row in pool {
                         var bonus = 0
                         if !current.2.isEmpty {
                             let pairKey = current.2 + "\u{1}" + row.0
@@ -2443,114 +2756,46 @@ final class Engine {
                         }
                         dp[j].append((current.0 + row.1 + bonus,
                                       current.1 + row.0, row.0,
-                                      current.3 + bonus))
-                    }
-                }
-            }
-            if i + 1 <= syllables {
-                dp[i + 1] = Array(dp[i + 1]
-                    .sorted { $0.0 > $1.0 }.prefix(40))
-            }
-        }
-        var seen = Set<String>()
-        // The whole sentence text also carries its own learned
-        // count (learn() records the picked candidate verbatim);
-        // without this term that count was recorded but never read.
-        return dp[syllables]
-            .map { ($0.0 + codeBoost(buffer, $0.1), $0.1) }
-            .sorted { $0.0 > $1.0 }.filter {
-                !$0.1.isEmpty && seen.insert($0.1).inserted
-            }.prefix(5).map { ($0.1, $0.0) }
-    }
-
-    private func bestSentence(_ buffer: String) -> (String, Int)? {
-        bestSentences(buffer).first
-    }
-
-    /// One adjacent-key correction inside the beam, for a 3+ syllable
-    /// buffer with a single typo. Whole-buffer fuzzy cannot recover a
-    /// sentence that is not itself a dictionary entry (5.6% of the
-    /// eval sentences are). Length 1 and 2 segments may use a
-    /// neighbour-substituted code; a path may correct once. dp[i+1]
-    /// keeps 32 clean and 8 corrected so an early correction is not
-    /// pruned away. Penalty 2600 matches the whole-word fuzzy penalty
-    /// and was the lowest value with zero clean top-1 flips on the
-    /// eval set (1500 flipped 4; 4000 and 6000 recovered less).
-    /// Measured: expansions 1.6x the clean beam, under the 2x line.
-    private func correctingSentences(_ buffer: String) -> [(String, Int)] {
-        let syllables = buffer.count / 2
-        guard syllables >= 3 else { return [] }
-        let chars = Array(buffer)
-        // (score, text, last word, bonus used, corrected)
-        var dp: [[(Int, String, String, Int, Bool)]] = Array(
-            repeating: [], count: syllables + 1)
-        dp[0] = [(0, "", "", 0, false)]
-        let penalty = 2600
-        for i in 0..<syllables {
-            var rowsByLength: [Int: [(String, Int)]] = [:]
-            var corrByLength: [Int: [(String, Int)]] = [:]
-            for length in 1...4 where i + length <= syllables {
-                let code = String(chars[(i * 2)..<((i + length) * 2)])
-                let ranked = exact(code, limit: 40)
-                    .map { ($0.0, frequencyScore(code, $0.0, $0.1)
-                                - Self.boundaryCost) }
-                    .sorted { $0.1 > $1.1 }
-                rowsByLength[length] = Array(ranked.prefix(8))
-                if length <= 2 {
-                    corrByLength[length] = correctedSegmentRows(
-                        code, penalty: penalty)
-                }
-            }
-            for current in dp[i] {
-                for length in 1...4 {
-                    let j = i + length
-                    if j > syllables { break }
-                    let clean = rowsByLength[length] ?? []
-                    var pool: [(String, Int, Bool)] = clean.map {
-                        ($0.0, $0.1, false) }
-                    if !current.4 {
-                        let cleanWords = Set(clean.map { $0.0 })
-                        for row in corrByLength[length] ?? []
-                            where !cleanWords.contains(row.0) {
-                            pool.append((row.0, row.1, true))
-                        }
-                    }
-                    for row in pool {
-                        var bonus = 0
-                        if !current.2.isEmpty {
-                            let pairFreq = dictionaryFrequency(
-                                current.2 + row.0)
-                            if pairFreq > 0 {
-                                bonus += min(pairFreq / 4, Self.collocationCap)
-                            }
-                            if let count = bigrams[current.2]?[row.0] {
-                                bonus += min(count, 4) * 400
-                            }
-                            bonus = min(bonus, max(
-                                0, Self.sentenceBonusCap - current.3))
-                        }
-                        dp[j].append((
-                            current.0 + row.1 + bonus,
-                            current.1 + row.0, row.0,
-                            current.3 + bonus, current.4 || row.2))
+                                      current.3 + bonus,
+                                      current.4 || row.2))
                     }
                 }
             }
             if i + 1 <= syllables, !dp[i + 1].isEmpty {
-                let clean = dp[i + 1].filter { !$0.4 }
-                    .sorted { $0.0 > $1.0 }
-                let corr = dp[i + 1].filter { $0.4 }
-                    .sorted { $0.0 > $1.0 }
-                dp[i + 1] = Array(clean.prefix(32)) + Array(corr.prefix(8))
+                if allowCorrection {
+                    let clean = dp[i + 1].filter { !$0.4 }
+                        .sorted { $0.0 > $1.0 }
+                    let corr = dp[i + 1].filter { $0.4 }
+                        .sorted { $0.0 > $1.0 }
+                    dp[i + 1] = Array(clean.prefix(32))
+                        + Array(corr.prefix(8))
+                } else {
+                    dp[i + 1] = Array(dp[i + 1]
+                        .sorted { $0.0 > $1.0 }.prefix(40))
+                }
             }
         }
-        var seen = Set<String>()
-        return dp[syllables]
-            .filter { $0.4 }
+        // The whole sentence text also carries its own learned
+        // count (learn() records the picked candidate verbatim);
+        // without this term that count was recorded but never
+        // read. Corrected sentences get no such term: the buffer
+        // is the mistyped code.
+        var seenClean = Set<String>()
+        let clean = dp[syllables].filter { !$0.4 }
+            .map { ($0.0 + codeBoost(buffer, $0.1), $0.1) }
+            .sorted { $0.0 > $1.0 }.filter {
+                !$0.1.isEmpty && seenClean.insert($0.1).inserted
+            }.prefix(5).map { ($0.1, $0.0) }
+        var seenCorr = Set<String>()
+        let corrected = dp[syllables].filter { $0.4 }
             .sorted { $0.0 > $1.0 }
-            .filter { !$0.1.isEmpty && seen.insert($0.1).inserted }
-            .prefix(5)
-            .map { ($0.1, $0.0) }
+            .filter { !$0.1.isEmpty && seenCorr.insert($0.1).inserted }
+            .prefix(5).map { ($0.1, $0.0) }
+        return (clean: clean, corrected: corrected)
+    }
+
+    private func bestSentence(_ buffer: String) -> (String, Int)? {
+        bestSentences(buffer).first
     }
 
     /// Adjacent-key rows for one segment, penalised. Does not use

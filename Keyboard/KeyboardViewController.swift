@@ -367,6 +367,19 @@ final class KeyboardViewController: UIInputViewController {
         setupOverlays()
         showPanel(.letters)
         refreshTopBar()
+        // Engine loads the addon overlay asynchronously at init;
+        // candidates already shown were computed without it.
+        // Recompute the current buffer when it lands instead of
+        // waiting for the next keystroke/flush/tap (the
+        // dictionaryGeneration bump alone does not refresh the
+        // strip). Observer is never removed: the controller
+        // lives as long as the extension process.
+        NotificationCenter.default.addObserver(
+            forName: .dictionaryOverlayLoaded, object: nil,
+            queue: .main) { [weak self] _ in
+            guard let self, !self.buffer.isEmpty else { return }
+            self.scheduleCandidateRefresh()
+        }
     }
 
     override func viewWillAppear(_ animated: Bool) {

@@ -43,9 +43,10 @@ rule; nothing is ranked by sneaking an insert index past another lane.
 
 1. Learned phrases for this exact code (`userPhrases`, ~100000).
 2. Exact full-code matches (stored score + legacy boost + code boost).
-   For 3+ syllables the first 10 stay ahead of beam, so 记不住 beats
+   For 3+ syllables the first 5 stay ahead of beam, so 记不住 beats
    a beam-assembled 级不住.
-3. Beam sentences (frequency − boundary + collocation + code boost).
+3. Beam sentences (top 5; frequency − boundary + collocation +
+   code boost, clean best first, corrected merged by score).
 4. Remaining exact matches.
 5. Fuzzy corrections (frequency − 2600), capped below the best exact
    score. No personal boost. `nihj` can still surface 你好
@@ -89,8 +90,36 @@ Dictionary swap holds the lock for the whole file swap (a background
 search waits; it must never step a finalized statement or use a
 closed db) and fires its completion after unlocking. After a swap
 records versions and saves addon state, the overlay index is
-reloaded and layering caches dropped, so score lanes apply
-immediately after an addon import, not after a restart.
+reloaded once (the swap's initial open skips it) and layering
+caches dropped, so score lanes apply immediately after an addon
+import, not after a restart.
+
+Overlay index persistence (jetsam): reloading the overlay used to
+fully JSON-decode all addon state files (104918 rows, 20–40MB
+transient) on every extension launch and twice per swap, against a
+50–70MB extension ceiling. The overlay now persists as
+`dicts/overlay-index.bin` (~1.0MB: header + sorted Int64 hashes +
+hash/frequency pairs, keyed by stable FNV-1a — `String.hashValue`
+is per-process seeded and cannot persist). Launch reads the binary
+only when a cheap fingerprint (active base + recorded versions +
+state file name/size/mtime, stat only) matches; any mismatch —
+first launch after upgrade, addon import/update, corrupt index —
+decodes state JSON once and rewrites the index (self-healing).
+State JSON remains the import/validation source of truth; the
+incremental update chain is unchanged. Engine init opens the
+dictionary without the overlay and loads the index on a background
+queue under `accessLock`, then drops layering caches and bumps the
+generation and posts `dictionaryOverlayLoaded` on the main queue;
+the controller recomputes the current buffer on that notification
+(the generation bump alone only affects the next flush/tap/
+keystroke, leaving on-screen candidates pre-overlay). SQLite
+page cache is pinned at its default (`cache_size = -2000`,
+2000 KiB -- the SQLite default, not a reduction below it).
+Known limitation: the first launch after upgrade (no binary
+index yet) still JSON-decodes the addon state once on the
+background queue to build the index, so that one launch carries
+the decode memory peak (off the main thread); later launches
+read the binary only.
 
 The controller owns a serial queue `shuangpin.candidates` and a
 generation counter.
@@ -130,8 +159,10 @@ they are not claimed to pass until a device or a simulator run says so.
 
 ## Eval (corrected)
 
-`tools/eval_rank.py` beam now matches `bestSentences`: dp is indexed
-by the landing syllable, and `dp[i+1]` is cut to 40 after position i.
+`tools/eval_rank.py` beam approximates `bestSentences` (clean rows,
+no learning state): dp is indexed by the landing syllable, and
+`dp[i+1]` is cut to 40 clean paths after position i (32 clean +
+8 corrected with correction on).
 The 53/234 figure from 161e9ec measured a different engine and is void.
 
 `keepSegment` was dead code. A segment is one code length, and
@@ -179,24 +210,71 @@ the path count for no gain on this set.
 
 ## Full coverage and segment correction
 
-Lane for 3+ syllables is exact top 5, then beam top 5, then the rest.
-exact 10 + beam 3 put the expected text in the first 5 for 203/234;
-exact 5 + beam 5 does 215/234. Top-1 stayed 171/234. jibuvu is still
-记不住, diyigekw still starts with 第一.
+Lane for 3+ syllables is exact top 5, then beam top 5, then the
+rest. exact 10 + beam 3 put the expected text in the first 5 for
+203/234; exact 5 + beam 5 does 215/234. Top-1 stayed 171/234.
+jibuvu is still 记不住, diyigekw still starts with 第一.
 
-If any candidate consumes the whole buffer, at least two of the first
-five do, and a full-coverage row is not dropped by the cut to 60.
+Full-coverage guarantee: if any candidate consumes the whole
+buffer, at least min(2, fullCount) of the first five do --
+including when only one exists. Rows are moved into a non-full
+slot in positions 2-5 (index 0 never displaced) after dedupe, so
+the count is checked on the list the user sees. At the cut to 60,
+full-coverage rows are rescued over partial/prefix rows; if
+full-coverage rows alone exceed 60 they keep their order and the
+tail is cut. The guarantee is priority over partial/prefix, not
+unlimited retention.
 
-Segment correction: length 1 and 2 may take one adjacent-key variant,
-one correction per path, dp keeps 32 clean + 8 corrected. Penalty
-2600, the same as whole-word fuzzy. Calibrated on the injected eval:
-1500 flipped 4 clean top-1, 2600 flipped 0, 4000 and 6000 recovered
-less. The best corrected sentence takes position 5 if the score merge
-did not already place it there, so it reaches the first screen
-without displacing the clean first candidate. Whole-word fuzzy is
-unchanged (nihj, dmha).
+Segment correction runs inside the same beam as clean paths
+(state carries a corrected flag; dp keeps 32 clean + 8 corrected).
+Length 1 and 2 segments may take one adjacent-key variant, one
+correction per path. The previous two-pass version re-ran the
+clean dp inside the correcting beam (~2.6x clean expansions);
+unified measures 2463 vs 1540 expansions/sentence, 1.60x
+(2603 vs 1629 on 3+ syllables). Still on the background queue.
+Variant rows read top 3 per variant code and keep 4 per segment;
+empty variant results are cached in fuzzyVariantCache (limit
+3000), since segment correction re-asks the same variants every
+keystroke and most are misses.
 
-Injection (one adjacent substitution, position (i*3+1) % len, first
-neighbour), no correction: syl3 0/16 top5, syl4 0/8. With the above:
-syl3 8/16 top5, syl4 5/8. Expansions 2465/sentence against 1540 clean,
-1.6x. Still on the background queue.
+Penalty and reserve gate are measured, not asserted
+(`tools/eval_rank.py --inject` computes all of it; the earlier
+hard-coded print and the --inject crash are fixed, and the
+evaluator mirrors the engine's structure: LIMIT 3 per variant,
+explicit corrected flag, clean-word exclusion, same reserve
+rules. Remaining stated differences: engine clean rows carry
+codeBoost/learned phrases, corrected rows do not (offline both
+are zero); partial/prefix/mixed lanes are not simulated, so the
+reserve's disposable slot never exists offline).
+
+Injection (one adjacent substitution, position (i*3+1) % len,
+first neighbour), no correction: syl3 top5 0/16, syl4 0/8.
+With correction and the gated reserve below:
+- penalty 1500: syl3 top5 11/16, syl4 8/8; clean top5 hits drop
+  to 210, corrected sentence in clean top 5 for 130/234.
+- penalty 2600: syl3 top5 9/16, syl4 7/8; clean top1/top5
+  unchanged 171/215, 0 clean top-1 flips, corrected in clean
+  top 5 for 15/234.
+- penalty 4000: syl3 top5 7/16, syl4 6/8; zero clean pollution.
+2600 ships. A corrected sentence never leads the beam lane while
+a clean sentence exists, so it cannot become the space-commit
+candidate on clean input through the merge lane either.
+
+Position-5 reserve is gated: best corrected sentence enters
+the first five only when it trails the best clean sentence by
+at most 1500 (or there is no clean sentence), fewer than 5
+exact rows exist, and a disposable slot exists in the first
+five -- a slot that is not an exact whole word, not a learned
+phrase, and not full-coverage; it inserts there (shifting down)
+or gives up, never overwriting. An exact #5 -- e.g. an
+adult-package word typed in full -- is therefore never
+displaced, and neither is a beam sentence. Controls in
+--inject are literal: no-reserve measures syl3 9/16, clean
+top5 215, corrected-in-top5 15/234; truly unconditional
+(always overwrite position 5, no gap/exact gate) measures
+syl3 10/16, 218/234, clean top5 215 -> 210. The shipped gate
+matches no-reserve in the simulator because every assembled
+row there is full-coverage (no disposable slot); on device a
+partial row in the first five is disposable and the reserve
+can fire. Gated gap 2000 measures identically offline.
+Whole-word fuzzy is unchanged (nihj, dmha).
