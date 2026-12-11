@@ -551,6 +551,58 @@ enum FullPinyin {
                 }
             }
         }
+
+        // Interleaved full syllables and initials anywhere:
+        // bu+c+yong （不常用）, ni+h+ma. The head/tail splits above
+        // cannot express an initial in the middle, so bucyong
+        // fell back to pure-initial beam garbage （不才用哦你个）.
+        func walkMixed(_ index: Int, _ pattern: String,
+                       _ lengths: [Int], _ initials: Int,
+                       _ fulls: Int, _ penalty: Int) {
+            if index == chars.count {
+                if initials > 0, fulls > 0 {
+                    add(pattern, lengths, penalty)
+                }
+                return
+            }
+            guard lengths.count < 8 else { return }
+            // Full syllable first (longest match).
+            let maxLength = min(6, chars.count - index)
+            for length in stride(from: maxLength, through: 2, by: -1) {
+                let typed = String(chars[index..<(index + length)])
+                guard let syllable = canonical(typed),
+                      let code = naturalCode(for: syllable)
+                else { continue }
+                walkMixed(index + length, pattern + code,
+                          lengths + [length], initials, fulls + 1,
+                          penalty)
+            }
+            // Digraph initial typed in full: zh/ch/sh.
+            if index + 1 < chars.count, chars[index + 1] == "h" {
+                let digraph: String? = switch chars[index] {
+                case "z": "v?"
+                case "c": "i?"
+                case "s": "u?"
+                default: nil
+                }
+                if let digraph {
+                    walkMixed(index + 2, pattern + digraph,
+                              lengths + [2], initials + 1, fulls,
+                              penalty + 60)
+                }
+            }
+            // Single initial.
+            let letter = chars[index]
+            walkMixed(index + 1,
+                      pattern + initialPattern(for: letter),
+                      lengths + [1], initials + 1, fulls,
+                      penalty + 60
+                          + ("aeiou".contains(letter) ? 120 : 0))
+        }
+        if chars.count <= 24 {
+            walkMixed(0, "", [], 0, 0, 0)
+        }
+
         // Stable by insertion order on penalty ties, so digraph
         // readings (sh as one initial) stay ahead of split ones.
         return result.enumerated()

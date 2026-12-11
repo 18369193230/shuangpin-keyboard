@@ -1135,6 +1135,7 @@ final class Engine {
         "[su]?l?m?": ["睡了吗"],
         "w?a?n?": ["我爱你"],
         "d?b?q?": ["对不起"],
+        "w?f?l?": ["我服了"],
         "m?g?x?": ["没关系"],
         "d?y?x?": ["等一下"],
         "m?[su]?d?": ["马上到"],
@@ -1153,6 +1154,7 @@ final class Engine {
     private static let abbreviationBoosts: [String: [String: Int]] = [
         "n?h?": ["你好": 400],
         "x?x?": ["谢谢": 100],
+        "x?t?": ["系统": 800],
         "[zv]?d?l?": ["知道了": 800],
     ]
 
@@ -1460,6 +1462,13 @@ final class Engine {
             // a lone letter has not committed to a syllable, and the
             // generic prefix scan lets high-scored multi-character
             // addon words in (a -> 爱液 from aiye, nihka -> 你好爱液).
+            // Exact prefix completions first: dierg -> 第二个 is a
+            // dictionary word whose code starts with the buffer;
+            // the predictive sentence+char below assembled 地儿个
+            // and buried it.
+            for row in boosted(prefix(buffer, limit: 60)).prefix(10) {
+                add(row.0, buffer.count, row.1)
+            }
             if evenPart.count >= 2, let sentence = bestSentence(evenPart),
                let initial = buffer.last {
                 var added = 0
