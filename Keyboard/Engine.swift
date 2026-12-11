@@ -1438,7 +1438,7 @@ final class Engine {
                 return $0.2 > $1.2
             }.filter {
                 !$0.1.isEmpty && seen.insert($0.1).inserted
-            }.prefix(8).map { ($0.1, $0.0) }
+            }.prefix(5).map { ($0.1, $0.0) }
     }
 
     private func exact(_ code: String, limit: Int) -> [(String, Int)] {
@@ -1966,7 +1966,7 @@ final class Engine {
             .map { ($0.0 + userBoost($0.1), $0.1) }
             .sorted { $0.0 > $1.0 }.filter {
                 !$0.1.isEmpty && seen.insert($0.1).inserted
-            }.prefix(5).map { ($0.1, $0.0) }
+            }.prefix(8).map { ($0.1, $0.0) }
     }
 
     private func bestSentence(_ buffer: String) -> (String, Int)? {
