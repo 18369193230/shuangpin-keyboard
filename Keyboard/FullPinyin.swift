@@ -149,10 +149,18 @@ enum FullPinyin {
             if index == chars.count {
                 // Prefer fewer, longer syllables: xian is 先 first,
                 // xi'an (西安) second.
+                // A one-letter syllable (a/e/o) inside a longer
+                // buffer is almost never intended: wuanan is
+                // wu+an+an, not wu+a+nan （物啊难）.
+                let singleVowels = syllables.filter {
+                    $0.count == 1
+                }.count
                 found.append(Parse(
                     syllables: syllables, syllableLengths: lengths,
                     tail: "", engineCode: engineCode,
-                    penalty: max(0, syllables.count - 1) * 120))
+                    penalty: max(0, syllables.count - 1) * 120
+                        + (syllables.count > 1
+                            ? singleVowels * 300 : 0)))
                 return
             }
             // Unfinished final syllable: nih, zh, qio, ...
@@ -194,8 +202,10 @@ enum FullPinyin {
                     return $0.syllables.count < $1.syllables.count
                 }
                 if $0.syllableLengths != $1.syllableLengths {
-                    return $0.syllableLengths
-                        .lexicographicallyPrecedes($1.syllableLengths)
+                    // Longer syllables earlier: wanan is wan+an
+                    // （晚安）, not wa+nan.
+                    return $1.syllableLengths
+                        .lexicographicallyPrecedes($0.syllableLengths)
                 }
                 if $0.syllables.joined() != $1.syllables.joined() {
                     return $0.syllables.joined()
