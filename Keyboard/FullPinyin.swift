@@ -424,14 +424,18 @@ enum FullPinyin {
         let allParses = parses(for: buffer)
         var result: [Candidate] = []
         var seen = Set<String>()
+        var earlyInserted = 0
         func merge(_ candidates: [Candidate], primary: Bool,
-                   earlyInsert: Bool = false) {
+                   earlyInsert: Bool = false,
+                   earlyLimit: Int = .max) {
+            var earlyUsed = 0
             for candidate in candidates {
                 let key = "\(candidate.text)|\(candidate.consumed)"
                 guard seen.insert(key).inserted else { continue }
                 if primary || candidate.consumed != buffer.count {
                     result.append(candidate)
-                } else if earlyInsert {
+                } else if earlyInsert && earlyUsed < earlyLimit {
+                    earlyUsed += 1
                     // Initials-first keyboard: a plausible
                     // abbreviation/mixed reading joins after the
                     // first few full-buffer candidates instead of
@@ -446,7 +450,11 @@ enum FullPinyin {
                             break
                         }
                     }
-                    result.insert(candidate, at: insertAt)
+                    result.insert(
+                        candidate,
+                        at: min(insertAt + earlyInserted,
+                                result.count))
+                    earlyInserted += 1
                 } else {
                     // Secondary readings join after the primary
                     // parse's full-buffer candidates.
@@ -462,8 +470,16 @@ enum FullPinyin {
                   primary: true)
             for parse in buffer.count > 24
                 ? [] : Array(allParses.dropFirst()) {
+                // A secondary reading's top words must stay
+                // reachable: xi+an's 西安 sat behind all 57
+                // exact singles of xian. Its first three
+                // full-buffer candidates join after the
+                // primary's first five; the rest keep the
+                // usual secondary position.
                 merge(candidates(for: parse, bufferCount: buffer.count),
-                      primary: false)
+                      primary: false,
+                      earlyInsert: parse.isComplete,
+                      earlyLimit: 3)
             }
         }
         // Abbreviation （简拼 nh -> 你好） and mixed full+initial
