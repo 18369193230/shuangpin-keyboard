@@ -154,6 +154,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private var panel: Panel = .letters
     private var chineseMode = true
+    private var letterKeyButtons: [(String, KeyButton)] = []
     private var shiftOn = false
     private var capsLock = false
     private var lastShiftTap: Date?
@@ -1597,6 +1598,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func letterKey(_ letter: String, alternate: String?) -> KeyButton {
         let key = KeyButton(title: letter, alternate: alternate)
+        letterKeyButtons.append((letter, key))
         key.keyBackground = keyColor
         key.setTitleColor(KeyboardColors.letter)
         key.onTap = { [weak self] in
@@ -2018,6 +2020,7 @@ final class KeyboardViewController: UIInputViewController {
             self.commitBuffer()
             self.chineseMode.toggle()
             self.updateToggleTitles()
+            self.refreshLetterCase()
         }
         toggle.widthAnchor.constraint(equalToConstant: 52).isActive = true
         toggleButton = toggle
@@ -2464,6 +2467,7 @@ final class KeyboardViewController: UIInputViewController {
             if shiftOn && !capsLock {
                 shiftOn = false
                 shiftButton?.setTitle("⇧")
+                refreshLetterCase()
             }
         }
     }
@@ -2482,6 +2486,16 @@ final class KeyboardViewController: UIInputViewController {
         }
         lastShiftTap = now
         shiftButton?.setTitle(capsLock ? "⬆" : (shiftOn ? "⇪" : "⇧"))
+        refreshLetterCase()
+    }
+
+    /// English mode shows lowercase by default; shift/caps shows
+    /// uppercase. Chinese mode keeps uppercase key faces.
+    private func refreshLetterCase() {
+        let upper = chineseMode || shiftOn || capsLock
+        for (letter, key) in letterKeyButtons {
+            key.setTitle(upper ? letter : letter.lowercased())
+        }
     }
 
     /// Type a digit/operator into the text field and mirror it for
