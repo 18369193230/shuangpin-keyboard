@@ -2239,18 +2239,17 @@ final class Engine {
         }
         if let alternate, let phrases = userPhrases[alternate] {
             // The pattern key is lossy: n?b? holds every word
-            // picked by abbreviation nb （牛逼/你别/你把）, and
-            // reading it back for the exact code nabm put those
-            // ahead of the exact 那边. A dictionary phrase only
-            // crosses over when its own code is the typed code;
-            // a learned sentence with no dictionary entry
-            // crosses when its length matches the syllable
-            // count, so wuanan still resurfaces 午安安.
+            // picked by abbreviation nb （牛逼/你别/你把）. Reading
+            // it back for every code with those initials put 牛逼
+            // ahead of 那边 for nabian (nabm). Only a word whose
+            // own dictionary code is this exact code crosses over,
+            // so nh-learned 你好 still leads nihao. A sentence with
+            // no dictionary entry stays on the exact code it was
+            // picked under (already in userPhrases[key]); length
+            // matching is not enough, that is what let 牛逼 leak.
             for (text, count) in phrases {
                 let codes = naturalCodes(forWord: text)
-                guard codes.contains(key)
-                    || (codes.isEmpty && text.count == key.count / 2)
-                else { continue }
+                guard codes.contains(key) else { continue }
                 merged[text] = max(merged[text] ?? 0, count)
             }
         }
