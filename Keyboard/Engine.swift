@@ -214,9 +214,21 @@ final class Engine {
                 migratedPhrases = true
             }
         }
-        if migratedPhrases,
-           let data = try? JSONEncoder().encode(userPhrases) {
-            try? data.write(to: userPhrasesURL, options: .atomic)
+        if migratedPhrases {
+            // Same cap as learnPhrase: dual-write can double the
+            // key count. Trim before the first persist so the file
+            // does not sit at ~6000 until the next pick.
+            if userPhrases.count > 3000 {
+                let keep = userPhrases
+                    .sorted { ($0.value.values.max() ?? 0)
+                        > ($1.value.values.max() ?? 0) }
+                    .prefix(2500)
+                userPhrases = Dictionary(uniqueKeysWithValues:
+                    keep.map { ($0.key, $0.value) })
+            }
+            if let data = try? JSONEncoder().encode(userPhrases) {
+                try? data.write(to: userPhrasesURL, options: .atomic)
+            }
         }
         // Cached in memory: userBoost runs per candidate row per
         // keystroke, reading UserDefaults there was a typing lag source.
@@ -932,7 +944,8 @@ final class Engine {
             // candidate query cannot step the connection being
             // closed. clearMemos and completion run after unlock:
             // memoLock must never be taken while holding access.
-            var result: Result<Void, Error>?
+            var result: Result<Void, Error> =
+                .failure(EngineError.badDictionary)
             var reopened = false
             access.lock()
             let destination = dictionaryURL(id: id)
@@ -967,7 +980,7 @@ final class Engine {
                     }
                     throw error
                 }
-                guard openDictionaryLocked(id: id) else {
+                if !openDictionaryLocked(id: id) {
                     try? FileManager.default.removeItem(at: destination)
                     if hadOld {
                         try? FileManager.default.moveItem(
@@ -975,11 +988,7 @@ final class Engine {
                         reopened = openDictionaryLocked(id: id)
                     }
                     result = .failure(EngineError.badDictionary)
-                    access.unlock()
-                    if reopened { FullPinyin.clearMemos() }
-                    completion(result!)
-                    return
-                }
+                } else {
                 try? FileManager.default.removeItem(at: backupURL)
                 var versions = UserDefaults.standard
                     .dictionary(forKey: "dict_versions") as? [String: String] ?? [:]
@@ -987,13 +996,15 @@ final class Engine {
                 UserDefaults.standard.set(versions, forKey: "dict_versions")
                 reopened = true
                 result = .success(())
+                }
             } catch {
                 reopened = openDictionaryLocked(id: id)
                 result = .failure(error)
             }
             access.unlock()
+            // After unlock: memoLock must never be taken while holding access.
             if reopened { FullPinyin.clearMemos() }
-            completion(result!)
+            completion(result)
         }
     }
 

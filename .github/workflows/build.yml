@@ -23,7 +23,17 @@ jobs:
 
       - name: Run unit tests
         run: |
-          SIM=$(xcrun simctl list devices available | grep -oE 'iPhone [0-9]+( Pro( Max)?)?' | head -1)
+          # Name is everything before the UUID parenthesis, so
+          # "iPhone 16 Plus" and "iPhone SE (3rd generation)" stay intact.
+          SIM=$(xcrun simctl list devices available \
+            | grep -E '^[[:space:]]+iPhone ' \
+            | head -1 \
+            | sed -E 's/^[[:space:]]+//; s/ \([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\).*//')
+          if [ -z "$SIM" ]; then
+            echo "No available iPhone simulator"
+            xcrun simctl list devices available
+            exit 1
+          fi
           echo "Using simulator: $SIM"
           xcodebuild \
             -project Shuangpin.xcodeproj \
