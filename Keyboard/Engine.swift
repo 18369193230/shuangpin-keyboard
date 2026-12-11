@@ -992,9 +992,15 @@ final class Engine {
                              limit: Int) -> [(String, Int)] {
         cachedRows("a|\(pattern)|\(limit)") {
             guard let db else { return [] }
+            // Range-bound by the literal prefix so idx_code can
+            // seek instead of scanning the whole dictionary
+            // (768k rows on the extended dict made typing lag
+            // on iPhone 13). Patterns starting with a class
+            // ([zv]?) get two ranges via the first letters.
             let sql = """
                 SELECT word, score FROM entries
-                WHERE length(code) = ? AND code GLOB ?
+                WHERE code >= ? AND code < ?
+                  AND length(code) = ? AND code GLOB ?
                 ORDER BY score DESC LIMIT ?
                 """
             let stmt: OpaquePointer?
@@ -1011,9 +1017,29 @@ final class Engine {
             }
             let transient = unsafeBitCast(
                 -1, to: sqlite3_destructor_type.self)
-            sqlite3_bind_int(stmt, 1, Int32(codeLength))
-            sqlite3_bind_text(stmt, 2, pattern, -1, transient)
-            sqlite3_bind_int(stmt, 3, Int32(limit))
+            var prefix = ""
+            for ch in pattern {
+                if ch == "?" || ch == "[" { break }
+                prefix.append(ch)
+            }
+            if prefix.isEmpty, pattern.hasPrefix("["),
+               let close = pattern.firstIndex(of: "]") {
+                // Class first unit: bound by its smallest letter
+                // to one past its largest.
+                let letters = pattern[pattern.index(after: pattern.startIndex)..<close]
+                prefix = String(letters.min() ?? "a")
+                let upper = String(UnicodeScalar(
+                    (letters.max()?.unicodeScalars.first?.value ?? 97) + 1)!)
+                sqlite3_bind_text(stmt, 1, prefix, -1, transient)
+                sqlite3_bind_text(stmt, 2, upper, -1, transient)
+            } else {
+                let upper = prefix.isEmpty ? "{" : prefix + "{"
+                sqlite3_bind_text(stmt, 1, prefix, -1, transient)
+                sqlite3_bind_text(stmt, 2, upper, -1, transient)
+            }
+            sqlite3_bind_int(stmt, 3, Int32(codeLength))
+            sqlite3_bind_text(stmt, 4, pattern, -1, transient)
+            sqlite3_bind_int(stmt, 5, Int32(limit))
             var rows: [(String, Int)] = []
             while sqlite3_step(stmt) == SQLITE_ROW {
                 if let cText = sqlite3_column_text(stmt, 0) {
@@ -1055,7 +1081,8 @@ final class Engine {
     /// maps units back to typed letters. engineCode carries the
     /// pattern itself so phrase learning is keyed by the
     /// abbreviation typed.
-    func patternCandidates(pattern: String) -> [Candidate] {
+    func patternCandidates(pattern: String,
+                           includeSentences: Bool = true) -> [Candidate] {
         let unitStrings = Self.patternUnits(pattern)
         let units = unitStrings.count
         guard units >= 1 else { return [] }
@@ -1098,7 +1125,7 @@ final class Engine {
         for row in exactRows.prefix(units >= 3 ? 5 : 30) {
             add(row.0, units, row.1)
         }
-        if units >= 2 {
+        if units >= 2, includeSentences {
             for sentence in patternSentences(pattern).prefix(5) {
                 add(sentence.0, units, sentence.1)
             }

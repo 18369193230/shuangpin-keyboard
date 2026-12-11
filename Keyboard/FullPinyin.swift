@@ -355,7 +355,8 @@ enum FullPinyin {
         // secondary otherwise.
         let patterns = patternParses(for: buffer)
         for (index, patternParse) in patterns.enumerated() {
-            merge(patternCandidates(for: patternParse),
+            merge(patternCandidates(for: patternParse,
+                                    includeSentences: index == 0),
                   primary: result.isEmpty && index == 0,
                   earlyInsert: patternParse.penalty <= 120)
         }
@@ -612,13 +613,16 @@ enum FullPinyin {
                 }
                 return $0.offset < $1.offset
             }
-            .prefix(10).map { $0.element }
+            .prefix(5).map { $0.element }
     }
 
     private static func patternCandidates(
-        for patternParse: PatternParse
+        for patternParse: PatternParse,
+        includeSentences: Bool = true
     ) -> [Candidate] {
-        Engine.shared.patternCandidates(pattern: patternParse.pattern)
+        Engine.shared.patternCandidates(
+            pattern: patternParse.pattern,
+            includeSentences: includeSentences)
             .map { candidate in
                 let units = min(candidate.consumed,
                                 patternParse.unitLengths.count)
