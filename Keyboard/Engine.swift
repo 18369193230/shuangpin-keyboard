@@ -8,8 +8,8 @@ struct Candidate {
     /// How many typed letters selecting this candidate consumes.
     let consumed: Int
     let score: Int
-    /// Natural-code code this candidate was picked under, for
-    /// phrase learning. Empty for raw-letter English candidates.
+    /// Pinyin code or abbreviation key this candidate was picked
+    /// under, for phrase learning. Empty for raw-letter English.
     var engineCode: String = ""
 }
 
@@ -123,24 +123,6 @@ private struct HalfEvictingCache<Value> {
     }
 }
 
-/// A memoized candidate list plus everything its computation read from
-/// the user's learning state, so learning a word only drops the entries
-/// that could actually have changed (hash values; a collision can only
-/// cause an unneeded recompute, never a stale result).
-private struct CachedCandidates {
-    let result: [Candidate]
-    /// Words whose personal boost was consulted.
-    let words: Set<Int>
-    /// Previous words whose bigram row was consulted.
-    let prevs: Set<Int>
-    /// Codes whose learned phrases were consulted.
-    let codes: Set<Int>
-    /// Earliest time a consulted word's recency factor changes.
-    let expiry: TimeInterval
-}
-
-/// Natural-code double pinyin engine backed by an imported SQLite dictionary.
-/// Codes are two letters per syllable, so a buffer splits cleanly into pairs.
 final class Engine {
     static let shared = Engine()
 
@@ -221,16 +203,14 @@ final class Engine {
             }
         }
         // One-time migration: phrases learned before dual-write sit
-        // only under natural-code keys, invisible to abbreviation
-        // pattern reads. Backfill pattern keys (max count, old keys
         // kept). Pure CPU, no SQL.
         var migratedPhrases = false
         for (code, phrases) in userPhrases
         where !code.contains("?") && !code.contains("[") {
-            guard let pattern = Self.abbreviationKey(forPinyin: code) else { continue }
+            guard let abbrKey = Self.abbreviationKey(forPinyin: code) else { continue }
             for (text, count) in phrases
-            where (userPhrases[pattern]?[text] ?? 0) < count {
-                userPhrases[pattern, default: [:]][text] = count
+            where (userPhrases[abbrKey]?[text] ?? 0) < count {
+                userPhrases[abbrKey, default: [:]][text] = count
                 migratedPhrases = true
             }
         }
@@ -257,7 +237,6 @@ final class Engine {
         // Bundled fallback dictionary: typing works immediately
         // after install, before any cloud import. Seed it into the
         // dicts folder once (no version recorded, so cloud import
-        // is still offered and replaces it); the double-pinyin
         // build's dictionary file is never touched.
         // Drop a half-copied seed from a killed first launch.
         if let files = try? FileManager.default.contentsOfDirectory(
@@ -387,11 +366,8 @@ final class Engine {
     private func openDictionaryLocked(id: String) -> Bool {
         for stmt in stmtCache.values { sqlite3_finalize(stmt) }
         stmtCache.removeAll()
-        candidateCache.removeAll()
         queryCache.removeAll()
-        fuzzyCache.removeAll()
         pairWordCache.removeAll()
-        shortPrefixCache.removeAll()
         assocCache.removeAll()
         pinyinCodeCache.removeAll()
         if let db { sqlite3_close(db) }
@@ -406,7 +382,6 @@ final class Engine {
             return false
         }
         db = handle
-        // Old natural-code databases have no initials column.
         // Refuse them so the caller re-seeds the pinyin bundled db.
         var stmt: OpaquePointer?
         let ok = sqlite3_prepare_v2(
@@ -985,12 +960,9 @@ final class Engine {
             let backupURL = dictsURL.appendingPathComponent("\(id).backup.db")
             for stmt in stmtCache.values { sqlite3_finalize(stmt) }
             stmtCache.removeAll()
-            candidateCache.removeAll()
-            queryCache.removeAll()
-            fuzzyCache.removeAll()
-            pairWordCache.removeAll()
-            shortPrefixCache.removeAll()
-            assocCache.removeAll()
+                queryCache.removeAll()
+                pairWordCache.removeAll()
+                assocCache.removeAll()
             pinyinCodeCache.removeAll()
             if let db { sqlite3_close(db) }
             db = nil
@@ -1065,9 +1037,7 @@ final class Engine {
     /// caches stay valid, and learning invalidates only what it affects.
     func clearCaches() {
         access.lock(); defer { access.unlock() }
-        candidateCache.removeAll()
         queryCache.removeAll()
-        fuzzyCache.removeAll()
         pairWordCache.removeAll()
         assocCache.removeAll()
         pinyinCodeCache.removeAll()
@@ -1075,7 +1045,7 @@ final class Engine {
 
     private var stmtCache: [String: OpaquePointer] = [:]
     /// Raw dictionary rows (pre user-boost) memoized by query: the beam
-    /// search and fuzzy correction re-ask for the same codes many times
+    /// search re-asks for the same codes many times
     /// per keystroke, and prefix scans sort thousands of rows.
     private var queryCache = HalfEvictingCache<[(String, Int)]>(limit: 800)
     /// word -> dictionary codes, for the read-time phrase filter.
@@ -1144,42 +1114,27 @@ final class Engine {
         return rows
     }
 
-    /// All single characters for the first syllable, for 单字 tab.
-    func singleCharacters(for buffer: String) -> [Candidate] {
-        access.lock(); defer { access.unlock() }
-        let code = String(buffer.prefix(2))
-        return exact(code, limit: 200)
-            .filter { $0.0.count == 1 }
-            .map { ($0.0, $0.1 + userBoost($0.0)) }
-            .sorted { $0.1 > $1.1 }
-            .map { Candidate(text: $0.0, consumed: 2, score: $0.1) }
-    }
-
-    /// Read-only: words for the buffer's leading 1-4 syllables (never
-    /// the whole buffer), up to limit per prefix length, longest
-    /// prefix first, personal boost applied like the strip's partial
-    /// words. The strip's candidates(for:) keeps only 8 per length;
-    /// the expanded panel's 全部 tab appends these so every single
-    /// character of the first syllable shows. Does not change
-    /// candidates(for:) or any cache it uses.
-    func prefixPartialCandidates(for buffer: String, limit: Int) -> [Candidate] {
-        access.lock(); defer { access.unlock() }
-        let syllables = buffer.count / 2
-        guard syllables >= 2 else { return [] }
-        var result: [Candidate] = []
-        for length in stride(from: min(4, syllables - 1), through: 1, by: -1) {
-            let code = String(buffer.prefix(length * 2))
-            let rows = exact(code, limit: limit)
-                .map { ($0.0, $0.1 + userBoost($0.0)) }
-                .sorted { $0.1 > $1.1 }
-            for row in rows {
-                result.append(Candidate(
-                    text: row.0, consumed: length * 2, score: row.1))
+    private func queryRows(sql: String, bind: String,
+                           limit: Int) -> [(String, Int, String)] {
+        guard let db else { return [] }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK
+        else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(stmt, 1, bind, -1, transient)
+        sqlite3_bind_int(stmt, 2, Int32(limit))
+        var rows: [(String, Int, String)] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let w = sqlite3_column_text(stmt, 0),
+               let c = sqlite3_column_text(stmt, 2) {
+                rows.append((String(cString: w),
+                             Int(sqlite3_column_int(stmt, 1)),
+                             String(cString: c)))
             }
         }
-        return result
+        return rows
     }
-
 
     private func exact(_ code: String, limit: Int) -> [(String, Int)] {
         cachedRows("e|\(code)|\(limit)") {
@@ -1196,534 +1151,9 @@ final class Engine {
         return locked { exact(code, limit: 1).first?.1 ?? 0 }
     }
 
-    /// Prefix scans for 1-2 letter codes touch the largest slices of the
-    /// dictionary (every code starting with 'n', 'ni', ...) and are the
-    /// most expensive queries, hit by the first letters of every new
-    /// composition. There are at most a few hundred distinct keys and the
-    /// rows are raw dictionary rows (no personal boost), so they are kept
-    /// outside the bounded caches: clearCaches() leaves them alone and
-    /// only a dictionary change (openDictionary) drops them.
-    private var shortPrefixCache: [String: [(String, Int)]] = [:]
-
-    private func prefix(_ code: String, limit: Int,
-                        singleCharacterOnly: Bool = false) -> [(String, Int)] {
-        if code.count <= 2 {
-            let key = "\(code)|\(limit)|\(singleCharacterOnly)"
-            if let hit = shortPrefixCache[key] { return hit }
-            let rows = prefixUncached(code, limit: limit,
-                                      singleCharacterOnly: singleCharacterOnly)
-            shortPrefixCache[key] = rows
-            return rows
-        }
-        return cachedRows("p|\(code)|\(limit)|\(singleCharacterOnly)") {
-            prefixUncached(code, limit: limit,
-                           singleCharacterOnly: singleCharacterOnly)
-        }
-    }
-
-    private func prefixUncached(_ code: String, limit: Int,
-                                singleCharacterOnly: Bool = false) -> [(String, Int)] {
-        // Range scan on the code index: [code, code + "{") covers all completions.
-        guard let db else { return [] }
-        // The single-character variant filters in SQL, not after LIMIT:
-        // high-scored multi-character addon words (aiye 爱液) would
-        // otherwise fill the whole page and leave nothing to show.
-        let sql = singleCharacterOnly ? """
-            SELECT word, score FROM entries
-            WHERE code >= ? AND code < ? AND code != ?
-              AND length(code) = 2 AND length(word) = 1
-            ORDER BY score DESC LIMIT ?
-            """ : """
-            SELECT word, score FROM entries
-            WHERE code >= ? AND code < ? AND code != ?
-            ORDER BY score DESC LIMIT ?
-            """
-        // Cached statement: prefix runs every keystroke, re-preparing
-        // the SQL each time was wasted main-thread work.
-        let stmt: OpaquePointer?
-        if let cached = stmtCache[sql] {
-            stmt = cached
-            sqlite3_reset(stmt)
-            sqlite3_clear_bindings(stmt)
-        } else {
-            var prepared: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &prepared, nil) == SQLITE_OK
-            else { return [] }
-            stmt = prepared
-            stmtCache[sql] = prepared
-        }
-        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-        sqlite3_bind_text(stmt, 1, code, -1, transient)
-        sqlite3_bind_text(stmt, 2, code + "{", -1, transient)
-        sqlite3_bind_text(stmt, 3, code, -1, transient)
-        sqlite3_bind_int(stmt, 4, Int32(limit))
-        var rows: [(String, Int)] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            if let cText = sqlite3_column_text(stmt, 0) {
-                rows.append((String(cString: cText), Int(sqlite3_column_int(stmt, 1))))
-            }
-        }
-        return rows
-    }
-
-    // MARK: - Candidates
-
-    private var candidateCache = HalfEvictingCache<CachedCandidates>(limit: 250)
     /// Bumped on every learning change; FullPinyin's per-buffer
     /// memo keys on it so learned words take effect immediately.
     private(set) var learningGeneration = 0
-    private var fuzzyCache = HalfEvictingCache<[(String, Int)]>(limit: 250)
-
-    // What the computation in flight has read from the learning state
-    // (see CachedCandidates). Nested candidates(for:) calls (odd
-    // buffers reuse the even prefix) fold their reads into the outer one.
-    private var trackDepth = 0
-    private var trackWords = Set<Int>()
-    private var trackPrevs = Set<Int>()
-    private var trackCodes = Set<Int>()
-    private var trackExpiry = TimeInterval.infinity
-
-    func candidates(for buffer: String) -> [Candidate] {
-        access.lock(); defer { access.unlock() }
-        let now = Date().timeIntervalSince1970
-        if let cached = candidateCache[buffer] {
-            // Still valid unless a consulted word's age bracket
-            // (7d / 30d recency factor) has rolled over since.
-            if now < cached.expiry {
-                if trackDepth > 0 {
-                    trackWords.formUnion(cached.words)
-                    trackPrevs.formUnion(cached.prevs)
-                    trackCodes.formUnion(cached.codes)
-                    trackExpiry = min(trackExpiry, cached.expiry)
-                }
-                return cached.result
-            }
-            candidateCache[buffer] = nil
-        }
-        boostNow = now
-        let outerWords = trackWords
-        let outerPrevs = trackPrevs
-        let outerCodes = trackCodes
-        let outerExpiry = trackExpiry
-        trackWords = []
-        trackPrevs = []
-        trackCodes = []
-        trackExpiry = .infinity
-        trackDepth += 1
-        let result = computeCandidates(for: buffer)
-        trackDepth -= 1
-        let entry = CachedCandidates(
-            result: result, words: trackWords, prevs: trackPrevs,
-            codes: trackCodes, expiry: trackExpiry)
-        candidateCache[buffer] = entry
-        if trackDepth > 0 {
-            trackWords = outerWords.union(entry.words)
-            trackPrevs = outerPrevs.union(entry.prevs)
-            trackCodes = outerCodes.union(entry.codes)
-            trackExpiry = min(outerExpiry, entry.expiry)
-        } else {
-            trackWords = []
-            trackPrevs = []
-            trackCodes = []
-            trackExpiry = .infinity
-        }
-        return result
-    }
-
-    private func computeCandidates(for buffer: String) -> [Candidate] {
-        guard !buffer.isEmpty else { return [] }
-        var result: [Candidate] = []
-        var seen = Set<String>()
-        func add(_ text: String, _ consumed: Int, _ score: Int) {
-            let key = "\(text)|\(consumed)"
-            guard !seen.contains(key) else { return }
-            seen.insert(key)
-            result.append(Candidate(text: text, consumed: consumed, score: score))
-        }
-        func boosted(_ rows: [(String, Int)]) -> [(String, Int)] {
-            rows.map { ($0.0, $0.1 + userBoost($0.0)) }
-                .sorted { $0.1 > $1.1 }
-        }
-
-        // What the user picked for this exact code before comes
-        // first: it is the strongest signal there is, and for a
-        // picked sentence that is not a dictionary entry it is the
-        // only path by which the pick can ever resurface.
-        trackCodes.insert(buffer.hashValue)
-        if let phrases = mergedPhrases(for: buffer) {
-            for (text, count) in phrases
-                .sorted(by: { $0.value > $1.value }).prefix(3) {
-                add(text, buffer.count, 100_000 + count)
-            }
-        }
-
-        let syllables = buffer.count / 2
-        if buffer.count % 2 == 0 {
-            let exactRows = Array(boosted(exact(buffer, limit: 60)).prefix(30))
-            // Adjacent-key typo correction (nihj / nihl -> 你好). Fuzzy
-            // rows get NO personal-frequency boost and are capped below
-            // the best exact match: a frequently picked 和 (he) must
-            // never outrank the exact 呢 for ne.
-            var fuzzyRows = fuzzy(buffer)
-            if let bestExact = exactRows.first?.1 {
-                fuzzyRows = fuzzyRows.map { ($0.0, min($0.1, bestExact - 1)) }
-            }
-            let sentences = syllables >= 2 ? bestSentences(buffer) : []
-            if syllables >= 3 {
-                // Exact whole words first, then beam sentences, then
-                // typo corrections. Putting sentences first let a
-                // beam-assembled 级不住 outrank the dictionary's exact
-                // 记不住 (4218) for jibuvu: a segmentation guess must
-                // never beat a word the dictionary has verbatim for
-                // the exact code typed. Fuzzy rows likewise stay
-                // behind the exact sentence (see dmha below).
-                for row in exactRows.prefix(10) {
-                    add(row.0, buffer.count, row.1)
-                }
-                for sentence in sentences.prefix(5) {
-                    add(sentence.0, buffer.count, sentence.1)
-                }
-                for row in exactRows.dropFirst(10) {
-                    add(row.0, buffer.count, row.1)
-                }
-                for row in fuzzyRows { add(row.0, buffer.count, row.1) }
-            } else {
-                // Two syllables: exact whole words first, then the
-                // exact sentence, then typo corrections. Merging
-                // fuzzy rows into the whole-word list put them ahead
-                // of the sentence: dmha has no exact whole word, so
-                // the correction dmhw 电话 topped the list and the
-                // exact 点哈 sat behind every correction. A guessed
-                // typo must never outrank what was actually typed.
-                for row in exactRows { add(row.0, buffer.count, row.1) }
-                if let sentence = sentences.first {
-                    add(sentence.0, buffer.count, sentence.1)
-                }
-                for row in fuzzyRows { add(row.0, buffer.count, row.1) }
-            }
-            // Partial words: choose the first word, keep the rest composing.
-            if syllables >= 2 {
-                for length in stride(from: min(4, syllables - 1), through: 1, by: -1) {
-                    let code = String(buffer.prefix(length * 2))
-                    for row in boosted(exact(code, limit: 16)).prefix(8) {
-                        add(row.0, length * 2, row.1)
-                    }
-                }
-            }
-        }
-        // Odd length: one letter into the next syllable. Candidates for
-        // the completed part must still show (long sentences went blank
-        // here), plus corrected whole words.
-        if buffer.count % 2 == 1, buffer.count >= 3 {
-            let evenPart = String(buffer.dropLast())
-            // Predictive sentence completions: best sentence so far plus
-            // the likely next single character starting with the letter
-            // just typed (nihk + a -> 你好啊). Only single characters:
-            // a lone letter has not committed to a syllable, and the
-            // generic prefix scan lets high-scored multi-character
-            // addon words in (a -> 爱液 from aiye, nihka -> 你好爱液).
-            // Exact prefix completions first: dierg -> 第二个 is a
-            // dictionary word whose code starts with the buffer;
-            // the predictive sentence+char below assembled 地儿个
-            // and buried it.
-            for row in boosted(prefix(buffer, limit: 60)).prefix(10) {
-                add(row.0, buffer.count, row.1)
-            }
-            if evenPart.count >= 2, let sentence = bestSentence(evenPart),
-               let initial = buffer.last {
-                var added = 0
-                for row in boosted(prefix(String(initial), limit: 60,
-                                          singleCharacterOnly: true)) {
-                    guard row.0.count == 1, added < 8 else { continue }
-                    add(sentence.0 + row.0, buffer.count + 1,
-                        sentence.1 + row.1)
-                    added += 1
-                }
-            }
-            for candidate in candidates(for: evenPart) {
-                add(candidate.text, candidate.consumed, candidate.score)
-            }
-            for row in fuzzy(buffer) {
-                add(row.0, buffer.count, row.1)
-            }
-        }
-        // Completions for an unfinished buffer. A single letter has
-        // not committed to a syllable yet, so only offer the single
-        // characters of its two-code syllables (a -> 啊/按/爱), never
-        // multi-character words that merely start with that letter
-        // (a -> 爱液 from aiye).
-        for row in boosted(prefix(buffer, limit: 60,
-                                  singleCharacterOnly: buffer.count == 1))
-            .prefix(30) {
-            add(row.0, buffer.count, row.1)
-        }
-        // Mixed Chinese/English: offer the raw letters as a visible
-        // candidate, so English is one tap away without switching
-        // mode. It used to be appended after exact+fuzzy+partial+
-        // prefix rows (60+ of them) and then cut by prefix(60) /
-        // the strip's 20 buttons, so it effectively never appeared.
-        // Insert it near the front instead: second for a common
-        // English word (hello/ok/app...), fifth otherwise. Space
-        // still picks the Chinese first candidate.
-        if buffer.count >= 3 || Self.commonEnglish.contains(buffer),
-           !result.contains(where: {
-               $0.text == buffer && $0.consumed == buffer.count
-           }) {
-            let index = Self.commonEnglish.contains(buffer)
-                ? min(1, result.count) : min(4, result.count)
-            result.insert(
-                Candidate(text: buffer, consumed: buffer.count, score: 0),
-                at: index)
-        }
-        // Chinese prefix + English word at the end (hfnice -> 很nice).
-        // Only added, never replacing anything: it ranks second, so
-        // space still commits the usual first candidate. Once picked,
-        // learnPhrase puts it first for this exact code.
-        let mixed = mixedCandidates(buffer).filter {
-            !seen.contains("\($0.text)|\($0.consumed)")
-        }
-        if !mixed.isEmpty {
-            result.insert(contentsOf: mixed, at: min(1, result.count))
-        }
-        return Array(result.prefix(60))
-    }
-
-    /// hfnice -> 很nice. The buffer splits at an even point into a
-    /// 1-3 syllable prefix that is a real dictionary word and a tail
-    /// of at least 3 letters that is exactly an English word-list
-    /// entry (no completion: hfnic gives nothing). Consumes the whole
-    /// buffer. At most 2, best prefix score first. The word list is
-    /// checked first, so a split costs a SQL query only on a hit.
-    private func mixedCandidates(_ buffer: String) -> [Candidate] {
-        let chars = Array(buffer)
-        guard chars.count >= 5 else { return [] }
-        var found: [Candidate] = []
-        var split = 2
-        while split <= 6, chars.count - split >= 3 {
-            if let english = EnglishWordList.shared.lookup(
-                String(chars[split...])),
-               let best = exact(String(chars[..<split]), limit: 8)
-                .map({ ($0.0, $0.1 + userBoost($0.0)) })
-                .max(by: { $0.1 < $1.1 }) {
-                found.append(Candidate(
-                    text: best.0 + english, consumed: chars.count,
-                    score: best.1))
-            }
-            split += 2
-        }
-        return Array(found.sorted { $0.score > $1.score }.prefix(2))
-    }
-
-    /// Common English words for mixed input: when the buffer is
-    /// one of these, the raw letters rank second (visible, one
-    /// tap) instead of fifth. Space still commits Chinese first,
-    /// so a buffer that is also a valid double-pinyin code keeps
-    /// its Chinese behaviour.
-    private static let commonEnglish: Set<String> = [
-        "ok", "hi", "ai", "id", "ip", "tv", "pc", "app", "web",
-        "wifi", "hello", "world", "iphone", "android", "google",
-        "apple", "yes", "no", "thanks", "thank", "please", "sorry",
-        "good", "great", "love", "happy", "time", "today",
-        "tomorrow", "name", "user", "data", "code", "test",
-        "work", "home", "life", "day", "night", "morning",
-        "email", "phone", "video", "music", "photo", "file",
-        "link", "text", "word", "book", "food", "coffee",
-        "money", "price", "free", "new", "hot", "cool", "fun",
-        "play", "game", "team", "city", "china", "english",
-        "chinese", "online", "update", "download", "upload",
-        "login", "password", "account", "message", "chat",
-        "group", "friend", "family", "school", "company",
-        "project", "system", "design", "market", "health",
-    ]
-
-    /// QWERTY neighbours of each letter key, for typo correction.
-    private static let neighbours: [Character: [Character]] = {
-        let rows: [(String, Double)] = [("qwertyuiop", 0), ("asdfghjkl", 0.5), ("zxcvbnm", 1.0)]
-        var positions: [Character: (Double, Double)] = [:]
-        for (rowIndex, row) in rows.enumerated() {
-            for (column, letter) in row.0.enumerated() {
-                positions[letter] = (Double(column) + row.1, Double(rowIndex))
-            }
-        }
-        var map: [Character: [Character]] = [:]
-        for (letter, pos) in positions {
-            map[letter] = positions.compactMap { other, otherPos in
-                guard other != letter else { return nil }
-                let dx = abs(pos.0 - otherPos.0)
-                let dy = abs(pos.1 - otherPos.1)
-                return (dy == 0 && dx <= 1.01) || (dy == 1 && dx <= 0.76) ? other : nil
-            }
-        }
-        return map
-    }()
-
-    /// Whole-buffer candidates from replacing one letter with a neighbouring
-    /// key (one typo), score penalised so exact matches normally win.
-    private func fuzzy(_ buffer: String) -> [(String, Int)] {
-        if let hit = fuzzyCache[buffer] { return hit }
-        let result = fuzzyUncached(buffer)
-        fuzzyCache[buffer] = result
-        return result
-    }
-
-    private func fuzzyUncached(_ buffer: String) -> [(String, Int)] {
-        let chars = Array(buffer)
-        var variants = Set<String>()
-        // Adjacent-key substitution (nihj / nihl for nihk).
-        for index in chars.indices {
-            for neighbour in Self.neighbours[chars[index]] ?? [] {
-                var variant = chars
-                variant[index] = neighbour
-                variants.insert(String(variant))
-            }
-        }
-        // Transposed letters (nhik for nihk).
-        if chars.count >= 2 {
-            for index in 0..<(chars.count - 1) {
-                var variant = chars
-                variant.swapAt(index, index + 1)
-                variants.insert(String(variant))
-            }
-        }
-        // One extra letter typed (nihkk / niuhk): delete one.
-        if chars.count >= 3, (chars.count - 1) % 2 == 0 {
-            for index in chars.indices {
-                var variant = chars
-                variant.remove(at: index)
-                variants.insert(String(variant))
-            }
-        }
-        variants.remove(buffer)
-        var best: [String: Int] = [:]
-        for variant in variants {
-            for row in exact(variant, limit: 3) {
-                let score = row.1 - 2600
-                if best[row.0] == nil || score > best[row.0]! {
-                    best[row.0] = score
-                }
-            }
-        }
-        return best.map { ($0.key, $0.value) }.sorted { $0.1 > $1.1 }.prefix(20).map { $0 }
-    }
-
-    /// Beam-search segmentation: keep several paths per position so
-    /// a slightly lower-frequency word can still win in context
-    /// (白日依山尽 beats 百日一闪进 only as a whole).
-    /// Is `word` a dictionary entry? Beam context bonus asks this
-    /// for adjacent word pairs -- up to ~1000 pair checks per
-    /// keystroke across beam paths. It must NOT go through
-    /// queryCache: pair entries flooded that 800-entry cache,
-    /// evicting the exact-code rows the beam itself needs, so
-    /// every keystroke re-ran SQL for both (typing lag since the
-    /// pair bonus landed). Separate bounded cache instead.
-    private var pairWordCache = HalfEvictingCache<Bool>(limit: 4000)
-    private func isDictionaryWord(_ word: String) -> Bool {
-        if let hit = pairWordCache[word] { return hit }
-        let found = !query(
-            sql: "SELECT word, score FROM entries "
-                + "WHERE word = ? LIMIT ?",
-            bind: word, limit: 1).isEmpty
-        pairWordCache[word] = found
-        return found
-    }
-
-    private func bestSentences(_ buffer: String) -> [(String, Int)] {
-        let syllables = buffer.count / 2
-        // State carries the last word: adjacent-word context is
-        // what separates homophone segmentations the raw scores
-        // cannot (下班回家 vs 下半回家, where an addon-inflated
-        // 下半 outscores 下班 on its own).
-        var dp: [[(Int, String, String)]] = Array(
-            repeating: [], count: syllables + 1)
-        dp[0] = [(0, "", "")]
-        let chars = Array(buffer)
-        // Pair-bonus memo for this call: dozens of beam paths share
-        // the same last word, so the same pair was re-checked (and
-        // re-concatenated) for every path.
-        var pairMemo: [String: Int] = [:]
-        for i in 0..<syllables {
-            // Rows per word length are path-independent: fetch once,
-            // not once per beam path (was up to 40x redundant queries).
-            var rowsByLength: [Int: [(String, Int)]] = [:]
-            for length in 1...4 where i + length <= syllables {
-                let code = String(chars[(i * 2)..<((i + length) * 2)])
-                // Boost once per row, not once per beam path per row.
-                // Multi-character dictionary words lose to high
-                // frequency singles: 午安 is 3013, 无+安 is
-                // 6620+5991, and the extra -8500 on the second
-                // single is not enough (wuanan came out 无安安).
-                // 2000 per extra character closes that gap without
-                // touching beam width or pair checks. Word-vs-word
-                // order is unchanged (both sides get the bonus).
-                rowsByLength[length] = Array(exact(code, limit: 16)
-                    .map { ($0.0, $0.1 + userBoost($0.0) - 8500
-                            + max(0, $0.0.count - 1) * 2000) }
-                    .sorted { $0.1 > $1.1 }.prefix(8))
-            }
-            for current in dp[i] {
-                for length in 1...4 {
-                    let j = i + length
-                    if j > syllables { break }
-                    for row in rowsByLength[length] ?? [] {
-                        var bonus = 0
-                        if !current.2.isEmpty {
-                            let pairKey = current.2 + "\u{1}" + row.0
-                            if let memo = pairMemo[pairKey] {
-                                bonus = memo
-                            } else {
-                                // The pair itself is a dictionary
-                                // phrase (offline: 2500 lifted a
-                                // 47-sentence common set 43 -> 44
-                                // first-place, larger values started
-                                // breaking other rows).
-                                if isDictionaryWord(current.2 + row.0) {
-                                    bonus += 2500
-                                }
-                                // Pairs the user actually committed
-                                // together before.
-                                trackPrevs.insert(current.2.hashValue)
-                                if let count = bigrams[current.2]?[row.0] {
-                                    bonus += min(count, 4) * 700
-                                }
-                                pairMemo[pairKey] = bonus
-                            }
-                        }
-                        dp[j].append((current.0 + row.1 + bonus,
-                                      current.1 + row.0, row.0))
-                    }
-                }
-            }
-            if i + 1 <= syllables {
-                dp[i + 1] = Array(dp[i + 1]
-                    .sorted { $0.0 > $1.0 }.prefix(40))
-            }
-        }
-        var seen = Set<String>()
-        // The whole sentence text also carries its own learned
-        // count (learn() records the picked candidate verbatim);
-        // without this term that count was recorded but never read.
-        return dp[syllables]
-            .map { ($0.0 + userBoost($0.1), $0.1) }
-            .sorted { $0.0 > $1.0 }.filter {
-                !$0.1.isEmpty && seen.insert($0.1).inserted
-            }.prefix(8).map { ($0.1, $0.0) }
-    }
-
-    private func bestSentence(_ buffer: String) -> (String, Int)? {
-        bestSentences(buffer).first
-    }
-
-    // MARK: - Learning
-
-
-    // MARK: - Local association (primary; LLM only supplements)
-
-    /// Loaded once and kept in memory: reading/writing the whole
-    /// bigram dictionary in UserDefaults on every commit was a
-    /// per-word hitch. Persistence is debounced (see schedulePersist).
-    private lazy var bigrams: [String: [String: Int]] =
-        (UserDefaults.standard.dictionary(forKey: "bigram_counts")
-            as? [String: [String: Int]]) ?? [:]
 
     func learnBigram(previous: String, next: String) {
         access.lock(); defer { access.unlock() }
@@ -1740,15 +1170,13 @@ final class Engine {
                 row.sorted { $0.value > $1.value }.prefix(32).map { ($0.key, $0.value) })
         }
         bigrams[previous] = row
-        candidateCache.removeAll()
         assocCache[previous] = nil
         if bigrams.count > 2200 {
             bigrams = Dictionary(uniqueKeysWithValues:
                 bigrams.sorted { ($0.value.values.max() ?? 0) > ($1.value.values.max() ?? 0) }
                     .prefix(1800).map { ($0.key, $0.value) })
             // Many rows dropped at once: forget everything derived.
-            candidateCache.removeAll()
-            assocCache.removeAll()
+                assocCache.removeAll()
         }
         schedulePersist()
     }
@@ -1831,7 +1259,6 @@ final class Engine {
     private var boostNow: TimeInterval = 0
 
     private func userBoost(_ word: String) -> Int {
-        if trackDepth > 0 { trackWords.insert(word.hashValue) }
         let count = min(userCounts[word] ?? 0, 30)
         guard count > 0 else { return 0 }
         // One pick should visibly move a word up; two or three put
@@ -1842,13 +1269,10 @@ final class Engine {
             + max(0, count - 10) * 200
         let last = lastLearned[word] ?? 0
         let ageDays = (boostNow - last) / 86400
-        if trackDepth > 0 {
             // The factor below changes when the word turns 7 / 30
             // days old; a cached result must not outlive that.
             if ageDays < 7 {
-                trackExpiry = min(trackExpiry, last + 7 * 86400)
             } else if ageDays < 30 {
-                trackExpiry = min(trackExpiry, last + 30 * 86400)
             }
         }
         let factor = ageDays < 7 ? 1.0 : (ageDays < 30 ? 0.6 : 0.3)
@@ -1873,7 +1297,6 @@ final class Engine {
                 bigrams.removeValue(forKey: previous)
             }
         }
-        candidateCache.removeAll()
         assocCache.removeAll()
         persistNow()
     }
@@ -1933,7 +1356,6 @@ final class Engine {
         userCounts = userCounts.filter { keep.contains($0.key) }
         lastLearned = lastLearned.filter { keep.contains($0.key) }
         // Pruned words lose their boost: cached results are stale.
-        candidateCache.removeAll()
     }
 
     /// Learn the words inside a committed sentence (greedy longest
@@ -1979,18 +1401,14 @@ final class Engine {
         learningGeneration += 1
         userCounts[word, default: 0] += 1
         lastLearned[word] = Date().timeIntervalSince1970
-        candidateCache.removeAll()
         schedulePersist()
     }
 
     /// Remember that `text` was picked for exactly `code`, so the
     /// same code offers it first next time even when the text is a
     /// composed sentence with no dictionary entry of its own.
-    /// Pattern key for a natural code: initials of each syllable
-    /// pair, flat/retroflex merged (nihk -> n?h?).
     // MARK: - Full-pinyin queries
     // code is space-separated syllables ("ni hao"). initials keeps
-    // zh/ch/sh ("zh g"); flat folds them ("z g"). Natural codes are
     // not used.
 
     func exactPinyin(_ code: String, limit: Int) -> [(String, Int)] {
@@ -2029,10 +1447,58 @@ final class Engine {
                     best[row.0] = max(best[row.0] ?? 0, row.1)
                 }
             }
+            if let phrase = Self.abbreviationPhrases[flat] {
+                best[phrase] = 90_000
+            }
             let boosts = Self.abbreviationBoosts[flat] ?? [:]
             return best.map { ($0.key, $0.value + (boosts[$0.key] ?? 0)) }
                 .sorted { $0.1 > $1.1 }
                 .prefix(limit).map { $0 }
+        }
+    }
+
+    static func isAbbreviationKey(_ key: String) -> Bool {
+        key.split(separator: " ").allSatisfy {
+            $0.count == 1 || ["zh", "ch", "sh"].contains(String($0))
+        }
+    }
+
+    /// Learned phrases for a pinyin code or abbreviation key,
+    /// highest count first.
+    func learnedPhrases(for key: String) -> [(String, Int)] {
+        locked {
+            (mergedPhrases(for: key) ?? [:])
+                .sorted { $0.value > $1.value }
+                .map { ($0.key, 100_000 + $0.value * 1000) }
+        }
+    }
+
+    /// Mixed reading: some units are full syllables, the rest are
+    /// initials. Matches dictionary rows whose initials fit and
+    /// whose syllables match every full-syllable unit in place.
+    func mixed(units: [(text: String, isSyllable: Bool)],
+               limit: Int) -> [(String, Int)] {
+        let flat = units.map {
+            $0.isSyllable
+                ? Self.abbreviationKey(forPinyin: $0.text) ?? $0.text
+                : Self.flatInitial($0.text)
+        }.joined(separator: " ")
+        return locked {
+            var best: [String: Int] = [:]
+            for row in queryRows(
+                sql: "SELECT word, score, code FROM entries WHERE flat = ? ORDER BY score DESC LIMIT ?",
+                bind: flat, limit: limit * 4) {
+                let syllables = row.2.split(separator: " ").map(String.init)
+                guard syllables.count == units.count else { continue }
+                var ok = true
+                for (unit, syllable) in zip(units, syllables)
+                where unit.isSyllable && unit.text != syllable {
+                    ok = false; break
+                }
+                if ok { best[row.0] = max(best[row.0] ?? 0, row.1) }
+            }
+            return best.map { ($0.key, $0.value) }
+                .sorted { $0.1 > $1.1 }.prefix(limit).map { $0 }
         }
     }
 
@@ -2063,6 +1529,20 @@ final class Engine {
         default: return token
         }
     }
+
+    /// Chat phrases keyed by flat initials.
+    private static let abbreviationPhrases: [String: String] = [
+        "x t": "系统", "w f l": "我服了", "s l m": "睡了吗",
+        "d y x": "等一下", "n s s": "你说啥",
+        "n z g s m": "你在干什么", "n z g m": "你在干嘛",
+        "n z n": "你在哪", "w b z d": "我不知道",
+        "m s m": "没什么", "z m l": "怎么了", "w s m": "为什么",
+        "z m b": "怎么办", "w x n l": "我想你了",
+        "c f l m": "吃饭了吗", "w a n": "我爱你",
+        "d b q": "对不起", "m g x": "没关系",
+        "m s d": "马上到", "w d l": "我到了", "n d l m": "你到了吗",
+        "n h m": "你好吗", "x x n": "谢谢你",
+    ]
 
     private static let abbreviationBoosts: [String: [String: Int]] = [
         "n h": ["你好": 800],
@@ -2117,23 +1597,27 @@ final class Engine {
     static func abbreviationKey(forPinyin code: String) -> String? {
         let parts = code.split(separator: " ").map(String.init)
         guard parts.count >= 1, parts.allSatisfy({ !$0.isEmpty }) else { return nil }
-        return parts.map { flatInitial($0) }.joined(separator: " ")
+        return parts.map { syllable in
+            for digraph in ["zh", "ch", "sh"]
+            where syllable.hasPrefix(digraph) {
+                return String(digraph.first!)
+            }
+            return String(syllable.first!)
+        }.joined(separator: " ")
     }
 
 
-    /// Phrases learned under either key form (natural code or
-    /// abbreviation pattern), merged taking the higher count, so
-    /// nihao and nh share one memory. Dual-write keeps both keys
-    /// populated; reads never scan the whole table. Old keys stay
-    /// readable; a pick under the other form fills the missing key.
+    /// Phrases learned under either key form (pinyin code or
+    /// abbreviation key), merged taking the higher count, so
+    /// nihao and nh share one memory.
     private func mergedPhrases(
         for key: String
     ) -> [String: Int]? {
         var merged = userPhrases[key] ?? [:]
-        if !key.contains("?") && !key.contains("[") {
+        if !Self.isAbbreviationKey(key) {
             // Read-time filter for already-polluted exact keys:
             // a dictionary word learned under a code that is not
-            // its own (nabm -> 牛逼 from picking it in nabian)
+            // its own （牛逼 picked by abbreviation)
             // must not resurface. Sentences with no dictionary
             // code （午安安） stay.
             merged = merged.filter { text, _ in
@@ -2142,23 +1626,16 @@ final class Engine {
             }
         }
         let alternate: String?
-        if key.contains("?") || key.contains("[") {
-            // No reverse index. Dual-write stores the phrase under
-            // this pattern key; do not scan every natural-code key.
+        if Self.isAbbreviationKey(key) {
             alternate = nil
         } else {
             alternate = Self.abbreviationKey(forPinyin: key)
         }
         if let alternate, let phrases = userPhrases[alternate] {
-            // The pattern key is lossy: n?b? holds every word
-            // picked by abbreviation nb （牛逼/你别/你把）. Reading
-            // it back for every code with those initials put 牛逼
-            // ahead of 那边 for nabian (nabm). Only a word whose
+            // The abbreviation key is lossy: only a word whose
             // own dictionary code is this exact code crosses over,
-            // so nh-learned 你好 still leads nihao. A sentence with
-            // no dictionary entry stays on the exact code it was
-            // picked under (already in userPhrases[key]); length
-            // matching is not enough, that is what let 牛逼 leak.
+            // so nh-learned 你好 still leads nihao and nb-learned
+            // 牛逼 does not lead nabian.
             for (text, count) in phrases {
                 let codes = cachedPinyinCodes(text)
                 guard codes.contains(key) else { continue }
@@ -2187,13 +1664,13 @@ final class Engine {
         // Dual-write the other key form so full pinyin and
         // abbreviation picks recognize each other. Polyphonic
         // words get every dictionary code, not only the top one.
-        if code.contains("?") || code.contains("[") {
-            for natural in cachedPinyinCodes(text) {
-                userPhrases[natural, default: [:]][text,
+        if Self.isAbbreviationKey(code) {
+            for pinyin in cachedPinyinCodes(text) {
+                userPhrases[pinyin, default: [:]][text,
                     default: 0] += 1
             }
-        } else if let pattern = Self.abbreviationKey(forPinyin: code) {
-            userPhrases[pattern, default: [:]][text,
+        } else if let abbrKey = Self.abbreviationKey(forPinyin: code) {
+            userPhrases[abbrKey, default: [:]][text,
                 default: 0] += 1
         }
         if let row = userPhrases[code], row.count > 10 {
@@ -2209,10 +1686,7 @@ final class Engine {
             userPhrases = Dictionary(uniqueKeysWithValues:
                 keep.map { ($0.key, $0.value) })
         }
-        // Learning is not on the keystroke path. Drop the whole
-        // candidate cache so both key forms (natural code and
-        // pattern) take effect, not only the key that was written.
-        candidateCache.removeAll()
+        // FullPinyin memo keys on learningGeneration, bumped above.
         schedulePersist()
     }
 
@@ -2224,6 +1698,3 @@ final class Engine {
         if persistWork != nil { persistNow() }
     }
 }
-
-/// Decodes natural-code double pinyin codes back to full pinyin for display
-/// in the host text field (marked text), e.g. "nihk" -> "nihao".
