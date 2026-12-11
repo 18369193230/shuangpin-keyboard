@@ -2490,7 +2490,10 @@ final class KeyboardViewController: UIInputViewController {
             // A fresh composition must not inherit picks from an
             // abandoned one (partial pick, then the rest deleted).
             if buffer.isEmpty { resetComposingPicks() }
-            if buffer.count < 72 {
+            // No practical input-length limit: long initials
+            // or pinyin sentences must keep typing. The cap is
+            // only a runaway guard far beyond real sentences.
+            if buffer.count < 300 {
                 buffer += letter.lowercased()
                 scheduleCandidateRefresh()
             }
