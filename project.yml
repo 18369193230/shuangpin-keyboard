@@ -82,6 +82,20 @@ targets:
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1"
         OTHER_LDFLAGS: "-lsqlite3"
+  ShuangpinTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - Tests
+      - path: Keyboard/Engine.swift
+      - path: Keyboard/FullPinyin.swift
+      - path: Keyboard/EnglishWords.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bianyuan.shuangpin.tests
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        OTHER_LDFLAGS: "-lsqlite3"
 schemes:
   Shuangpin:
     build:
@@ -89,3 +103,6 @@ schemes:
         Shuangpin: all
     archive:
       config: Release
+    test:
+      targets:
+        - ShuangpinTests

@@ -1,0 +1,165 @@
+import XCTest
+
+/// Regression tests for regression-checklist.md items that are
+/// pure logic. Candidate tests need the bundled dictionary;
+/// they skip when it is not seeded in the test host.
+final class FullPinyinRegressionTests: XCTestCase {
+
+    private func requireDictionary() throws {
+        try XCTSkipUnless(Engine.shared.hasDictionary,
+                          "bundled dictionary not seeded")
+    }
+
+    private func firstText(_ buffer: String) -> String? {
+        FullPinyin.candidates(for: buffer).first?.text
+    }
+
+    // MARK: Parsing (no dictionary needed)
+
+    func testPrimaryParseNihao() {
+        XCTAssertEqual(FullPinyin.primaryParse(for: "nihao")?.syllables,
+                       ["ni", "hao"])
+    }
+
+    func testXianPrefersSingleSyllable() {
+        XCTAssertEqual(FullPinyin.primaryParse(for: "xian")?.syllables,
+                       ["xian"])
+        // xi'an reading must still exist as a secondary parse.
+        XCTAssertTrue(FullPinyin.parses(for: "xian")
+            .contains { $0.syllables == ["xi", "an"] })
+    }
+
+    func testParseDeterministicOnTies() {
+        let a = FullPinyin.parses(for: "fangan").map(\.syllables)
+        let b = FullPinyin.parses(for: "fangan").map(\.syllables)
+        XCTAssertEqual(a, b)
+        XCTAssertFalse(a.isEmpty)
+    }
+
+    func testUmlautAliases() {
+        XCTAssertNotNil(FullPinyin.primaryParse(for: "nv"))
+        XCTAssertNotNil(FullPinyin.primaryParse(for: "lve"))
+        XCTAssertNotNil(FullPinyin.primaryParse(for: "ju"))
+    }
+
+    func testPreviewSegmentation() {
+        XCTAssertEqual(FullPinyin.preview(for: "nihao"), "ni hao")
+        XCTAssertEqual(FullPinyin.preview(for: "zhongguo"),
+                       "zhong guo")
+    }
+
+    func testBoundaries() {
+        XCTAssertEqual(FullPinyin.boundaries(for: "nihaoma"),
+                       [2, 5, 7])
+    }
+
+    func testPatternParsesAbbreviations() {
+        XCTAssertFalse(FullPinyin.patternParses(for: "nh").isEmpty)
+        XCTAssertFalse(FullPinyin.patternParses(for: "zgrm").isEmpty)
+        // Flat/retroflex mix in one pattern.
+        XCTAssertTrue(FullPinyin.patternParses(for: "zssm")
+            .contains { $0.pattern.contains("[zv]") })
+        // Digraph typed in full at any position.
+        XCTAssertFalse(FullPinyin.patternParses(for: "shsm").isEmpty)
+        XCTAssertFalse(FullPinyin.patternParses(for: "sshm").isEmpty)
+        // Interleaved initial: bu+c+yong.
+        XCTAssertFalse(FullPinyin.patternParses(for: "bucyong")
+            .isEmpty)
+    }
+
+    func testPatternParsesDeterministic() {
+        let a = FullPinyin.patternParses(for: "nssha")
+            .map { "\($0.pattern)|\($0.penalty)" }
+        let b = FullPinyin.patternParses(for: "nssha")
+            .map { "\($0.pattern)|\($0.penalty)" }
+        XCTAssertEqual(a, b)
+    }
+
+    // MARK: Candidates (dictionary required)
+
+    func testFullPinyinFirstCandidates() throws {
+        try requireDictionary()
+        XCTAssertEqual(firstText("nihao"), "你好")
+        XCTAssertEqual(firstText("zhongguo"), "中国")
+        XCTAssertEqual(firstText("women"), "我们")
+        XCTAssertEqual(firstText("xian"), "先")
+    }
+
+    func testUnfinishedTailStillPredicts() throws {
+        try requireDictionary()
+        XCTAssertFalse(FullPinyin.candidates(for: "nih").isEmpty)
+        XCTAssertFalse(FullPinyin.candidates(for: "niha").isEmpty)
+        // Retroflex tail must not lose chang/cheng/zhong class.
+        XCTAssertFalse(FullPinyin.candidates(for: "nich").isEmpty)
+        XCTAssertFalse(FullPinyin.candidates(for: "wosh").isEmpty)
+    }
+
+    func testAbbreviationFirstCandidates() throws {
+        try requireDictionary()
+        XCTAssertEqual(firstText("nh"), "你好")
+        XCTAssertEqual(firstText("wm"), "我们")
+        XCTAssertEqual(firstText("bj"), "北京")
+        XCTAssertTrue(FullPinyin.candidates(for: "zgrm")
+            .contains { $0.text == "中国人民" })
+        XCTAssertEqual(firstText("xt"), "系统")
+        XCTAssertEqual(firstText("wfl"), "我服了")
+        XCTAssertEqual(firstText("slm"), "睡了吗")
+        XCTAssertEqual(firstText("dyx"), "等一下")
+        XCTAssertEqual(firstText("nss"), "你说啥")
+    }
+
+    func testMixedAndRetroflexCandidates() throws {
+        try requireDictionary()
+        XCTAssertTrue(FullPinyin.candidates(for: "nihaom")
+            .contains { $0.text == "你好吗" })
+        XCTAssertTrue(FullPinyin.candidates(for: "nhma")
+            .contains { $0.text == "你好吗" })
+        XCTAssertEqual(firstText("zssm"), "这是什么")
+        XCTAssertEqual(firstText("shsm"), "说什么")
+        XCTAssertEqual(firstText("sshm"), "说什么")
+        XCTAssertTrue(FullPinyin.candidates(for: "bucyong")
+            .contains { $0.text == "不常用" })
+        XCTAssertEqual(firstText("dierg"), "第二个")
+    }
+
+    func testConsumedLetterCounts() throws {
+        try requireDictionary()
+        let nihao = FullPinyin.candidates(for: "nihaoma")
+            .first { $0.text == "你好" }
+        XCTAssertEqual(nihao?.consumed, 5)
+        let nh = FullPinyin.candidates(for: "nh")
+            .first { $0.text == "你好" }
+        XCTAssertEqual(nh?.consumed, 2)
+    }
+
+    func testAbbreviationNotBuriedByEnglish() throws {
+        try requireDictionary()
+        let texts = FullPinyin.candidates(for: "nh").map(\.text)
+        XCTAssertEqual(texts.first, "你好")
+        if let english = texts.firstIndex(of: "nh") {
+            XCTAssertGreaterThan(english, 0)
+        }
+    }
+
+    func testEnglishWordVisibleInMixedInput() throws {
+        try requireDictionary()
+        let texts = FullPinyin.candidates(for: "hello").map(\.text)
+        XCTAssertTrue(texts.prefix(6).contains("hello"))
+    }
+
+    // MARK: Learning
+
+    func testLearnedPhraseComesFirst() throws {
+        try requireDictionary()
+        Engine.shared.learnPhrase(code: "wuanan", text: "午安安")
+        XCTAssertEqual(firstText("wuanan"), "午安安")
+    }
+
+    func testLearnedAbbreviationPhrase() throws {
+        try requireDictionary()
+        let pattern = FullPinyin.patternParses(for: "nh")
+            .first?.pattern ?? "n?h?"
+        Engine.shared.learnPhrase(code: pattern, text: "你好")
+        XCTAssertEqual(firstText("nh"), "你好")
+    }
+}
