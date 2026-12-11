@@ -1293,12 +1293,6 @@ final class Engine {
             + max(0, count - 10) * 200
         let last = lastLearned[word] ?? 0
         let ageDays = (boostNow - last) / 86400
-            // The factor below changes when the word turns 7 / 30
-            // days old; a cached result must not outlive that.
-            if ageDays < 7 {
-            } else if ageDays < 30 {
-            }
-        }
         let factor = ageDays < 7 ? 1.0 : (ageDays < 30 ? 0.6 : 0.3)
         return Int(Double(base) * factor)
     }
