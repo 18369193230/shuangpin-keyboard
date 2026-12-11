@@ -199,6 +199,25 @@ final class Engine {
                .decode([String: [String: Int]].self, from: data) {
             userPhrases = decoded
         }
+        // One-time migration: phrases learned before dual-write sit
+        // only under natural-code keys, invisible to abbreviation
+        // pattern reads. Backfill pattern keys (max count, old keys
+        // kept). Pure CPU, no SQL.
+        var migratedPhrases = false
+        for (code, phrases) in userPhrases
+        where !code.contains("?") && !code.contains("[") {
+            guard let pattern = Self.patternKey(
+                forNaturalCode: code) else { continue }
+            for (text, count) in phrases
+            where (userPhrases[pattern]?[text] ?? 0) < count {
+                userPhrases[pattern, default: [:]][text] = count
+                migratedPhrases = true
+            }
+        }
+        if migratedPhrases,
+           let data = try? JSONEncoder().encode(userPhrases) {
+            try? data.write(to: userPhrasesURL, options: .atomic)
+        }
         // Cached in memory: userBoost runs per candidate row per
         // keystroke, reading UserDefaults there was a typing lag source.
         lastLearned = (UserDefaults.standard.dictionary(
@@ -909,6 +928,13 @@ final class Engine {
                                   recordVersions: [String: String],
                                   completion: @escaping (Result<Void, Error>) -> Void) {
         DispatchQueue.main.async { [self] in
+            // Hold access across close/swap/reopen so a background
+            // candidate query cannot step the connection being
+            // closed. clearMemos and completion run after unlock:
+            // memoLock must never be taken while holding access.
+            var result: Result<Void, Error>?
+            var reopened = false
+            access.lock()
             let destination = dictionaryURL(id: id)
             let backupURL = dictsURL.appendingPathComponent("\(id).backup.db")
             for stmt in stmtCache.values { sqlite3_finalize(stmt) }
@@ -941,14 +967,17 @@ final class Engine {
                     }
                     throw error
                 }
-                guard openDictionary(id: id) else {
+                guard openDictionaryLocked(id: id) else {
                     try? FileManager.default.removeItem(at: destination)
                     if hadOld {
                         try? FileManager.default.moveItem(
                             at: backupURL, to: destination)
-                        _ = openDictionary(id: id)
+                        reopened = openDictionaryLocked(id: id)
                     }
-                    completion(.failure(EngineError.badDictionary))
+                    result = .failure(EngineError.badDictionary)
+                    access.unlock()
+                    if reopened { FullPinyin.clearMemos() }
+                    completion(result!)
                     return
                 }
                 try? FileManager.default.removeItem(at: backupURL)
@@ -956,11 +985,15 @@ final class Engine {
                     .dictionary(forKey: "dict_versions") as? [String: String] ?? [:]
                 for (key, value) in recordVersions { versions[key] = value }
                 UserDefaults.standard.set(versions, forKey: "dict_versions")
-                completion(.success(()))
+                reopened = true
+                result = .success(())
             } catch {
-                _ = openDictionary(id: id)
-                completion(.failure(error))
+                reopened = openDictionaryLocked(id: id)
+                result = .failure(error)
             }
+            access.unlock()
+            if reopened { FullPinyin.clearMemos() }
+            completion(result!)
         }
     }
 
@@ -986,6 +1019,7 @@ final class Engine {
     /// Not called on keyboard hide any more: the dictionary-derived
     /// caches stay valid, and learning invalidates only what it affects.
     func clearCaches() {
+        access.lock(); defer { access.unlock() }
         candidateCache.removeAll()
         queryCache.removeAll()
         fuzzyCache.removeAll()
@@ -2028,6 +2062,7 @@ final class Engine {
 
     /// Long-press a candidate to forget its personal frequency.
     func resetFrequency(_ word: String) {
+        access.lock(); defer { access.unlock() }
         userCounts.removeValue(forKey: word)
         lastLearned.removeValue(forKey: word)
         for code in Array(userPhrases.keys) {
@@ -2067,6 +2102,7 @@ final class Engine {
         DispatchQueue(label: "shuangpin.persist", qos: .utility)
 
     private func persistNow() {
+        access.lock(); defer { access.unlock() }
         persistWork?.cancel()
         persistWork = nil
         pruneLearningTables()
