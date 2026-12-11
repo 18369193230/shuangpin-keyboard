@@ -147,6 +147,14 @@ final class FullPinyinRegressionTests: XCTestCase {
         XCTAssertTrue(texts.prefix(6).contains("hello"))
     }
 
+    func testWuananSegmentation() throws {
+        requireDictionary()
+        XCTAssertEqual(FullPinyin.preview(for: "wuanan"),
+                       "wu an an")
+        XCTAssertNotEqual(firstText("wuanan"), "物啊难")
+        XCTAssertEqual(firstText("wanan"), "晚安")
+    }
+
     // MARK: Learning
 
     func testLearnedPhraseComesFirst() throws {
