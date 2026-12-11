@@ -127,3 +127,29 @@ Nothing is zeroed.
 
 No device run. No CI. The checklist items below are the contract;
 they are not claimed to pass until a device or a simulator run says so.
+
+## Eval and lane recall (this round)
+
+Offline eval: `tools/eval_rank.py`, samples in `tools/eval/samples.jsonl`.
+Not in the app bundle. 228 sentences from a fixed everyday list, each
+character encoded as its highest-score base-dictionary code. Plus the
+checklist codes. The ranker has no per-sample exception.
+
+Measured on the base dictionary, boundary 9500, 234 rankable samples:
+
+- before lane recall: 53/234 (22.6%)
+- after 2-single / 4-multi / 2-flex slots: 53/234
+
+Top-1 did not rise. The step is kept because it did not fall, and it
+is the structural fix for "right word is 9th on this code". Path count
+stays 8 per length.
+
+Corpus bigram was built from rime-ice 2-character words (GPL-3.0),
+top 20 successors, ~42k pairs. As a path bonus it dropped the eval to
+45/234 and brought 地一个夸 back on diyigekw, because 地→一 outscored
+the unsplit 第一. Not wired in. `tools/build_bigram.py` records the
+attempt. A future table has to be unable to pay for a split the
+boundary cost exists to prevent.
+
+boundaryCost stays 9500. It was not refit: the bigram step that was
+supposed to justify a lower value did not clear the eval.

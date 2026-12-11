@@ -59,3 +59,5 @@
 - 词库切换/导入、联想、清缓存、重置词频、学习持久化与后台候选搜索竞态：全部进 accessLock，swap 不得在后台 step 时 finalize/close
 - 快打后点候选条：列表还是上一 buffer 时先 flush 再选对应位置，不得选到旧词；flush 时列表已是当前 buffer+当前词库结果则跳过主线程重算
 - codeBoost 按 7/30 天衰减（无时间记录的存量按中间档），长按忘记词频须清 codeCounts；assoc/fuzzy/mixed 车道用 frequency 分，不得见成人包 8100–9200
+
+- 分车道召回：beam/partial 每段仍 8 条、路径数不涨。单字和多字都有时留 2 个单字 + 4 个多字 + 2 个按分。评测 53/234 与改前相同，未下降才保留。语料转移表试过，把 diyigekw 打回地一个夸、评测降到 45/234，未接入
