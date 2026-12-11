@@ -153,6 +153,10 @@ final class FullPinyinRegressionTests: XCTestCase {
                        "wu an an")
         XCTAssertNotEqual(firstText("wuanan"), "物啊难")
         XCTAssertEqual(firstText("wanan"), "晚安")
+        let texts = FullPinyin.candidates(for: "wuanan")
+            .prefix(5).map(\.text)
+        XCTAssertTrue(texts.contains("午安安"),
+                      "wuanan beam missing 午安安, got \(texts)")
     }
 
     // MARK: Learning

@@ -1438,7 +1438,7 @@ final class Engine {
                 return $0.2 > $1.2
             }.filter {
                 !$0.1.isEmpty && seen.insert($0.1).inserted
-            }.prefix(5).map { ($0.1, $0.0) }
+            }.prefix(8).map { ($0.1, $0.0) }
     }
 
     private func exact(_ code: String, limit: Int) -> [(String, Int)] {
@@ -1640,7 +1640,7 @@ final class Engine {
                 for row in exactRows.prefix(10) {
                     add(row.0, buffer.count, row.1)
                 }
-                for sentence in sentences.prefix(3) {
+                for sentence in sentences.prefix(5) {
                     add(sentence.0, buffer.count, sentence.1)
                 }
                 for row in exactRows.dropFirst(10) {
@@ -1908,8 +1908,16 @@ final class Engine {
             for length in 1...4 where i + length <= syllables {
                 let code = String(chars[(i * 2)..<((i + length) * 2)])
                 // Boost once per row, not once per beam path per row.
+                // Multi-character dictionary words lose to high
+                // frequency singles: 午安 is 3013, 无+安 is
+                // 6620+5991, and the extra -8500 on the second
+                // single is not enough (wuanan came out 无安安).
+                // 2000 per extra character closes that gap without
+                // touching beam width or pair checks. Word-vs-word
+                // order is unchanged (both sides get the bonus).
                 rowsByLength[length] = Array(exact(code, limit: 16)
-                    .map { ($0.0, $0.1 + userBoost($0.0) - 8500) }
+                    .map { ($0.0, $0.1 + userBoost($0.0) - 8500
+                            + max(0, $0.0.count - 1) * 2000) }
                     .sorted { $0.1 > $1.1 }.prefix(8))
             }
             for current in dp[i] {
