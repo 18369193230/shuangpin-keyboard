@@ -8,23 +8,24 @@
       "sha256": "5e12a719ec87c1ee2fcfceda0d21dbc377e1af92a51a6772af5ac235d6e28490",
       "bytes": 32800768,
       "entries": 248331,
-      "description": "雾凇拼音 8105 + base，全拼版专用，不含成人增量包",
+      "description": "雾凇拼音 8105 + base，基础词库",
       "gzipURL": "https://jtcdm.xyz/fullpinyin/fullpinyin-standard.db.gz",
       "gzipSha256": "e249852303f7ef3d7296dbd653f2fe89f7bad2f69616e0d11f5fae7d82312e01",
       "gzipBytes": 15348900
     },
     {
-      "id": "fullpinyin-extended",
-      "name": "全拼全量词库",
+      "id": "fullpinyin-ext-addon",
+      "name": "全拼扩展增量包",
       "version": "2026.12.11.1",
-      "url": "https://jtcdm.xyz/fullpinyin/fullpinyin-extended.db",
-      "sha256": "da5325baab84e63b082bbfdfca4adcf79311d76ee50a744e96097d51c581adac",
-      "bytes": 105775104,
-      "entries": 702156,
-      "description": "雾凇拼音 8105 + base + ext 全量，全拼版专用，不含成人增量包",
-      "gzipURL": "https://jtcdm.xyz/fullpinyin/fullpinyin-extended.db.gz",
-      "gzipSha256": "16d5848057b415491c94d7d38b8bcc6e51a041b3438fc3631b0111a9f69a0a55",
-      "gzipBytes": 45181880
+      "kind": "addon",
+      "url": "https://jtcdm.xyz/fullpinyin/fullpinyin-ext-addon.db",
+      "sha256": "e55cb88f3d92f4d20da1ffd4a67f1929d941d0c6f24dfb6dcdbe7d9be1247d37",
+      "bytes": 25792512,
+      "entries": 453825,
+      "description": "ext 增量词条，合并进基础词库，不重下已有词库",
+      "gzipURL": "https://jtcdm.xyz/fullpinyin/fullpinyin-ext-addon.db.gz",
+      "gzipSha256": "64bf01165e1859a64494becabd3a6b8a575adfb3c505ce37d425932b7e34d388",
+      "gzipBytes": 10853176
     }
   ]
 }
