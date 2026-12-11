@@ -72,7 +72,6 @@ enum FullPinyin {
         memoLock.lock()
         defer { memoLock.unlock() }
         parseMemo.removeAll()
-        patternMemo.removeAll()
         candidateMemo = nil
     }
 
