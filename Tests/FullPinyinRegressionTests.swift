@@ -151,8 +151,14 @@ final class FullPinyinRegressionTests: XCTestCase {
 
     func testLearnedPhraseComesFirst() throws {
         requireDictionary()
-        Engine.shared.learnPhrase(code: "wuanan", text: "午安安")
+        Engine.shared.learnPhrase(code: "w?a?a?", text: "午安安")
         XCTAssertEqual(firstText("wuanan"), "午安安")
+    }
+
+    func testAbbreviationLearningDoesNotPolluteFullPinyin() throws {
+        requireDictionary()
+        Engine.shared.learnPhrase(code: "n?b?", text: "牛逼")
+        XCTAssertEqual(firstText("nabian"), "那边")
     }
 
     func testLearnedAbbreviationPhrase() throws {
