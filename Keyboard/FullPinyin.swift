@@ -310,7 +310,7 @@ enum FullPinyin {
                 for: parse.engineCode) {
                 add(row.0, bufferCount, row.1, parse.engineCode)
             }
-            for row in Engine.shared.exactPinyin(parse.engineCode, limit: 30) {
+            for row in Engine.shared.exactPinyin(parse.engineCode, limit: 200) {
                 add(row.0, bufferCount, row.1, parse.engineCode)
             }
             if parse.syllables.count >= 2 {
@@ -333,7 +333,7 @@ enum FullPinyin {
             }
         } else {
             let rows = Engine.shared.completePinyin(
-                prefix: parse.engineCode, tail: parse.tail, limit: 20)
+                prefix: parse.engineCode, tail: parse.tail, limit: 100)
             let consumed = bufferCount
             for row in rows {
                 add(row.0, consumed, row.1, parse.engineCode)
@@ -466,7 +466,7 @@ enum FullPinyin {
                 ["zh": "z", "ch": "c", "sh": "s"][$0] ?? $0
             }.joined(separator: " ")
             let abbr = Engine.shared.learnedPhrases(for: key)
-                + Engine.shared.abbreviation(tokens, limit: 20)
+                + Engine.shared.abbreviation(tokens, limit: 200)
             let candidates = abbr.map {
                 Candidate(text: $0.0, consumed: buffer.count,
                           score: $0.1, engineCode: tokens.joined(separator: " "))
@@ -495,7 +495,9 @@ enum FullPinyin {
         result = englishCandidate(
             for: buffer, into: result,
             initialsPrimary: allParses.isEmpty)
-        return Array(result.prefix(60))
+        // No small candidate cap: rare characters sit far down
+        // the frequency list and must stay reachable by scrolling.
+        return Array(result.prefix(500))
     }
 
     /// Mixed Chinese/English: the raw letters stay one tap away.
