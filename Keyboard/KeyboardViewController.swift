@@ -2036,6 +2036,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func buildLetters() -> UIView {
+        letterKeyButtons = []
         let row1Letters = Array("QWERTYUIOP").map { String($0) }
         let row1Alternates = Array("1234567890").map { String($0) }
         let row1 = rowStack(zip(row1Letters, row1Alternates).map { letterKey($0.0, alternate: $0.1) })
