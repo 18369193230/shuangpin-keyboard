@@ -175,3 +175,28 @@ slice of 2-character words.
 No top-1 change. Recommendation: leave keep at 8. Raising length 2–4
 cannot see rows the dictionary does not have; raising length 1 grows
 the path count for no gain on this set.
+
+
+## Full coverage and segment correction
+
+Lane for 3+ syllables is exact top 5, then beam top 5, then the rest.
+exact 10 + beam 3 put the expected text in the first 5 for 203/234;
+exact 5 + beam 5 does 215/234. Top-1 stayed 171/234. jibuvu is still
+记不住, diyigekw still starts with 第一.
+
+If any candidate consumes the whole buffer, at least two of the first
+five do, and a full-coverage row is not dropped by the cut to 60.
+
+Segment correction: length 1 and 2 may take one adjacent-key variant,
+one correction per path, dp keeps 32 clean + 8 corrected. Penalty
+2600, the same as whole-word fuzzy. Calibrated on the injected eval:
+1500 flipped 4 clean top-1, 2600 flipped 0, 4000 and 6000 recovered
+less. The best corrected sentence takes position 5 if the score merge
+did not already place it there, so it reaches the first screen
+without displacing the clean first candidate. Whole-word fuzzy is
+unchanged (nihj, dmha).
+
+Injection (one adjacent substitution, position (i*3+1) % len, first
+neighbour), no correction: syl3 0/16 top5, syl4 0/8. With the above:
+syl3 8/16 top5, syl4 5/8. Expansions 2465/sentence against 1540 clean,
+1.6x. Still on the background queue.

@@ -1957,6 +1957,7 @@ final class Engine {
         }
 
         let syllables = buffer.count / 2
+        var correctedSentences: [(String, Int)] = []
         if buffer.count % 2 == 0 {
             // Fetch wider than the 30 kept: the personal boost can
             // only re-rank fetched rows, so a learned word ranked
@@ -1972,21 +1973,32 @@ final class Engine {
                 fuzzyRows = fuzzyRows.map { ($0.0, min($0.1, bestExact - 1)) }
             }
             let sentences = syllables >= 2 ? bestSentences(buffer) : []
+            correctedSentences = syllables >= 3
+                ? correctingSentences(buffer) : []
+            let corrected = correctedSentences
             if syllables >= 3 {
                 // Exact whole words first, then beam sentences, then
-                // typo corrections. Putting sentences first let a
-                // beam-assembled 级不住 outrank the dictionary's exact
-                // 记不住 (4218) for jibuvu: a segmentation guess must
-                // never beat a word the dictionary has verbatim for
-                // the exact code typed. Fuzzy rows likewise stay
-                // behind the exact sentence (see dmha below).
-                for row in exactRows.prefix(10) {
+                // typo corrections. 5 and 5, not 10 and 3: on the
+                // eval set exact10+beam3 put the expected text in
+                // the first 5 for 203/234, exact5+beam5 for 215/234,
+                // top-1 unchanged at 171 and jibuvu still 记不住.
+                // A segmentation guess still cannot lead: exact
+                // occupies the front.
+                for row in exactRows.prefix(5) {
                     add(row.0, buffer.count, row.1)
                 }
-                for sentence in sentences.prefix(3) {
-                    add(sentence.0, buffer.count, sentence.1)
+                // Clean and corrected sentences merged by score.
+                // The corrected path already carries the 2600
+                // penalty, so a clean sentence wins a close call.
+                let merged = (sentences + corrected)
+                    .sorted { $0.1 > $1.1 }
+                var placed = Set<String>()
+                for sentence in merged where placed.count < 5 {
+                    if placed.insert(sentence.0).inserted {
+                        add(sentence.0, buffer.count, sentence.1)
+                    }
                 }
-                for row in exactRows.dropFirst(10) {
+                for row in exactRows.dropFirst(5) {
                     add(row.0, buffer.count, row.1)
                 }
                 for row in fuzzyRows { add(row.0, buffer.count, row.1) }
@@ -2099,7 +2111,59 @@ final class Engine {
         if !mixed.isEmpty {
             result.insert(contentsOf: mixed, at: min(1, result.count))
         }
-        return Array(result.prefix(60))
+        // Full-coverage guarantee. A candidate covers the buffer
+        // when it consumes every letter typed. If any such
+        // candidate exists, at least two of the first five are
+        // full-coverage, and partial/prefix rows cannot push a
+        // full-coverage row out of the 60. The best corrected
+        // sentence, if the score merge did not already place it
+        // in the first five, takes position 5 (index 4): that
+        // puts a one-typo sentence on the first screen without
+        // displacing the clean first candidate.
+        let full: (Candidate) -> Bool = { $0.consumed == buffer.count }
+        if let bestCorrected = correctedSentences.first,
+           !result.prefix(5).contains(where: { $0.text == bestCorrected.0 }) {
+            let row = Candidate(
+                text: bestCorrected.0, consumed: buffer.count,
+                score: bestCorrected.1)
+            if result.count >= 5 {
+                result[4] = row
+            } else {
+                result.append(row)
+            }
+        }
+        let fullRows = result.filter(full)
+        if fullRows.count >= 2 {
+            var need = 2 - result.prefix(5).filter(full).count
+            if need > 0 {
+                for row in fullRows where need > 0 {
+                    if result.prefix(5).contains(where: {
+                        $0.text == row.text && $0.consumed == row.consumed
+                    }) { continue }
+                    let slot = 5 - need
+                    if slot >= 1, slot < result.count {
+                        result[slot] = row
+                        need -= 1
+                    }
+                }
+            }
+        }
+        var covered = Set<String>()
+        var deduped: [Candidate] = []
+        for row in result {
+            let key = "\(row.text)|\(row.consumed)"
+            if covered.insert(key).inserted { deduped.append(row) }
+        }
+        var kept = Array(deduped.prefix(60))
+        for row in deduped.dropFirst(60) where full(row) {
+            if kept.contains(where: {
+                $0.text == row.text && $0.consumed == row.consumed
+            }) { continue }
+            if let idx = kept.lastIndex(where: { !full($0) }) {
+                kept[idx] = row
+            }
+        }
+        return kept
     }
 
     /// hfnice -> 很nice. The buffer splits at an even point into a
@@ -2402,6 +2466,120 @@ final class Engine {
     private func bestSentence(_ buffer: String) -> (String, Int)? {
         bestSentences(buffer).first
     }
+
+    /// One adjacent-key correction inside the beam, for a 3+ syllable
+    /// buffer with a single typo. Whole-buffer fuzzy cannot recover a
+    /// sentence that is not itself a dictionary entry (5.6% of the
+    /// eval sentences are). Length 1 and 2 segments may use a
+    /// neighbour-substituted code; a path may correct once. dp[i+1]
+    /// keeps 32 clean and 8 corrected so an early correction is not
+    /// pruned away. Penalty 2600 matches the whole-word fuzzy penalty
+    /// and was the lowest value with zero clean top-1 flips on the
+    /// eval set (1500 flipped 4; 4000 and 6000 recovered less).
+    /// Measured: expansions 1.6x the clean beam, under the 2x line.
+    private func correctingSentences(_ buffer: String) -> [(String, Int)] {
+        let syllables = buffer.count / 2
+        guard syllables >= 3 else { return [] }
+        let chars = Array(buffer)
+        // (score, text, last word, bonus used, corrected)
+        var dp: [[(Int, String, String, Int, Bool)]] = Array(
+            repeating: [], count: syllables + 1)
+        dp[0] = [(0, "", "", 0, false)]
+        let penalty = 2600
+        for i in 0..<syllables {
+            var rowsByLength: [Int: [(String, Int)]] = [:]
+            var corrByLength: [Int: [(String, Int)]] = [:]
+            for length in 1...4 where i + length <= syllables {
+                let code = String(chars[(i * 2)..<((i + length) * 2)])
+                let ranked = exact(code, limit: 40)
+                    .map { ($0.0, frequencyScore(code, $0.0, $0.1)
+                                - Self.boundaryCost) }
+                    .sorted { $0.1 > $1.1 }
+                rowsByLength[length] = Array(ranked.prefix(8))
+                if length <= 2 {
+                    corrByLength[length] = correctedSegmentRows(
+                        code, penalty: penalty)
+                }
+            }
+            for current in dp[i] {
+                for length in 1...4 {
+                    let j = i + length
+                    if j > syllables { break }
+                    let clean = rowsByLength[length] ?? []
+                    var pool: [(String, Int, Bool)] = clean.map {
+                        ($0.0, $0.1, false) }
+                    if !current.4 {
+                        let cleanWords = Set(clean.map { $0.0 })
+                        for row in corrByLength[length] ?? []
+                            where !cleanWords.contains(row.0) {
+                            pool.append((row.0, row.1, true))
+                        }
+                    }
+                    for row in pool {
+                        var bonus = 0
+                        if !current.2.isEmpty {
+                            let pairFreq = dictionaryFrequency(
+                                current.2 + row.0)
+                            if pairFreq > 0 {
+                                bonus += min(pairFreq / 4, Self.collocationCap)
+                            }
+                            if let count = bigrams[current.2]?[row.0] {
+                                bonus += min(count, 4) * 400
+                            }
+                            bonus = min(bonus, max(
+                                0, Self.sentenceBonusCap - current.3))
+                        }
+                        dp[j].append((
+                            current.0 + row.1 + bonus,
+                            current.1 + row.0, row.0,
+                            current.3 + bonus, current.4 || row.2))
+                    }
+                }
+            }
+            if i + 1 <= syllables, !dp[i + 1].isEmpty {
+                let clean = dp[i + 1].filter { !$0.4 }
+                    .sorted { $0.0 > $1.0 }
+                let corr = dp[i + 1].filter { $0.4 }
+                    .sorted { $0.0 > $1.0 }
+                dp[i + 1] = Array(clean.prefix(32)) + Array(corr.prefix(8))
+            }
+        }
+        var seen = Set<String>()
+        return dp[syllables]
+            .filter { $0.4 }
+            .sorted { $0.0 > $1.0 }
+            .filter { !$0.1.isEmpty && seen.insert($0.1).inserted }
+            .prefix(5)
+            .map { ($0.1, $0.0) }
+    }
+
+    /// Adjacent-key rows for one segment, penalised. Does not use
+    /// queryCache: variant codes are mostly misses and would evict
+    /// the exact rows the clean beam needs. Top 4, same width the
+    /// eval recovered with; 8 did not recover more.
+    private func correctedSegmentRows(
+        _ code: String, penalty: Int
+    ) -> [(String, Int)] {
+        let chars = Array(code)
+        var best: [String: Int] = [:]
+        for index in chars.indices {
+            for neighbour in Self.neighbours[chars[index]] ?? [] {
+                var variant = chars
+                variant[index] = neighbour
+                let variantCode = String(variant)
+                for row in fuzzyVariantRows(variantCode) {
+                    let score = frequencyScore(variantCode, row.0, row.1)
+                        - Self.boundaryCost - penalty
+                    if best[row.0] == nil || score > best[row.0]! {
+                        best[row.0] = score
+                    }
+                }
+            }
+        }
+        return best.map { ($0.key, $0.value) }
+            .sorted { $0.1 > $1.1 }.prefix(4).map { $0 }
+    }
+
 
     // MARK: - Learning
 
