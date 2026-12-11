@@ -1078,7 +1078,7 @@ final class SettingsPanelView: UIView {
                 self.checkUpdateButton.isEnabled = true
                 self.checkUpdateButton.setTitle("检查更新", for: .normal)
                 self.dictionaryStatusLabel.text =
-                    "读取失败：\(error.localizedDescription)"
+                    "读取失败：\(error.localizedDescription)。请检查网络后重试"
             case .success(let dictionaries):
                 self.catalog = dictionaries
                 let pendingBases = dictionaries.filter {
@@ -1106,7 +1106,7 @@ final class SettingsPanelView: UIView {
                         self.checkUpdateButton.setTitle("检查更新", for: .normal)
                         self.reloadDictionaryRows()
                         self.dictionaryStatusLabel.text = firstError.map {
-                            "更新失败：\($0.localizedDescription)"
+                            "更新失败：\($0.localizedDescription)。可稍后重试"
                         } ?? "已更新 \(updated) 个词库"
                         return
                     }
@@ -1197,7 +1197,8 @@ final class SettingsPanelView: UIView {
             case .failure(let error):
                 button.isEnabled = true
                 button.setTitle("重试", for: .normal)
-                self.dictionaryStatusLabel.text = error.localizedDescription
+                self.dictionaryStatusLabel.text =
+                    "\(error.localizedDescription)。请检查网络后重试"
             }
         }
     }

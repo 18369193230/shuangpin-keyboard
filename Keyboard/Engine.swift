@@ -1476,6 +1476,10 @@ final class Engine {
     private func persistNow() {
         persistWork?.cancel()
         persistWork = nil
+        // Prune before snapshot so the written tables stay bounded.
+        // pruneLearningTables only runs past 4000 entries and is rare;
+        // it clears the candidate cache so the next keystroke recomputes
+        // without a stale boost, which is correct but can hitch once.
         pruneLearningTables()
         // Snapshot value types, then encode/write off the main thread.
         let learnedSnapshot = lastLearned

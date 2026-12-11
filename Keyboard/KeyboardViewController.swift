@@ -1246,7 +1246,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         if !Engine.shared.hasDictionary {
             setStrip(count: 1) { button, _ in
-                styleStripButton(button, title: "未导入词库，点此一键导入",
+                styleStripButton(button, title: "未导入词库，点此去设置导入",
                                  green: true, semibold: false)
                 button.tag = 0
                 button.onTap = { [weak self] in
@@ -1604,6 +1604,11 @@ final class KeyboardViewController: UIInputViewController {
             guard let self else { return }
             self.pendingTouchDownCount = max(0, self.pendingTouchDownCount - 1)
             self.updateComposingPreview()
+            // Finger is up: a deferred LLM sentence can now land
+            // without rebuilding the strip under a touch.
+            if self.pendingTouchDownCount == 0 {
+                self.surfacePendingLLMSentence()
+            }
         }
         key.firesOnTouchDown = true
         key.onUndoTouchDown = { [weak self] in
@@ -1820,10 +1825,13 @@ final class KeyboardViewController: UIInputViewController {
         case .changed:
             applyExpandPanOffset(translationY: translation.y)
         case .ended, .cancelled, .failed:
-            if expandPanDragging, abs(translation.y) > 4 {
+            // Only treat as a real drag (and suppress the release tap)
+            // after a clear movement. Micro-jitter on a tap must not
+            // swallow the selection.
+            if expandPanDragging, abs(translation.y) > 10 {
                 CandidateButton.suppressTapSetAt = Date()
                 CandidateButton.suppressTapUntil =
-                    Date().addingTimeInterval(0.25)
+                    Date().addingTimeInterval(0.18)
                 let maxOffset = max(
                     0, expandScroll.contentSize.height
                         - expandScroll.bounds.height)
@@ -1843,6 +1851,11 @@ final class KeyboardViewController: UIInputViewController {
                     ) {
                         self.expandScroll.contentOffset =
                             CGPoint(x: 0, y: target)
+                    } completion: { _ in
+                        // Momentum finished: a fresh tap must not be
+                        // suppressed by the drag that already ended.
+                        CandidateButton.suppressTapUntil = nil
+                        CandidateButton.suppressTapSetAt = nil
                     }
                 }
             }
@@ -2412,6 +2425,14 @@ final class KeyboardViewController: UIInputViewController {
     private func letterTapped(_ letter: String) {
         pendingPaste = nil
         feedback()
+        // Pause decorative particles for a short window so rapid
+        // typing does not compete with key rendering. The feature
+        // itself is unchanged; it resumes automatically.
+        leavesView.setPaused(true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self, UserDefaults.standard.bool(forKey: "falling_leaves") else { return }
+            self.leavesView.setPaused(false)
+        }
         calcBuffer = ""
         clearLLMSuggestions(refresh: false)
         if chineseMode && !shiftOn && !capsLock {
@@ -2421,6 +2442,9 @@ final class KeyboardViewController: UIInputViewController {
             if buffer.count < 36 {
                 buffer += letter.lowercased()
                 scheduleCandidateRefresh()
+            } else {
+                // Silent truncate felt like a dropped key. Tell the user.
+                flash("已达最长输入")
             }
         } else {
             commitBuffer()
@@ -2580,12 +2604,30 @@ final class KeyboardViewController: UIInputViewController {
         return config
     }
 
+    /// If a sentence was cached while a finger was down, insert it
+    /// now that the strip is idle. No-op if the buffer changed or
+    /// the sentence is already showing.
+    private func surfacePendingLLMSentence() {
+        let snapshot = buffer
+        guard snapshot.count >= 8, snapshot.count % 2 == 0,
+              let cached = llmSentenceCache[snapshot],
+              !candidates.contains(where: { $0.text == cached })
+        else { return }
+        candidates.insert(
+            Candidate(text: cached, consumed: snapshot.count,
+                      score: Int.max / 2), at: 0)
+        refreshTopBar()
+    }
+
     private func requestLLMSentence() {
         sentenceTask?.cancel()
         let snapshot = buffer
         guard snapshot.count >= 8, snapshot.count % 2 == 0 else { return }
         if let cached = llmSentenceCache[snapshot],
            !candidates.contains(where: { $0.text == cached }) {
+            // Same rule as the async path: never rebuild the strip
+            // while a finger is still down on a candidate.
+            if pendingTouchDownCount > 0 { return }
             candidates.insert(
                 Candidate(text: cached, consumed: snapshot.count,
                           score: Int.max / 2), at: 0)
@@ -2611,6 +2653,14 @@ final class KeyboardViewController: UIInputViewController {
                     self.llmSentenceCache.removeAll()
                 }
                 self.llmSentenceCache[snapshot] = sentence
+                // A finger still down means the strip is about to be
+                // tapped. Rebuilding it under the finger can select
+                // the wrong word or swallow the tap. The sentence is
+                // already cached; the next keystroke or idle refresh
+                // will surface it.
+                if self.pendingTouchDownCount > 0 {
+                    return
+                }
                 self.candidates.insert(
                     Candidate(text: sentence, consumed: snapshot.count,
                               score: Int.max / 2), at: 0)
