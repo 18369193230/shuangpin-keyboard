@@ -226,8 +226,19 @@ final class Engine {
                 try? FileManager.default.removeItem(at: tmp)
                 if (try? FileManager.default.copyItem(
                     at: bundled, to: tmp)) != nil {
-                    _ = try? FileManager.default.replaceItemAt(
-                        target, withItemAt: tmp)
+                    do {
+                        if FileManager.default.fileExists(
+                            atPath: target.path) {
+                            _ = try FileManager.default
+                                .replaceItemAt(
+                                    target, withItemAt: tmp)
+                        } else {
+                            try FileManager.default.moveItem(
+                                at: tmp, to: target)
+                        }
+                    } catch {
+                        try? FileManager.default.removeItem(at: tmp)
+                    }
                 }
                 DispatchQueue.main.async {
                     guard let self else { return }
