@@ -108,8 +108,11 @@ enum FullPinyin {
 
     // Single-entry memos: candidates, preview and the LLM request
     // all parse the same buffer within one keystroke.
+    private static let memoLock = NSRecursiveLock()
     private static var parseMemo: [String: [Parse]] = [:]
     static func clearMemos() {
+        memoLock.lock()
+        defer { memoLock.unlock() }
         parseMemo.removeAll()
         patternMemo.removeAll()
         candidateMemo = nil
@@ -119,6 +122,7 @@ enum FullPinyin {
         (buffer: String, generation: Int, result: [Candidate])?
 
     static func parses(for buffer: String) -> [Parse] {
+        memoLock.lock(); defer { memoLock.unlock() }
         if let memo = parseMemo[buffer] { return memo }
         let result = computeParses(for: buffer)
         if parseMemo.count >= 32 { parseMemo.removeAll() }
@@ -354,6 +358,7 @@ enum FullPinyin {
     }
 
     static func candidates(for buffer: String) -> [Candidate] {
+        memoLock.lock(); defer { memoLock.unlock() }
         let buffer = buffer.lowercased()
         guard !buffer.isEmpty else { return [] }
         let generation = Engine.shared.learningGeneration
@@ -552,6 +557,7 @@ enum FullPinyin {
     private static var patternMemo: [String: [PatternParse]] = [:]
 
     static func patternParses(for buffer: String) -> [PatternParse] {
+        memoLock.lock(); defer { memoLock.unlock() }
         if let memo = patternMemo[buffer] { return memo }
         let result = computePatternParses(for: buffer)
         if patternMemo.count >= 32 { patternMemo.removeAll() }

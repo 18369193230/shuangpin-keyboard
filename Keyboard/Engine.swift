@@ -144,6 +144,18 @@ private struct CachedCandidates {
 final class Engine {
     static let shared = Engine()
 
+    /// Serializes every touch of the SQLite connection, statement
+    /// cache and learning tables. Candidate queries run off the main
+    /// thread; learning and dictionary swaps stay on the main thread.
+    /// Recursive so a public entry may call another public entry.
+    private let access = NSRecursiveLock()
+
+    private func locked<T>(_ work: () -> T) -> T {
+        access.lock()
+        defer { access.unlock() }
+        return work()
+    }
+
     private var db: OpaquePointer?
     private var userCounts: [String: Int] = [:]
     private var lastLearned: [String: Double] = [:]
@@ -161,7 +173,7 @@ final class Engine {
 
     static let catalogURL = URL(string: "https://jtcdm.xyz/fullpinyin/manifest.json")!
 
-    var hasDictionary: Bool { db != nil }
+    var hasDictionary: Bool { locked { db != nil } }
     private(set) var isPreparingDictionary = false
     var onDictionaryReady: (() -> Void)? {
         didSet {
@@ -223,6 +235,19 @@ final class Engine {
             // First launch: copying 25MB on the main thread froze
             // the keyboard. Copy in background; candidates show
             // a preparing placeholder until it lands.
+            // Tests need the dictionary before the first assertion,
+            // so seed synchronously under XCTest.
+            let isTest = ProcessInfo.processInfo.environment[
+                "XCTestConfigurationFilePath"] != nil
+            if isTest {
+                try? FileManager.default.createDirectory(
+                    at: dictsURL, withIntermediateDirectories: true)
+                if (try? FileManager.default.copyItem(
+                    at: bundled, to: target)) != nil
+                    || FileManager.default.fileExists(atPath: target.path) {
+                    openDictionary(id: bundledID)
+                }
+            } else {
             isPreparingDictionary = true
             let dicts = dictsURL
             DispatchQueue.global(qos: .userInitiated).async {
@@ -259,6 +284,7 @@ final class Engine {
                     self.onDictionaryReady?()
                 }
             }
+            } // end non-test async seed
         }
     }
 
@@ -299,6 +325,15 @@ final class Engine {
 
     @discardableResult
     private func openDictionary(id: String) -> Bool {
+        let ok = locked { self.openDictionaryLocked(id: id) }
+        // Outside the engine lock: clearMemos takes the FullPinyin
+        // memo lock, and candidate queries hold that lock before
+        // taking the engine lock. Reversing the order deadlocks.
+        if ok { FullPinyin.clearMemos() }
+        return ok
+    }
+
+    private func openDictionaryLocked(id: String) -> Bool {
         for stmt in stmtCache.values { sqlite3_finalize(stmt) }
         stmtCache.removeAll()
         candidateCache.removeAll()
@@ -319,7 +354,6 @@ final class Engine {
             return false
         }
         db = handle
-        FullPinyin.clearMemos()
         UserDefaults.standard.set(id, forKey: "active_dict_id")
         return true
     }
@@ -1000,6 +1034,7 @@ final class Engine {
 
     /// All single characters for the first syllable, for 单字 tab.
     func singleCharacters(for buffer: String) -> [Candidate] {
+        access.lock(); defer { access.unlock() }
         let code = String(buffer.prefix(2))
         return exact(code, limit: 200)
             .filter { $0.0.count == 1 }
@@ -1016,6 +1051,7 @@ final class Engine {
     /// character of the first syllable shows. Does not change
     /// candidates(for:) or any cache it uses.
     func prefixPartialCandidates(for buffer: String, limit: Int) -> [Candidate] {
+        access.lock(); defer { access.unlock() }
         let syllables = buffer.count / 2
         guard syllables >= 2 else { return [] }
         var result: [Candidate] = []
@@ -1149,6 +1185,7 @@ final class Engine {
     /// abbreviation typed.
     func patternCandidates(pattern: String,
                            includeSentences: Bool = true) -> [Candidate] {
+        access.lock(); defer { access.unlock() }
         let unitStrings = Self.patternUnits(pattern)
         let units = unitStrings.count
         guard units >= 1 else { return [] }
@@ -1426,6 +1463,7 @@ final class Engine {
     private var trackExpiry = TimeInterval.infinity
 
     func candidates(for buffer: String) -> [Candidate] {
+        access.lock(); defer { access.unlock() }
         let now = Date().timeIntervalSince1970
         if let cached = candidateCache[buffer] {
             // Still valid unless a consulted word's age bracket
@@ -1859,6 +1897,7 @@ final class Engine {
             as? [String: [String: Int]]) ?? [:]
 
     func learnBigram(previous: String, next: String) {
+        access.lock(); defer { access.unlock() }
         learningGeneration += 1
         guard !previous.isEmpty, !next.isEmpty, previous != next else { return }
         var row = bigrams[previous] ?? [:]
@@ -1890,6 +1929,7 @@ final class Engine {
     /// (entries starting with the word, remainder suggested),
     /// then common function words as filler.
     func associations(after word: String) -> [String] {
+        access.lock(); defer { access.unlock() }
         if let hit = assocCache[word] { return hit }
         let result = computeAssociations(after: word)
         assocCache[word] = result
@@ -2068,6 +2108,7 @@ final class Engine {
     /// Learn the words inside a committed sentence (greedy longest
     /// dictionary match), so sentence picks also train word frequency.
     func learnSentence(_ text: String) {
+        access.lock(); defer { access.unlock() }
         learningGeneration += 1
         guard text.count >= 3 else { return }
         let chars = Array(text)
@@ -2103,6 +2144,7 @@ final class Engine {
     }
 
     func learn(_ word: String) {
+        access.lock(); defer { access.unlock() }
         learningGeneration += 1
         userCounts[word, default: 0] += 1
         lastLearned[word] = Date().timeIntervalSince1970
@@ -2133,22 +2175,18 @@ final class Engine {
 
     /// Phrases learned under either key form (natural code or
     /// abbreviation pattern), merged taking the higher count, so
-    /// nihao and nh share one memory. Old keys stay readable.
+    /// nihao and nh share one memory. Dual-write keeps both keys
+    /// populated; reads never scan the whole table. Old keys stay
+    /// readable; a pick under the other form fills the missing key.
     private func mergedPhrases(
         for key: String
     ) -> [String: Int]? {
         var merged = userPhrases[key] ?? [:]
         let alternate: String?
         if key.contains("?") || key.contains("[") {
-            alternate = nil // natural side merged at write time
-            for (stored, phrases) in userPhrases
-            where !stored.contains("?") && !stored.contains("[") {
-                if Self.patternKey(forNaturalCode: stored) == key {
-                    for (text, count) in phrases {
-                        merged[text] = max(merged[text] ?? 0, count)
-                    }
-                }
-            }
+            // No reverse index. Dual-write stores the phrase under
+            // this pattern key; do not scan every natural-code key.
+            alternate = nil
         } else {
             alternate = Self.patternKey(forNaturalCode: key)
         }
@@ -2161,13 +2199,15 @@ final class Engine {
     }
 
     func learnPhrase(code: String, text: String) {
+        access.lock(); defer { access.unlock() }
         learningGeneration += 1
         guard code.count >= 2, !text.isEmpty, text != code else { return }
         userPhrases[code, default: [:]][text, default: 0] += 1
         // Dual-write the other key form so full pinyin and
-        // abbreviation picks recognize each other.
+        // abbreviation picks recognize each other. Polyphonic
+        // words get every dictionary code, not only the top one.
         if code.contains("?") || code.contains("[") {
-            if let natural = naturalCode(forWord: text) {
+            for natural in naturalCodes(forWord: text) {
                 userPhrases[natural, default: [:]][text,
                     default: 0] += 1
             }
@@ -2189,22 +2229,26 @@ final class Engine {
             userPhrases = Dictionary(uniqueKeysWithValues:
                 keep.map { ($0.key, $0.value) })
         }
-        // Only results that consulted this code's phrases can change.
-        let codeHash = code.hashValue
-        candidateCache.removeAll { $0.codes.contains(codeHash) }
+        // Learning is not on the keystroke path. Drop the whole
+        // candidate cache so both key forms (natural code and
+        // pattern) take effect, not only the key that was written.
+        candidateCache.removeAll()
         schedulePersist()
     }
 
-    private func naturalCode(forWord word: String) -> String? {
-        query(sql: SELECT code, score FROM entries WHERE word = ? "
-              + "ORDER BY score DESC LIMIT 1",
-              bind: word, limit: 1).first?.0
+    /// Every natural code the dictionary has for this word, highest
+    /// score first. Polyphonic entries dual-write all of them.
+    private func naturalCodes(forWord word: String) -> [String] {
+        query(sql: "SELECT code, score FROM entries WHERE word = ? "
+              + "ORDER BY score DESC LIMIT ?",
+              bind: word, limit: 8).map { $0.0 }
     }
 
     /// Flush debounced learning persistence now (keyboard going
     /// away): the 1s debounce otherwise loses the last picks if
     /// the extension process is reaped before it fires.
     func flushLearning() {
+        access.lock(); defer { access.unlock() }
         if persistWork != nil { persistNow() }
     }
 }

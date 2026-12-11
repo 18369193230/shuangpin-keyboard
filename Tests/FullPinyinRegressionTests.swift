@@ -2,7 +2,7 @@ import XCTest
 
 /// Regression tests for regression-checklist.md items that are
 /// pure logic. Candidate tests need the bundled dictionary;
-/// they skip when it is not seeded in the test host.
+/// they fail when it is not seeded in the test host.
 final class FullPinyinRegressionTests: XCTestCase {
 
     private func requireDictionary() {

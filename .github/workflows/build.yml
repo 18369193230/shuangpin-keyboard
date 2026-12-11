@@ -4,6 +4,33 @@ on:
   workflow_dispatch:
 
 jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Fetch bundled fallback dictionary
+        run: |
+          curl -fsSL --retry 5 --retry-delay 5 -o Keyboard/bundled.db https://jtcdm.xyz/fullpinyin/fullpinyin-standard.db
+          echo "97689e1b6054891c8e54963ffdb44a6a42f26de528353bb0138ab7fca41bc486  Keyboard/bundled.db" | shasum -a 256 -c -
+          ls -la Keyboard/bundled.db
+
+      - name: Generate project
+        run: xcodegen generate
+
+      - name: Run unit tests
+        run: |
+          xcodebuild \
+            -project Shuangpin.xcodeproj \
+            -scheme Shuangpin \
+            -destination 'platform=iOS Simulator,name=iPhone 16' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            test
+
   build:
     runs-on: macos-latest
     steps:
