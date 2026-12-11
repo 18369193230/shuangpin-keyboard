@@ -23,10 +23,12 @@ jobs:
 
       - name: Run unit tests
         run: |
+          SIM=$(xcrun simctl list devices available | grep -oE 'iPhone [0-9]+( Pro( Max)?)?' | head -1)
+          echo "Using simulator: $SIM"
           xcodebuild \
             -project Shuangpin.xcodeproj \
             -scheme Shuangpin \
-            -destination 'platform=iOS Simulator,name=iPhone 16' \
+            -destination "platform=iOS Simulator,name=$SIM" \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
             test
