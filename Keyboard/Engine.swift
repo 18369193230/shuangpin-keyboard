@@ -206,28 +206,42 @@ final class Engine {
     private static let collocationCap = 1000
     private static let sentenceBonusCap = 2000
     /// Segment-correction penalty, same as whole-word fuzzy.
-    /// Eval sweep (tools/eval_rank.py --inject, gated reserve):
-    /// 1500 recovers syl3 11/16 syl4 8/8 but puts a corrected
-    /// sentence in the clean top 5 for 130/234 and drops clean
-    /// top5 hits to 210; 4000 recovers 7/16 and 6/8 with zero
-    /// clean pollution; 2600 recovers 9/16 and 7/8, clean
-    /// top1/top5 unchanged at 171/215, corrected-in-top5 15/234
-    /// (gated reserve; see correctionReserveGap).
+    /// Eval sweep (tools/eval_rank.py --inject, 129 inject
+    /// samples syl3-6 plus 4 targeted exact>=5): 1500 recovers
+    /// 93/129 but puts a corrected sentence in the clean top 5
+    /// for 130/234 and drops clean top5 hits to 210; 4000
+    /// recovers 60/129 with zero clean pollution; 2600
+    /// recovers 78/129 (syl3 9/16, syl4 7/8), clean top1/top5
+    /// unchanged at 171/215.
     private static let correctionPenalty = 2600
-    /// Position-5 reserve gate: the best corrected sentence is
-    /// reserved into the first five only when it trails the best
-    /// clean sentence by at most this much (or there is no clean
-    /// sentence), fewer than 5 exact rows exist, and a disposable
-    /// slot (not exact, learned, or full-coverage) exists in the
-    /// first five. Truly unconditional reserve (eval control:
-    /// always overwrite position 5) measured 218/234 clean
-    /// corrected-in-top5 and clean top5 215 -> 210; this gate
-    /// measures 15/234 and keeps 215 in the simulator, where no
-    /// disposable slot exists (all assembled rows full-coverage)
-    /// so it never fires offline; on device a partial row in
-    /// the first five is disposable. Injected syl3 top5 is
-    /// 9/16 gated, same as no reserve, 10/16 unconditional.
-    private static let correctionReserveGap = 1500
+    /// Correction gates, both at the penalty: a corrected
+    /// sentence trailing the clean reference by more than the
+    /// penalty would lose even with the penalty refunded, so
+    /// the typo hypothesis is not credible enough to displace
+    /// anything. Merge gate: corrected sentences join the beam
+    /// lane only when cleanBest - correctedBest <= this.
+    /// Sweep 1000/1500/2000/2600/3000/none: clean
+    /// corrected-in-top5 4/9/9/10/15/15 of 234, inject
+    /// recovery 74/75/77/78/78/78 of 129 -- 2600 is the knee
+    /// (pollution 15 -> 10, recovery unchanged).
+    private static let correctionMergeGap = 2600
+    /// Position-5 reserve gate: score gate against the weaker
+    /// of the best clean sentence and exact #5 expressed on
+    /// the sentence scale (stored score - boundaryCost). No
+    /// exact-count hard gate: with 5+ exact rows the reserve
+    /// may replace exact #5 (never index 0, a learned phrase,
+    /// or a clean beam sentence; a disposable partial slot is
+    /// preferred). Sweep 0..6000: targeted exact>=5 recovery
+    /// 0/4 up to 1500, 1/4 at 2000-3000, 2/4 at 4000+, clean
+    /// exact-#5 displacement 0/234 at every gap offline
+    /// (exact>=5 at 3+ syllables is rare in the base
+    /// dictionary, 4 codes; with addon packages an adult word
+    /// at exact #5 can be displaced when this gate passes).
+    /// 2600 keeps the penalty principle instead of fitting the
+    /// 4 targeted samples. Unconditional reserve control:
+    /// recovery 88/129, clean top5 215 -> 210,
+    /// corrected-in-top5 218/234.
+    private static let correctionReserveGap = 2600
     /// Daily band ceiling. Prefix fetches this band as a second
     /// page so addon stored scores (8100–9200) cannot fill LIMIT.
     private static let dailyScoreCeiling = 7000
@@ -2170,7 +2184,7 @@ final class Engine {
         let syllables = buffer.count / 2
         var correctedSentences: [(String, Int)] = []
         var cleanSentenceBest: Int?
-        var exactRowCount = 0
+        var exactFifth: (String, Int)?
         if buffer.count % 2 == 0 {
             // Fetch wider than the 30 kept: the personal boost can
             // only re-rank fetched rows, so a learned word ranked
@@ -2185,7 +2199,7 @@ final class Engine {
             if let bestExact = exactRows.first?.1 {
                 fuzzyRows = fuzzyRows.map { ($0.0, min($0.1, bestExact - 1)) }
             }
-            exactRowCount = exactRows.count
+            if exactRows.count >= 5 { exactFifth = exactRows[4] }
             protectedTexts.formUnion(exactRows.map { $0.0 })
             // One beam pass: clean and corrected paths share the
             // dp (state carries a corrected flag). The previous
@@ -2227,7 +2241,19 @@ final class Engine {
                     placed.insert(bestClean.0)
                     add(bestClean.0, buffer.count, bestClean.1)
                 }
-                let merged = (sentences + corrected)
+                // Merge gate (see correctionMergeGap): when the
+                // clean beam is clearly stronger, corrected
+                // sentences stay out of the lane -- that is the
+                // clean-input pollution source. They remain
+                // reserve candidates below.
+                var mergeCorrected = corrected
+                if let bestClean = sentences.first,
+                   let bestCorrected = corrected.first,
+                   bestClean.1 - bestCorrected.1
+                       > Self.correctionMergeGap {
+                    mergeCorrected = []
+                }
+                let merged = (sentences + mergeCorrected)
                     .sorted { $0.1 > $1.1 }
                 for sentence in merged where placed.count < 5 {
                     if placed.insert(sentence.0).inserted {
@@ -2348,37 +2374,53 @@ final class Engine {
             result.insert(contentsOf: mixed, at: min(1, result.count))
         }
         // Gated position-5 reserve for the best corrected
-        // sentence (see correctionReserveGap for the measured
-        // gate). Without the gate this overwrote position 5 on
-        // nearly every clean 3+ syllable input, displacing a
-        // legitimate exact #5 -- including an adult-package word
-        // typed in full.
+        // sentence (see correctionReserveGap). Score gate
+        // only; no exact-count hard gate, so a typo whose code
+        // has 5+ exact rows can still surface. Without the
+        // gate this overwrote position 5 on nearly every clean
+        // 3+ syllable input (eval control: clean top5
+        // 215 -> 210, corrected-in-top5 218/234).
         let full: (Candidate) -> Bool = { $0.consumed == buffer.count }
         if let bestCorrected = correctedSentences.first,
            !result.prefix(5).contains(where: { $0.text == bestCorrected.0 }) {
-            let gapOK = cleanSentenceBest.map {
+            var references: [Int] = []
+            if let cleanSentenceBest {
+                references.append(cleanSentenceBest)
+            }
+            if let exactFifth {
+                references.append(exactFifth.1 - Self.boundaryCost)
+            }
+            let gapOK = references.min().map {
                 $0 - bestCorrected.1 <= Self.correctionReserveGap
             } ?? true
-            if gapOK, exactRowCount < 5 {
+            if gapOK {
                 let row = Candidate(
                     text: bestCorrected.0, consumed: buffer.count,
                     score: bestCorrected.1)
                 if result.count < 5 {
                     result.append(row)
                 } else if let slot = (1..<5).last(where: {
-                    // Never overwrite an exact whole word, a
-                    // learned phrase, or any full-coverage row
-                    // (beam sentence / mixed / English insert):
-                    // exactRowCount < 5 alone does not prove
-                    // result[4] is disposable, because learned,
-                    // mixed and English rows also occupy the
-                    // first five. Insert at the last disposable
-                    // slot instead of overwriting, shifting the
-                    // rest down; no disposable slot, no reserve.
+                    // Prefer a disposable slot: never an exact
+                    // whole word, a learned phrase, or any
+                    // full-coverage row. Insert there, shifting
+                    // the rest down.
                     !full(result[$0])
                         && !protectedTexts.contains(result[$0].text)
                 }) {
                     result.insert(row, at: slot)
+                } else if let exactFifth,
+                          let slot = (1..<5).last(where: {
+                              result[$0].text == exactFifth.0
+                                  && result[$0].score == exactFifth.1
+                                  && full(result[$0])
+                          }) {
+                    // No disposable slot: replace exact #5
+                    // itself. Index 0, learned phrases and
+                    // clean beam sentences are never displaced
+                    // (the slot holds the exact row by text;
+                    // last match so a learned phrase with the
+                    // same text earlier in the list survives).
+                    result[slot] = row
                 }
             }
         }

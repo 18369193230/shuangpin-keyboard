@@ -562,29 +562,32 @@ def assemble(code, by_code, boundary, exact_n, beam_n, sentences):
     return out
 
 
-# Position-5 reserve gate for the best corrected sentence.
-# Measured on this eval set (--inject, penalty 2600, controls are
-# literal: "none" never reserves, "unconditional" always
-# overwrites position 5 with no gap/exact gate):
-# unconditional puts a corrected sentence in the clean top 5
-# for 218/234 and drops clean top5 hits 215 -> 210, recovering
-# syl3 10/16. The shipped gate -- (clean_best - corrected_best)
-# <= 1500 AND fewer than 5 exact rows AND a disposable
-# (non-exact, non-learned, non-full-coverage) slot in the first
-# five -- keeps clean top5 at 215, corrected-in-top5 15/234,
-# syl3 9/16, same as no reserve in this simulator: every
-# assembled row here is full-coverage, so no disposable slot
-# exists offline. On device a partial row in the first five is
-# disposable and the reserve can still fire there. Gap 2000
-# (gated) measures identically to 1500 here (215, 15/234,
-# syl3 9/16) for the same reason. Re-measure with --inject
-# before changing this.
-RESERVE_GAP = 1500
+# Correction gates, both at the penalty (2600): a corrected
+# sentence whose score trails the clean reference by more than
+# the penalty would lose even with the penalty refunded, so
+# the typo hypothesis is not credible enough to displace
+# anything. Merge gate: corrected sentences join the beam lane
+# only when clean_best - corrected_best <= MERGE_GAP (sweep:
+# 1000/1500/2000/2600/3000/None -> clean corrected-in-top5
+# 4/9/9/10/15/15 of 234, inject recovery all-top5
+# 74/75/77/78/78/78 of 129; 2600 is the knee -- pollution
+# 15 -> 10, recovery unchanged). Reserve gate: score gate
+# against min(clean best, exact #5 on the sentence scale),
+# replacing exact #5 when no disposable slot exists (sweep
+# 0..6000: exact>=5 targeted recovery 0/4 up to 1500, 1/4 at
+# 2000-3000, 2/4 at 4000+, clean exact5 displaced 0/234 at
+# every gap in this simulator, where exact>=5 at 3+ syllables
+# is rare; 2600 keeps the penalty principle instead of
+# fitting 4 targeted samples). Unconditional reserve control:
+# recovery 88/129, clean top5 215 -> 210, corrected-in-top5
+# 218/234. Re-measure with --inject before changing these.
+RESERVE_GAP = 2600
+MERGE_GAP = 2600
 
 
 def assemble_full(code, by_code, boundary, addon_floor, penalty=None,
                   reserve_gap=RESERVE_GAP, stats=None,
-                  reserve_mode="gated"):
+                  reserve_mode="gated", merge_gap=MERGE_GAP):
     """Lane assembly matching computeCandidates for 3+ syllables:
     exact top 5, then clean+corrected sentences merged by score
     (best clean sentence never behind a corrected one), then the
@@ -593,10 +596,12 @@ def assemble_full(code, by_code, boundary, addon_floor, penalty=None,
     Not simulated: learned phrases, mixed/English insert, partial
     and prefix lanes, whole-word fuzzy rows.
     """
-    exact = [w for w, _ in by_code.get(code, [])[:30]]
+    exact_scored = by_code.get(code, [])[:30]
+    exact = [w for w, _ in exact_scored]
     syllables = len(code) // 2
     info = {"exact_n": len(exact), "corr_in_top5": False,
-            "reserved": False, "corr_gap": None}
+            "reserved": False, "corr_gap": None,
+            "exact5_displaced": False, "merge_blocked": False}
     if syllables < 3:
         sents = beam(code, by_code, boundary, {}, addon_floor) \
             if syllables == 2 else []
@@ -618,8 +623,19 @@ def assemble_full(code, by_code, boundary, addon_floor, penalty=None,
             stats=stats)
     if clean and corr:
         info["corr_gap"] = clean[0][1] - corr[0][1]
+    # Merge gate: corrected sentences only join the beam lane
+    # when the clean beam is not clearly stronger. A large
+    # clean-vs-corrected gap on clean input is the pollution
+    # source; on typo input the clean beam is usually weak, so
+    # the gap is small and correction still merges. Blocked
+    # corrected sentences remain reserve candidates below.
+    corr_merge = corr
+    if (merge_gap is not None and clean and corr
+            and info["corr_gap"] > merge_gap):
+        corr_merge = []
+        info["merge_blocked"] = True
     merged = sorted([(t, s, False) for t, s in clean]
-                    + [(t, s, True) for t, s in corr],
+                    + [(t, s, True) for t, s in corr_merge],
                     key=lambda r: -(r[1] or 0))
     # A corrected sentence never leads the beam lane while a clean
     # sentence exists: the clean best is placed first, the rest
@@ -642,30 +658,45 @@ def assemble_full(code, by_code, boundary, addon_floor, penalty=None,
             seen.add(w)
             out.append(w)
     # Position-5 reserve for the best corrected sentence.
-    # reserve_mode: "gated" ships (gap + exact<5 + disposable
-    # slot); "none" never reserves; "unconditional" always
-    # reserves (no gap/exact gate, overwrites position 5) -- the
-    # control the gate is measured against. In this simulator
-    # every assembled row is full-coverage (partial/prefix lanes
-    # are not simulated), so the gated reserve's disposable-slot
-    # rule (never displace exact/learned/full-coverage, insert
-    # at the last non-full slot in 1..4 or give up) can only
-    # fire when fewer than 5 rows precede it; on device a
-    # partial row in the first five is also disposable.
+    # reserve_mode: "gated" ships (score gate, disposable slot
+    # preferred on device, exact #5 replacement here); "none"
+    # never reserves; "unconditional" always reserves
+    # (overwrites position 5) -- the control the gate is
+    # measured against. Partial/prefix lanes are not simulated,
+    # so the disposable-slot path cannot fire offline.
     if corr and corr[0][0] not in out[:5] and reserve_mode != "none":
-        # No clean sentence at all (typo killed the clean beam)
-        # counts as gap_ok: there is no clean competitor to protect.
-        gap_ok = (not clean or (info["corr_gap"] is not None
-                                and info["corr_gap"] <= reserve_gap))
         if reserve_mode == "unconditional":
             if len(out) >= 5:
                 out[4] = corr[0][0]
             else:
                 out.append(corr[0][0])
             info["reserved"] = True
-        elif gap_ok and len(exact) < 5 and len(out) < 5:
-            out.append(corr[0][0])
-            info["reserved"] = True
+        else:
+            # Score gate (no exact-count hard gate): reference is
+            # the weaker of the best clean sentence and the exact
+            # #5 row expressed on the sentence scale (stored
+            # score - boundary, one word covering the buffer).
+            # No reference at all counts as gap_ok.
+            refs = []
+            if clean:
+                refs.append(clean[0][1])
+            if len(exact_scored) >= 5:
+                refs.append(exact_scored[4][1] - boundary)
+            gap_ok = (not refs
+                      or min(refs) - corr[0][1] <= reserve_gap)
+            if gap_ok:
+                if len(out) < 5:
+                    out.append(corr[0][0])
+                    info["reserved"] = True
+                elif len(exact) >= 5 and exact[4] in out[:5]:
+                    # Replace exact #5 only; index 0, learned
+                    # phrases (not simulated) and clean beam
+                    # sentences are never displaced here. On
+                    # device a disposable partial slot is
+                    # preferred before this (not simulated).
+                    out[out.index(exact[4])] = corr[0][0]
+                    info["reserved"] = True
+                    info["exact5_displaced"] = True
     info["corr_in_top5"] = any(
         t in out[:5] for t, _ in corr)
     return out, info
@@ -833,75 +864,132 @@ def main():
                     and w.startswith(s["expect"]))
                 for w in got[:n])
 
+        # Inject set: every sentence sample of 3-6 syllables
+        # (129 samples; the old syl3/4-only subset was 24 and
+        # its ratios do not extrapolate), plus a targeted
+        # exact>=5 subset generated exhaustively from the
+        # dictionary: every 6-letter code with >=5 exact rows
+        # (4 in the base dictionary -- exact>=5 at 3+ syllables
+        # is rare even with addon packages merged), and every
+        # original code one adjacent-key letter away from it
+        # that has a dictionary word, expecting that word.
+        # Deterministic, no per-sample tuning.
+        inject_set = []
+        for idx, s in enumerate(sent, 1):
+            syl = len(s["code"]) // 2
+            if 3 <= syl <= 6:
+                inject_set.append((inject_error(s["code"], idx),
+                                   s["expect"], syl, False))
+        rev_neighbours = {}
+        for a, ns in NEIGHBOURS.items():
+            for b in ns:
+                rev_neighbours.setdefault(b, []).append(a)
+        for noisy in sorted(k for k, v in by_code.items()
+                            if len(k) == 6 and len(v) >= 5):
+            for pos, ch in enumerate(noisy):
+                for orig_ch in rev_neighbours.get(ch, []):
+                    orig = noisy[:pos] + orig_ch + noisy[pos + 1:]
+                    if by_code.get(orig):
+                        inject_set.append(
+                            (noisy, by_code[orig][0][0], 3, True))
+
         def inject_buckets(penalty, reserve_gap=RESERVE_GAP,
-                           reserve_mode="gated"):
-            buckets = {3: [0, 0, 0], 4: [0, 0, 0]}
-            for idx, s in enumerate(sent, 1):
-                syl = len(s["code"]) // 2
-                if syl not in (3, 4):
-                    continue
-                noisy = inject_error(s["code"], idx)
+                           reserve_mode="gated",
+                           merge_gap=MERGE_GAP):
+            buckets = {3: [0, 0, 0], 4: [0, 0, 0],
+                       5: [0, 0, 0], 6: [0, 0, 0],
+                       "exact5": [0, 0, 0], "all": [0, 0, 0]}
+            for noisy, expect, syl, targeted in inject_set:
                 got, _info = assemble_full(
                     noisy, by_code, args.boundary, addon_floor,
                     penalty=penalty, reserve_gap=reserve_gap,
-                    reserve_mode=reserve_mode)
-                buckets[syl][0] += 1
-                buckets[syl][1] += int(
-                    bool(got) and got[0] == s["expect"])
-                buckets[syl][2] += int(s["expect"] in got[:5])
+                    reserve_mode=reserve_mode, merge_gap=merge_gap)
+                for key in (("exact5",) if targeted
+                            else (syl, "all")):
+                    buckets[key][0] += 1
+                    buckets[key][1] += int(
+                        bool(got) and got[0] == expect)
+                    buckets[key][2] += int(expect in got[:5])
             return buckets
 
         def clean_stats(penalty, reserve_gap=RESERVE_GAP,
-                        reserve_mode="gated"):
-            flips = top1 = top5 = corr5 = reserved = 0
+                        reserve_mode="gated", merge_gap=MERGE_GAP):
+            flips = top1 = top5 = corr5 = reserved = displaced = 0
             for s in ranked:
                 base, _ = assemble_full(
                     s["code"], by_code, args.boundary, addon_floor)
                 got, info = assemble_full(
                     s["code"], by_code, args.boundary, addon_floor,
                     penalty=penalty, reserve_gap=reserve_gap,
-                    reserve_mode=reserve_mode)
+                    reserve_mode=reserve_mode, merge_gap=merge_gap)
                 flips += int(bool(base and got)
                              and base[0] != got[0])
                 top1 += int(expect_hit(s, got, 1))
                 top5 += int(expect_hit(s, got, 5))
                 corr5 += int(info["corr_in_top5"])
                 reserved += int(info["reserved"])
-            return flips, top1, top5, corr5, reserved
+                displaced += int(info["exact5_displaced"])
+            return flips, top1, top5, corr5, reserved, displaced
+
+        def bucket_line(buckets):
+            return " ".join(
+                f"syl{syl} top5={buckets[syl][2]}/{buckets[syl][0]}"
+                for syl in (3, 4, 5, 6)) + (
+                f" all top5={buckets['all'][2]}/{buckets['all'][0]}"
+                f" exact>=5 top5={buckets['exact5'][2]}"
+                f"/{buckets['exact5'][0]}")
 
         floor = inject_buckets(None)
-        print("inject no-correction (floor):")
-        for syl in (3, 4):
-            n, a, b = floor[syl]
-            print(f"  syl{syl} n={n} top1={a} top5={b}")
+        print(f"inject set n={len(inject_set)} "
+              f"(syl3-6 sentences + targeted exact>=5)")
+        print(f"inject no-correction (floor): {bucket_line(floor)}")
         for penalty in (1500, 2600, 4000):
             buckets = inject_buckets(penalty)
-            flips, c1, c5, corr5, reserved = clean_stats(penalty)
-            line = " ".join(
-                f"syl{syl} top1={buckets[syl][1]}/{buckets[syl][0]}"
-                f" top5={buckets[syl][2]}/{buckets[syl][0]}"
-                for syl in (3, 4))
-            print(f"inject penalty={penalty} gated-reserve"
-                  f"(gap<={RESERVE_GAP}, exact<5): {line}; "
-                  f"clean top1={c1} top5={c5} flips={flips} "
+            flips, c1, c5, corr5, reserved, displaced = \
+                clean_stats(penalty)
+            print(f"inject penalty={penalty} shipped-gates"
+                  f"(merge_gap={MERGE_GAP}, reserve_gap<={RESERVE_GAP})"
+                  f": {bucket_line(buckets)}; clean top1={c1} "
+                  f"top5={c5} flips={flips} "
                   f"corr_in_top5={corr5}/{len(ranked)} "
-                  f"reserved={reserved}")
-        # Reserve gate evidence at the shipped penalty. Controls
-        # are what their labels say: "none" never reserves,
-        # "unconditional" always overwrites position 5 (no gap
-        # or exact gate); gap=2000 is the wider gated variant.
+                  f"reserved={reserved} exact5_displaced={displaced}")
+        # Merge-gate sweep at the shipped penalty, reserve off
+        # so the merge effect is isolated: corrected sentences
+        # join the beam lane only when clean_best - corr_best
+        # <= merge_gap. None = always merge (pre-gate).
+        for merge_gap in (1000, 1500, 2000, 2600, 3000, None):
+            buckets = inject_buckets(2600, reserve_mode="none",
+                                     merge_gap=merge_gap)
+            flips, c1, c5, corr5, reserved, displaced = \
+                clean_stats(2600, reserve_mode="none",
+                            merge_gap=merge_gap)
+            print(f"merge_gap={merge_gap}: {bucket_line(buckets)}; "
+                  f"clean top1={c1} top5={c5} flips={flips} "
+                  f"corr_in_top5={corr5}/{len(ranked)}")
+        # Reserve-gate sweep at the shipped merge gate: score
+        # gate against min(clean best, exact#5 on sentence
+        # scale), replacing exact #5 when no disposable slot.
+        # Controls are literal: "none" never reserves,
+        # "unconditional" always overwrites position 5.
         for label, gap, mode in (
                 ("none", RESERVE_GAP, "none"),
-                ("unconditional", RESERVE_GAP, "unconditional"),
-                ("gated gap<=2000", 2000, "gated")):
+                ("gated gap<=0", 0, "gated"),
+                ("gated gap<=1000", 1000, "gated"),
+                ("gated gap<=1500", 1500, "gated"),
+                ("gated gap<=2000", 2000, "gated"),
+                ("gated gap<=2600", 2600, "gated"),
+                ("gated gap<=3000", 3000, "gated"),
+                ("gated gap<=4000", 4000, "gated"),
+                ("gated gap<=6000", 6000, "gated"),
+                ("unconditional", RESERVE_GAP, "unconditional")):
             buckets = inject_buckets(2600, reserve_gap=gap,
                                      reserve_mode=mode)
-            flips, c1, c5, corr5, reserved = clean_stats(
-                2600, reserve_gap=gap, reserve_mode=mode)
-            print(f"reserve {label}: syl3 top5={buckets[3][2]}"
-                  f"/{buckets[3][0]} syl4 top5={buckets[4][2]}"
-                  f"/{buckets[4][0]}; clean top5={c5} "
-                  f"corr_in_top5={corr5}/{len(ranked)}")
+            flips, c1, c5, corr5, reserved, displaced = \
+                clean_stats(2600, reserve_gap=gap, reserve_mode=mode)
+            print(f"reserve {label}: {bucket_line(buckets)}; "
+                  f"clean top5={c5} corr_in_top5={corr5}"
+                  f"/{len(ranked)} reserved={reserved} "
+                  f"exact5_displaced={displaced}")
         # Expansions: unified beam (clean+corrected, one dp) vs
         # clean-only beam, same sentence samples. The engine runs
         # correction only for 3+ syllables; report both subsets.

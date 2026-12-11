@@ -248,33 +248,46 @@ are zero); partial/prefix/mixed lanes are not simulated, so the
 reserve's disposable slot never exists offline).
 
 Injection (one adjacent substitution, position (i*3+1) % len,
-first neighbour), no correction: syl3 top5 0/16, syl4 0/8.
-With correction and the gated reserve below:
-- penalty 1500: syl3 top5 11/16, syl4 8/8; clean top5 hits drop
-  to 210, corrected sentence in clean top 5 for 130/234.
-- penalty 2600: syl3 top5 9/16, syl4 7/8; clean top1/top5
-  unchanged 171/215, 0 clean top-1 flips, corrected in clean
-  top 5 for 15/234.
-- penalty 4000: syl3 top5 7/16, syl4 6/8; zero clean pollution.
-2600 ships. A corrected sentence never leads the beam lane while
-a clean sentence exists, so it cannot become the space-commit
-candidate on clean input through the merge lane either.
+first neighbour) over 129 sentence samples of 3-6 syllables
+plus 4 targeted exact>=5 samples generated exhaustively from
+the dictionary (every 6-letter code with >=5 exact rows --
+only 4 in the base dictionary, exact>=5 at 3+ syllables is
+rare even with addons merged -- and every original one
+adjacent-key letter away expecting its dictionary word).
+No correction: recovery 0/129 and 0/4. With correction:
+- penalty 1500: recovery 93/129; clean top5 hits drop to
+  210, corrected sentence in clean top 5 for 126/234
+  (shipped gates below).
+- penalty 2600: recovery 78/129 (syl3 9/16, syl4 7/8);
+  clean top1/top5 unchanged 171/215, 0 clean top-1 flips.
+- penalty 4000: recovery 60/129; zero clean pollution.
+2600 ships. A corrected sentence never leads the beam lane
+while a clean sentence exists, so it cannot become the
+space-commit candidate on clean input through the merge lane.
 
-Position-5 reserve is gated: best corrected sentence enters
-the first five only when it trails the best clean sentence by
-at most 1500 (or there is no clean sentence), fewer than 5
-exact rows exist, and a disposable slot exists in the first
-five -- a slot that is not an exact whole word, not a learned
-phrase, and not full-coverage; it inserts there (shifting down)
-or gives up, never overwriting. An exact #5 -- e.g. an
-adult-package word typed in full -- is therefore never
-displaced, and neither is a beam sentence. Controls in
---inject are literal: no-reserve measures syl3 9/16, clean
-top5 215, corrected-in-top5 15/234; truly unconditional
-(always overwrite position 5, no gap/exact gate) measures
-syl3 10/16, 218/234, clean top5 215 -> 210. The shipped gate
-matches no-reserve in the simulator because every assembled
-row there is full-coverage (no disposable slot); on device a
-partial row in the first five is disposable and the reserve
-can fire. Gated gap 2000 measures identically offline.
+Two gates, both at the penalty (2600): a corrected sentence
+trailing the clean reference by more than the penalty would
+lose even with the penalty refunded. Merge gate: corrected
+sentences join the beam lane only when
+clean_best - corrected_best <= 2600 (sweep
+1000/1500/2000/2600/3000/none: clean corrected-in-top5
+4/9/9/10/15/15 of 234, recovery 74/75/77/78/78/78 --
+2600 is the knee, pollution 15 -> 10, recovery unchanged).
+Position-5 reserve: score gate against the weaker of the
+best clean sentence and exact #5 on the sentence scale
+(stored score - boundary), no exact-count hard gate, so a
+typo code with 5+ exact rows can still surface; a disposable
+slot (not exact, learned, or full-coverage) is preferred,
+otherwise exact #5 itself is replaced -- never index 0, a
+learned phrase, or a clean beam sentence. An adult-package
+word at exact #5 can therefore be displaced when the gate
+passes; offline clean displacement measures 0/234 at every
+reserve gap 0..6000 (exact>=5 is rare offline), targeted
+exact>=5 recovery 0/4 up to gap 1500, 1/4 at 2000-3000,
+2/4 at 4000+; 2600 keeps the penalty principle instead of
+fitting 4 targeted samples. Unconditional reserve control:
+recovery 88/129, clean top5 215 -> 210, corrected-in-top5
+218/234. Shipped gates together: recovery 78/129 plus
+exact>=5 1/4, clean top1/top5 171/215, corrected-in-top5
+10/234.
 Whole-word fuzzy is unchanged (nihj, dmha).
