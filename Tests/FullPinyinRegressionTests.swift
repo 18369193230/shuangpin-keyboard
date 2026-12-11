@@ -206,4 +206,36 @@ final class FullPinyinRegressionTests: XCTestCase {
         Engine.shared.learnPhrase(code: "n h", text: "你好")
         XCTAssertEqual(firstText("nh"), "你好")
     }
+
+    func testSingleLetterInitials() throws {
+        requireDictionary()
+        for letter in ["n", "w", "z"] {
+            let first = firstText(letter)
+            XCTAssertNotNil(first, letter)
+            XCTAssertNotEqual(first, letter, letter)
+        }
+        XCTAssertFalse(FullPinyin.candidates(for: "v").isEmpty)
+        XCTAssertNotEqual(firstText("v"), "v")
+    }
+
+    func testAbbreviationPrefixFallback() throws {
+        requireDictionary()
+        let nssmn = FullPinyin.candidates(for: "nssmn")
+        XCTAssertTrue(nssmn.contains { $0.text == "你说什么" && $0.consumed == 4 },
+                      "nssmn got \(nssmn.prefix(8).map { "\($0.text)/\($0.consumed)" })")
+        XCTAssertNotEqual(firstText("nssmn"), "nssmn")
+        XCTAssertNotEqual(firstText("nizs"), "nizs")
+        XCTAssertFalse(FullPinyin.candidates(for: "nizs").isEmpty)
+    }
+
+    func testHouxuanciAndNiha() throws {
+        requireDictionary()
+        XCTAssertTrue(FullPinyin.candidates(for: "houxuanci")
+            .contains { $0.text == "候选词" })
+        let niha = FullPinyin.candidates(for: "niha").prefix(10).map(\.text)
+        XCTAssertTrue(niha.contains("你好"), "niha got \(niha)")
+        for junk in ["霓虹", "泥沙", "你把"] {
+            XCTAssertFalse(niha.contains(junk), junk)
+        }
+    }
 }

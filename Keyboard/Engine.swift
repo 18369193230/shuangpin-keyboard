@@ -1551,6 +1551,17 @@ final class Engine {
             if let phrase = Self.abbreviationPhrases[flat] {
                 best[phrase] = 90_000
             }
+            // v/u are typed for ü. No row has flat v or u, so a
+            // bare v would be an empty candidate list. Offer the
+            // ü syllables (nv/lv) instead of nothing.
+            if best.isEmpty, tokens.count == 1,
+               tokens[0] == "v" || tokens[0] == "u" {
+                for code in ["nv", "lv"] {
+                    for row in exact(code, limit: 12) where row.0.count == 1 {
+                        best[row.0] = max(best[row.0] ?? 0, row.1)
+                    }
+                }
+            }
             let boosts = Self.abbreviationBoosts[flat] ?? [:]
             return best.map { ($0.key, $0.value + (boosts[$0.key] ?? 0)) }
                 .sorted { $0.1 > $1.1 }

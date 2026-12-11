@@ -477,8 +477,8 @@ enum FullPinyin {
             // have one): fall back to the longest initials
             // prefix that matches, so the user can commit it
             // and keep typing instead of facing raw letters.
-            if tokens.count >= 3 {
-                for k in stride(from: tokens.count - 1, through: 2, by: -1) {
+            if tokens.count >= 2 {
+                for k in stride(from: tokens.count - 1, through: 1, by: -1) {
                     let prefix = Array(tokens.prefix(k))
                     let rows = Engine.shared.abbreviation(prefix, limit: 8)
                     if rows.isEmpty { continue }
