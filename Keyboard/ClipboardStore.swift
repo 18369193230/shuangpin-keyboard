@@ -34,7 +34,7 @@ final class ClipboardStore {
     private static let suppressedKey = "clipboard_suppressed_change_count"
     private let fileURL: URL
     private let defaults = UserDefaults.standard
-    private let maxItems = 5000
+    private let maxItems = 1000
 
     private init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
