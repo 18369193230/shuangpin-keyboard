@@ -149,6 +149,8 @@ final class Engine {
     /// changed nothing. Remembering code -> picked text and
     /// injecting it for that code is what makes it stick.
     private var userPhrases: [String: [String: Int]] = [:]
+    private var bigrams: [String: [String: Int]] = [:]
+    private var pairWordCache = HalfEvictingCache<Bool>(limit: 500)
     private let userCountsURL: URL
     private let userPhrasesURL: URL
     private let dictsURL: URL
