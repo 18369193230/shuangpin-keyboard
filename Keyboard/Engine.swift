@@ -45,6 +45,31 @@ private struct PatchPayload: Codable {
     let deletes: [[String]]   // [code, word]
 }
 
+/// Local record of one addon pack merged into a base DB: the addon
+/// rows themselves plus the base rows they displaced ("shadow").
+/// Keeping both is what makes updates truly incremental:
+/// - an addon update downloads only the patch between addon
+///   versions; deleting an addon row restores its shadow base row
+///   instead of deleting the word outright;
+/// - a base patch only has to restore addon rows it touched and
+///   refresh their shadows, the addon stays 已最新;
+/// - a full base re-download re-merges these saved rows locally,
+///   without downloading the addon package again.
+/// Saved as dicts/<addonID>.addon.json, written only after the DB
+/// swap that it describes has succeeded. Installs from before this
+/// existed have no state file: their next addon update falls back
+/// to one full addon download, which then creates the state.
+private struct AddonState: Codable {
+    var addonID: String
+    /// Addon version `rows` represents.
+    var version: String
+    /// Base dictionary the rows/shadows were merged into.
+    var baseID: String
+    var baseVersion: String
+    var rows: [[String]]    // [code, word, score] addon overlay
+    var shadow: [[String]]  // [code, word, score] displaced base rows
+}
+
 private struct DictionaryCatalog: Codable {
     let dictionaries: [CloudDictionary]
 }
@@ -143,8 +168,19 @@ final class Engine {
     /// changed nothing. Remembering code -> picked text and
     /// injecting it for that code is what makes it stick.
     private var userPhrases: [String: [String: Int]] = [:]
+    /// Last pick time per learned phrase (code -> text -> epoch),
+    /// kept in its own file so user_phrases.json keeps its original
+    /// [String: [String: Int]] shape: installs from before this
+    /// existed simply have no times file, their phrases decode
+    /// exactly as before and rank as oldest (time 0) at the
+    /// middle decay factor, so a new pick outranks an equal-count
+    /// legacy phrase but not a well-established one. Without times,
+    /// one accidental pick pinned its text first forever and ties
+    /// broke by dictionary iteration order.
+    private var userPhraseTimes: [String: [String: Double]] = [:]
     private let userCountsURL: URL
     private let userPhrasesURL: URL
+    private let userPhraseTimesURL: URL
     private let dictsURL: URL
 
     static let catalogURL = URL(string: "https://jtcdm.xyz/shuangpin/manifest.json")!
@@ -159,6 +195,8 @@ final class Engine {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         userCountsURL = docs.appendingPathComponent("user_counts.json")
         userPhrasesURL = docs.appendingPathComponent("user_phrases.json")
+        userPhraseTimesURL = docs.appendingPathComponent(
+            "user_phrase_times.json")
         dictsURL = docs.appendingPathComponent("dicts", isDirectory: true)
         if let data = try? Data(contentsOf: userCountsURL),
            let decoded = try? JSONDecoder().decode([String: Int].self, from: data) {
@@ -168,6 +206,11 @@ final class Engine {
            let decoded = try? JSONDecoder()
                .decode([String: [String: Int]].self, from: data) {
             userPhrases = decoded
+        }
+        if let data = try? Data(contentsOf: userPhraseTimesURL),
+           let decoded = try? JSONDecoder()
+               .decode([String: [String: Double]].self, from: data) {
+            userPhraseTimes = decoded
         }
         // Cached in memory: userBoost runs per candidate row per
         // keystroke, reading UserDefaults there was a typing lag source.
@@ -213,6 +256,205 @@ final class Engine {
         return importedVersion(id: dictionary.id)
     }
 
+    // MARK: - Addon overlay state
+
+    private func addonStateURL(id: String) -> URL {
+        dictsURL.appendingPathComponent("\(id).addon.json")
+    }
+
+    private func loadAddonState(id: String) -> AddonState? {
+        guard let data = try? Data(contentsOf: addonStateURL(id: id)),
+              let state = try? JSONDecoder().decode(AddonState.self, from: data),
+              state.addonID == id,
+              Self.rowDict(state.rows) != nil,
+              Self.rowDict(state.shadow) != nil
+        else { return nil }
+        return state
+    }
+
+    private func allAddonStates() -> [AddonState] {
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: dictsURL, includingPropertiesForKeys: nil)) ?? []
+        return files
+            .filter { $0.lastPathComponent.hasSuffix(".addon.json") }
+            .compactMap {
+                loadAddonState(id: String(
+                    $0.lastPathComponent.dropLast(".addon.json".count)))
+            }
+    }
+
+    /// Best-effort write, but a failed one is detectable: the state
+    /// then disagrees with dict_versions (see
+    /// addonStateIsConsistent) and the next addon update treats it
+    /// as untrusted and rebuilds it from one full addon download
+    /// instead of silently trusting its shadows.
+    private func saveAddonState(_ state: AddonState) {
+        guard let data = try? JSONEncoder().encode(state) else { return }
+        try? FileManager.default.createDirectory(
+            at: dictsURL, withIntermediateDirectories: true)
+        try? data.write(to: addonStateURL(id: state.addonID),
+                        options: .atomic)
+    }
+
+    private static func rowKey(_ code: String, _ word: String) -> String {
+        code + "\u{1}" + word
+    }
+
+    /// [code, word, score] rows keyed by code+word; nil if any row
+    /// is malformed, so a bad payload fails instead of half-applying.
+    private static func rowDict(_ rows: [[String]]) -> [String: [String]]? {
+        var dict: [String: [String]] = [:]
+        for row in rows {
+            guard row.count == 3, Int32(row[2]) != nil else { return nil }
+            dict[rowKey(row[0], row[1])] = row
+        }
+        return dict
+    }
+
+    /// Current rows for `keys` in a DB file (missing key = no row).
+    /// Used to capture shadow base rows before an overlay lands.
+    private static func rows(in dbURL: URL,
+                             keys: [String]) -> [String: [String]]? {
+        var handle: OpaquePointer?
+        guard sqlite3_open_v2(dbURL.path, &handle,
+                              SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
+              let handle else { return nil }
+        defer { sqlite3_close(handle) }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(handle,
+              "SELECT score FROM entries WHERE code=? AND word=?",
+              -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        var found: [String: [String]] = [:]
+        for key in keys {
+            let parts = key.split(separator: "\u{1}", maxSplits: 1)
+            guard parts.count == 2 else { return nil }
+            sqlite3_reset(stmt)
+            sqlite3_bind_text(stmt, 1, String(parts[0]), -1, transient)
+            sqlite3_bind_text(stmt, 2, String(parts[1]), -1, transient)
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                found[key] = [String(parts[0]), String(parts[1]),
+                              String(sqlite3_column_int(stmt, 0))]
+            }
+        }
+        return found
+    }
+
+    /// A state is only trusted when it agrees with dict_versions:
+    /// the recorded addon version is the state's version and the
+    /// "@base" marker names exactly the base the state says its
+    /// rows/shadows were merged into. Anything else means a state
+    /// write was lost (extension killed between the DB swap that
+    /// recorded the versions and the state save, or the save
+    /// failed), so the shadows may not describe the DB on disk.
+    /// Untrusted states are never used for shadow capture or
+    /// restore decisions; the addon is rebuilt from a full
+    /// download instead (see downloadFullAddon).
+    private func addonStateIsConsistent(
+        _ state: AddonState, versions: [String: String]
+    ) -> Bool {
+        versions[state.addonID] == state.version
+            && versions[state.addonID + "@base"]
+                == state.baseID + "|" + state.baseVersion
+    }
+
+    private enum OverlayPresence { case present, absent, partial }
+
+    /// Whether a DB file actually contains a state's overlay rows,
+    /// verified row by row instead of inferred from the marker.
+    /// The marker alone cannot tell: switching base A -> B -> A
+    /// leaves the overlay in A's file while the marker names B,
+    /// and a lost state save leaves the overlay in the DB while
+    /// the marker has already moved. Assuming "marker mismatch
+    /// means pure base" in those cases recaptures shadows from
+    /// overlay rows, after which addon deletes restore the adult
+    /// score and dropped words never leave. `.partial` (some rows
+    /// present, some not) is an inconsistent DB: callers must not
+    /// merge on top of it, they fall back to a full addon
+    /// download that cleans the old rows out first. Nil = the DB
+    /// could not be read.
+    private func overlayPresence(of state: AddonState,
+                                 in dbURL: URL) -> OverlayPresence? {
+        guard let rows = Self.rowDict(state.rows) else { return nil }
+        if rows.isEmpty { return .present }
+        guard let found = Self.rows(in: dbURL, keys: Array(rows.keys))
+        else { return nil }
+        let matches = rows.filter { found[$0.key] == $0.value }.count
+        if matches == rows.count { return .present }
+        return matches == 0 ? .absent : .partial
+    }
+
+    /// Patch chain from `local` to the catalog version, or nil when
+    /// no chain reaches it (caller then falls back to full download).
+    private func patchChain(for dictionary: CloudDictionary,
+                            from local: String) -> [DictionaryPatch]? {
+        guard local != dictionary.version,
+              let patches = dictionary.patches, !patches.isEmpty
+        else { return nil }
+        var chain: [DictionaryPatch] = []
+        var cursor = local
+        var visited: Set<String> = [cursor]
+        while cursor != dictionary.version, chain.count < 32,
+              let next = patches.first(where: { $0.from == cursor }),
+              !visited.contains(next.to) {
+            chain.append(next)
+            cursor = next.to
+            visited.insert(cursor)
+        }
+        return cursor == dictionary.version && !chain.isEmpty ? chain : nil
+    }
+
+    /// Operations that merge `newRows` as the overlay of `state`
+    /// into a DB copy, plus the resulting state. `overlayPresent`
+    /// says whether the DB copy already contains the state's old
+    /// rows (same base) or is a pure base DB (base just replaced):
+    /// shadows are kept in the first case and recaptured from the
+    /// DB copy in the second. Overlay rows removed by the new pack
+    /// restore their shadow base row instead of vanishing.
+    private func overlayMerge(state: AddonState,
+                              newRows: [String: [String]],
+                              version: String,
+                              overlayPresent: Bool,
+                              dbURL: URL)
+        -> (payload: PatchPayload, state: AddonState)? {
+        let oldRows = Self.rowDict(state.rows) ?? [:]
+        let oldShadow = Self.rowDict(state.shadow) ?? [:]
+        // Base rows under keys the overlay does not already cover.
+        let uncovered = newRows.keys.filter { oldRows[$0] == nil || !overlayPresent }
+        guard let baseRows = Self.rows(in: dbURL, keys: Array(uncovered))
+        else { return nil }
+        var shadow: [String: [String]] = [:]
+        for key in newRows.keys {
+            if overlayPresent, oldRows[key] != nil {
+                if let row = oldShadow[key] { shadow[key] = row }
+            } else if let row = baseRows[key] {
+                shadow[key] = row
+            }
+        }
+        var upserts: [[String]] = []
+        var deletes: [[String]] = []
+        for (key, row) in newRows
+        where !overlayPresent || oldRows[key] != row {
+            upserts.append(row)
+        }
+        if overlayPresent {
+            for key in oldRows.keys where newRows[key] == nil {
+                if let row = oldShadow[key] {
+                    upserts.append(row)  // restore displaced base row
+                } else {
+                    deletes.append([oldRows[key]![0], oldRows[key]![1]])
+                }
+            }
+        }
+        var newState = state
+        newState.version = version
+        newState.rows = newRows.values.sorted { $0[0] + $0[1] < $1[0] + $1[1] }
+        newState.shadow = shadow.values.sorted { $0[0] + $0[1] < $1[0] + $1[1] }
+        return (PatchPayload(from: state.version, to: version,
+                             upserts: upserts, deletes: deletes), newState)
+    }
+
     @discardableResult
     private func openDictionary(id: String) -> Bool {
         for stmt in stmtCache.values { sqlite3_finalize(stmt) }
@@ -220,6 +462,7 @@ final class Engine {
         candidateCache.removeAll()
         queryCache.removeAll()
         fuzzyCache.removeAll()
+        fuzzyVariantCache.removeAll()
         pairWordCache.removeAll()
         shortPrefixCache.removeAll()
         assocCache.removeAll()
@@ -334,25 +577,41 @@ final class Engine {
         }
         // Same version but the file is corrupt: fall through to a full
         // re-download (patch chain only from a valid local DB).
-        // Incremental path: chain patches from the local version.
+        // Incremental path: chain patches from the local version, so
+        // an update downloads only the changed rows.
         if let local = importedVersion(id: dictionary.id),
            Self.isValidDictionary(at: dictionaryURL(id: dictionary.id)),
-           let patches = dictionary.patches, !patches.isEmpty {
-            var chain: [DictionaryPatch] = []
-            var cursor = local
-            var visited: Set<String> = [cursor]
-            while cursor != dictionary.version, chain.count < 32,
-                  let next = patches.first(where: { $0.from == cursor }),
-                  !visited.contains(next.to) {
-                chain.append(next)
-                cursor = next.to
-                visited.insert(cursor)
+           let chain = patchChain(for: dictionary, from: local) {
+            applyPatches(chain, dictionary: dictionary,
+                         localVersion: local) { [weak self] result in
+                // A patch that fails verification (bad sha/payload)
+                // must not wedge updates forever: fall back to the
+                // full package once. Network errors just report, a
+                // full download would fail the same way.
+                if case .failure(let error) = result,
+                   let engineError = error as? EngineError,
+                   engineError == .badDictionary
+                       || engineError == .badCatalog {
+                    self?.downloadFullDictionary(dictionary,
+                                                 completion: completion)
+                } else {
+                    completion(result)
+                }
             }
-            if cursor == dictionary.version, !chain.isEmpty {
-                applyPatches(chain, dictionary: dictionary, completion: completion)
-                return
-            }
+            return
         }
+        downloadFullDictionary(dictionary, completion: completion)
+    }
+
+    /// Full base package: first install, corrupt local file, or no
+    /// patch chain from the local version. Saved addon overlays
+    /// belonging to this base are re-merged into the staging DB
+    /// locally, so replacing the base never re-downloads an addon
+    /// package; an overlay that fails to re-merge is skipped and
+    /// left pending instead of blocking the base update.
+    private func downloadFullDictionary(
+        _ dictionary: CloudDictionary,
+        completion: @escaping (Result<Void, Error>) -> Void) {
         guard let url = URL(string: dictionary.url) else {
             completion(.failure(EngineError.badCatalog))
             return
@@ -383,24 +642,89 @@ final class Engine {
                     at: self.dictsURL, withIntermediateDirectories: true)
                 try? FileManager.default.removeItem(at: stagingURL)
                 try FileManager.default.copyItem(at: tempURL, to: stagingURL)
-                // Build indexes here on the background thread so the
-                // main-thread open finds them and returns immediately.
-                Self.ensureWordIndex(atPath: stagingURL.path)
             } catch {
                 finish(.failure(error))
                 return
             }
+            // Re-merge saved addon overlays into the fresh base and
+            // recapture their shadows against it. Only overlays
+            // that belong to this base dictionary: an addon merged
+            // into a different base stays pending for that base
+            // (importAddon merges it locally if this base becomes
+            // active), it is not silently carried across. One
+            // addon failing to re-merge must not block the base
+            // update itself: skip it, leave it pending, and let a
+            // later check-updates retry it on its own instead of
+            // failing the whole base download forever on the same
+            // state.
+            let versions = UserDefaults.standard
+                .dictionary(forKey: "dict_versions") as? [String: String] ?? [:]
+            var recordVersions = [dictionary.id: dictionary.version]
+            var newStates: [AddonState] = []
+            for state in self.allAddonStates() {
+                // If the marker would claim this addon is merged
+                // into the new base but we do not merge it below,
+                // invalidate the marker so it shows pending
+                // instead of a false 已最新 over a DB without the
+                // overlay rows.
+                func invalidateMarkerIfClaimingNewBase() {
+                    if versions[state.addonID + "@base"]
+                        == dictionary.id + "|" + dictionary.version {
+                        recordVersions[state.addonID + "@base"] = ""
+                    }
+                }
+                guard state.baseID == dictionary.id else {
+                    invalidateMarkerIfClaimingNewBase()
+                    continue
+                }
+                guard self.addonStateIsConsistent(state,
+                                                  versions: versions),
+                      let rows = Self.rowDict(state.rows),
+                      let merged = self.overlayMerge(
+                          state: state, newRows: rows,
+                          version: state.version,
+                          overlayPresent: false, dbURL: stagingURL),
+                      Self.apply(merged.payload, to: stagingURL)
+                else {
+                    invalidateMarkerIfClaimingNewBase()
+                    continue
+                }
+                var newState = merged.state
+                newState.baseID = dictionary.id
+                newState.baseVersion = dictionary.version
+                newStates.append(newState)
+                recordVersions[state.addonID] = state.version
+                recordVersions[state.addonID + "@base"] =
+                    dictionary.id + "|" + dictionary.version
+            }
+            guard Self.isValidDictionary(at: stagingURL) else {
+                finish(.failure(EngineError.badDictionary))
+                return
+            }
+            // Build indexes here on the background thread so the
+            // main-thread open finds them and returns immediately.
+            Self.ensureWordIndex(atPath: stagingURL.path)
             self.swapInDictionary(
                 stagingURL: stagingURL, id: dictionary.id,
-                recordVersions: [dictionary.id: dictionary.version],
+                recordVersions: recordVersions,
+                onSuccess: { [weak self] in
+                    newStates.forEach { self?.saveAddonState($0) }
+                },
                 completion: completion)
         }.resume()
     }
 
-
-    /// Merge an addon patch package into the active base dictionary:
-    /// download, verify sha256, apply upserts/deletes to a copy of the
-    /// base DB, swap it in only after validation, then reopen.
+    /// Addon update, cheapest first:
+    /// 1. already merged at this version into the current base: done;
+    /// 2. saved overlay at this version but the base changed:
+    ///    re-merge locally, no download;
+    /// 3. patch chain from the merged version: download only the
+    ///    changed addon rows (plus local re-merge first if the base
+    ///    also changed);
+    /// 4. otherwise (first merge, legacy install without overlay
+    ///    state, no patch chain, or a state inconsistent with
+    ///    dict_versions) download the full addon package, which
+    ///    also rebuilds the overlay state.
     private func importAddon(_ dictionary: CloudDictionary,
                              completion: @escaping (Result<Void, Error>) -> Void) {
         let finish: (Result<Void, Error>) -> Void = { result in
@@ -415,6 +739,232 @@ final class Engine {
                 atPath: dictionaryURL(id: baseID).path) else {
             finish(.failure(EngineError.noBaseDictionary))
             return
+        }
+        let versions = UserDefaults.standard
+            .dictionary(forKey: "dict_versions") as? [String: String] ?? [:]
+        let baseVersion = versions[baseID] ?? ""
+        let recorded = versions[dictionary.id]
+        // Local paths require a state that agrees with
+        // dict_versions. An inconsistent state (lost save, killed
+        // extension) is untrusted: fall through to the full
+        // download, which cleans the old overlay rows out and
+        // rebuilds the state instead of merging on top of
+        // shadows that may not describe this DB.
+        if let state = loadAddonState(id: dictionary.id),
+           addonStateIsConsistent(state, versions: versions) {
+            // Whether the overlay rows are already in this base
+            // DB is verified against the DB itself inside
+            // mergeAddonLocally, never inferred from the marker:
+            // marker mismatch does not mean pure base (switching
+            // bases back, lost state save). A partial overlay is
+            // inconsistent and falls back to the full download.
+            func localOrFull(chain: [DictionaryPatch]) {
+                mergeAddonLocally(
+                    state: state, dictionary: dictionary,
+                    baseID: baseID, baseVersion: baseVersion,
+                    chain: chain
+                ) { [weak self] result in
+                    if case .failure(let error) = result,
+                       let engineError = error as? EngineError,
+                       engineError == .badDictionary
+                           || engineError == .badCatalog {
+                        self?.downloadFullAddon(
+                            dictionary, baseID: baseID,
+                            baseVersion: baseVersion,
+                            completion: completion)
+                    } else {
+                        completion(result)
+                    }
+                }
+            }
+            if recorded == dictionary.version {
+                // Base changed under a current overlay: local merge.
+                localOrFull(chain: [])
+                return
+            }
+            if let recorded,
+               let chain = patchChain(for: dictionary, from: recorded) {
+                localOrFull(chain: chain)
+                return
+            }
+        }
+        downloadFullAddon(dictionary, baseID: baseID,
+                          baseVersion: baseVersion, completion: completion)
+    }
+
+    /// Apply a saved overlay (and optionally an addon patch chain)
+    /// to a copy of the base DB. Downloads only the patch files.
+    private func mergeAddonLocally(
+        state: AddonState, dictionary: CloudDictionary,
+        baseID: String, baseVersion: String,
+        chain: [DictionaryPatch],
+        completion: @escaping (Result<Void, Error>) -> Void) {
+        let finish: (Result<Void, Error>) -> Void = { result in
+            DispatchQueue.main.async { completion(result) }
+        }
+        // Copying the DB and re-merging ~14k overlay rows must not
+        // run on the caller's (main) thread.
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+        let workURL = self.dictsURL.appendingPathComponent("\(baseID).merging.db")
+        do {
+            try FileManager.default.createDirectory(
+                at: self.dictsURL, withIntermediateDirectories: true)
+            try? FileManager.default.removeItem(at: workURL)
+            try FileManager.default.copyItem(
+                at: self.dictionaryURL(id: baseID), to: workURL)
+        } catch {
+            finish(.failure(error))
+            return
+        }
+        var current = state
+        // Decide from the DB copy itself, using the state's
+        // baseID/baseVersion only as part of the consistency
+        // check the caller already did: the marker naming another
+        // base does not make this DB pure (its file may still
+        // carry the overlay from before a base switch).
+        switch self.overlayPresence(of: state, in: workURL) {
+        case .present:
+            // Rows already merged. Shadows may have been captured
+            // against another base version; they are kept as the
+            // best available approximation (a later addon delete
+            // restores that base row) instead of recapturing them
+            // from the overlay rows now in the DB, which would
+            // make deletes restore the addon score forever.
+            break
+        case .absent:
+            guard let rows = Self.rowDict(state.rows),
+                  let merged = self.overlayMerge(
+                      state: state, newRows: rows, version: state.version,
+                      overlayPresent: false, dbURL: workURL),
+                  Self.apply(merged.payload, to: workURL)
+            else {
+                try? FileManager.default.removeItem(at: workURL)
+                finish(.failure(EngineError.badDictionary))
+                return
+            }
+            current = merged.state
+        case .partial, nil:
+            // Inconsistent DB: do not merge on top of it. The
+            // caller falls back to a full addon download, which
+            // cleans the old overlay rows out first.
+            try? FileManager.default.removeItem(at: workURL)
+            finish(.failure(EngineError.badDictionary))
+            return
+        }
+        func step(_ index: Int) {
+            if index == chain.count {
+                guard Self.isValidDictionary(at: workURL) else {
+                    try? FileManager.default.removeItem(at: workURL)
+                    finish(.failure(EngineError.badDictionary))
+                    return
+                }
+                var newState = current
+                newState.baseID = baseID
+                newState.baseVersion = baseVersion
+                self.swapInDictionary(
+                    stagingURL: workURL, id: baseID,
+                    recordVersions: [
+                        dictionary.id: dictionary.version,
+                        dictionary.id + "@base":
+                            baseID + "|" + baseVersion],
+                    onSuccess: { [weak self] in
+                        self?.saveAddonState(newState)
+                    },
+                    completion: completion)
+                return
+            }
+            let patch = chain[index]
+            guard let url = URL(string: patch.url) else {
+                try? FileManager.default.removeItem(at: workURL)
+                finish(.failure(EngineError.badCatalog))
+                return
+            }
+            var request = URLRequest(url: url)
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.timeoutInterval = 60
+            URLSession.shared.dataTask(with: request) { [weak self] data, _, error in
+                guard let self else { return }
+                if let error {
+                    try? FileManager.default.removeItem(at: workURL)
+                    finish(.failure(error))
+                    return
+                }
+                guard let data,
+                      Self.sha256(of: data) == patch.sha256.lowercased(),
+                      let payload = try? JSONDecoder()
+                          .decode(PatchPayload.self, from: data),
+                      payload.from == patch.from, payload.to == patch.to,
+                      payload.from == current.version,
+                      let next = self.applyAddonPatch(
+                          payload, state: current, dbURL: workURL)
+                else {
+                    try? FileManager.default.removeItem(at: workURL)
+                    finish(.failure(EngineError.badDictionary))
+                    return
+                }
+                current = next
+                step(index + 1)
+            }.resume()
+        }
+        step(0)
+        }
+    }
+
+    /// One addon patch against a DB copy that already contains the
+    /// overlay: upserts replace overlay rows (capturing the shadow
+    /// base row for keys the overlay did not cover), deletes remove
+    /// the overlay row and restore its shadow. A delete for a key
+    /// the overlay does not hold is ignored, so it can never remove
+    /// a plain base row. Returns the updated overlay state.
+    private func applyAddonPatch(_ payload: PatchPayload,
+                                 state: AddonState,
+                                 dbURL: URL) -> AddonState? {
+        guard let upsertRows = Self.rowDict(payload.upserts),
+              payload.deletes.allSatisfy({ $0.count == 2 })
+        else { return nil }
+        var rows = Self.rowDict(state.rows) ?? [:]
+        var shadow = Self.rowDict(state.shadow) ?? [:]
+        let uncovered = upsertRows.keys.filter { rows[$0] == nil }
+        guard let baseRows = Self.rows(in: dbURL, keys: Array(uncovered))
+        else { return nil }
+        var upserts: [[String]] = []
+        var deletes: [[String]] = []
+        for row in payload.deletes {
+            let key = Self.rowKey(row[0], row[1])
+            guard rows[key] != nil else { continue }
+            rows.removeValue(forKey: key)
+            if let shadowRow = shadow.removeValue(forKey: key) {
+                upserts.append(shadowRow)
+            } else {
+                deletes.append(row)
+            }
+        }
+        for (key, row) in upsertRows {
+            if rows[key] == nil, let baseRow = baseRows[key] {
+                shadow[key] = baseRow
+            }
+            rows[key] = row
+            upserts.append(row)
+        }
+        let ops = PatchPayload(from: payload.from, to: payload.to,
+                               upserts: upserts, deletes: deletes)
+        guard Self.apply(ops, to: dbURL) else { return nil }
+        var newState = state
+        newState.version = payload.to
+        newState.rows = rows.values.sorted { $0[0] + $0[1] < $1[0] + $1[1] }
+        newState.shadow = shadow.values.sorted { $0[0] + $0[1] < $1[0] + $1[1] }
+        return newState
+    }
+
+    /// Full addon package: first merge, legacy install without
+    /// overlay state, or no patch chain. Rows the previous overlay
+    /// held but the new package dropped restore their shadow.
+    private func downloadFullAddon(
+        _ dictionary: CloudDictionary, baseID: String,
+        baseVersion: String,
+        completion: @escaping (Result<Void, Error>) -> Void) {
+        let finish: (Result<Void, Error>) -> Void = { result in
+            DispatchQueue.main.async { completion(result) }
         }
         guard let url = URL(string: dictionary.url) else {
             finish(.failure(EngineError.badCatalog))
@@ -433,47 +983,122 @@ final class Engine {
                   Self.sha256(of: data) == dictionary.sha256.lowercased(),
                   let payload = try? JSONDecoder()
                       .decode(PatchPayload.self, from: data),
-                  payload.to == dictionary.version
+                  payload.to == dictionary.version,
+                  var newRows = Self.rowDict(payload.upserts),
+                  payload.deletes.allSatisfy({ $0.count == 2 })
             else {
                 finish(.failure(EngineError.badDictionary))
                 return
+            }
+            for row in payload.deletes {
+                newRows.removeValue(forKey: Self.rowKey(row[0], row[1]))
             }
             let workURL = self.dictsURL
                 .appendingPathComponent("\(baseID).merging.db")
             do {
                 try FileManager.default.createDirectory(
                     at: self.dictsURL, withIntermediateDirectories: true)
-                if FileManager.default.fileExists(atPath: workURL.path) {
-                    try FileManager.default.removeItem(at: workURL)
-                }
+                try? FileManager.default.removeItem(at: workURL)
                 try FileManager.default.copyItem(
                     at: self.dictionaryURL(id: baseID), to: workURL)
             } catch {
                 finish(.failure(error))
                 return
             }
-            guard Self.apply(payload, to: workURL),
-                  Self.isValidDictionary(at: workURL) else {
+            // Previous overlay counts only when the state agrees
+            // with dict_versions AND its rows are verified present
+            // in this DB copy; then shadows are kept and rows the
+            // new pack dropped restore them. A consistent state
+            // whose rows are absent (merged into another base)
+            // recaptures shadows from the pure DB copy. Anything
+            // else -- state disagreeing with dict_versions (lost
+            // save) or a partial overlay -- is untrusted: clean
+            // the old overlay rows out of the copy first (delete
+            // them, restore their shadows) so no ghost rows
+            // survive and shadows for the new pack are captured
+            // from base rows, not from leftover overlay scores.
+            // One residual approximation: if the DB overlay is
+            // newer than the untrusted state (state save lost
+            // after an addon update), keys only the newer pack
+            // holds are not in the old state to clean, so their
+            // recaptured shadow can be the overlay score. The
+            // rows themselves are correct; only a later delete of
+            // such a word restores that score instead of the base
+            // row, until the next base replacement recaptures it.
+            // Legacy installs have no state but may already carry
+            // overlay rows in the DB: their captured shadows can
+            // be the old overlay score rather than the base row,
+            // so a later addon delete restores that score instead
+            // of the base row. One-time approximation; the word
+            // stays findable either way.
+            let versions = UserDefaults.standard
+                .dictionary(forKey: "dict_versions") as? [String: String] ?? [:]
+            let previous = self.loadAddonState(id: dictionary.id)
+            var overlayPresent = false
+            var baseState = AddonState(
+                addonID: dictionary.id, version: "",
+                baseID: baseID, baseVersion: baseVersion,
+                rows: [], shadow: [])
+            if let previous {
+                let presence = self.addonStateIsConsistent(
+                        previous, versions: versions)
+                    ? self.overlayPresence(of: previous, in: workURL)
+                    : nil
+                switch presence {
+                case .present:
+                    overlayPresent = true
+                    baseState = previous
+                case .absent:
+                    baseState = previous
+                case .partial, nil:
+                    let clean = PatchPayload(
+                        from: previous.version, to: dictionary.version,
+                        upserts: previous.shadow,
+                        deletes: previous.rows.map { [$0[0], $0[1]] })
+                    guard Self.apply(clean, to: workURL) else {
+                        try? FileManager.default.removeItem(at: workURL)
+                        finish(.failure(EngineError.badDictionary))
+                        return
+                    }
+                }
+            }
+            guard let merged = self.overlayMerge(
+                      state: baseState, newRows: newRows,
+                      version: dictionary.version,
+                      overlayPresent: overlayPresent, dbURL: workURL),
+                  Self.apply(merged.payload, to: workURL),
+                  Self.isValidDictionary(at: workURL)
+            else {
                 try? FileManager.default.removeItem(at: workURL)
                 finish(.failure(EngineError.badDictionary))
                 return
             }
-            let baseVersion = UserDefaults.standard
-                .dictionary(forKey: "dict_versions")
-                .flatMap { ($0 as? [String: String])?[baseID] } ?? ""
+            var newState = merged.state
+            newState.baseID = baseID
+            newState.baseVersion = baseVersion
             self.swapInDictionary(
                 stagingURL: workURL, id: baseID,
                 recordVersions: [
                     dictionary.id: dictionary.version,
                     dictionary.id + "@base": baseID + "|" + baseVersion],
+                onSuccess: { [weak self] in
+                    self?.saveAddonState(newState)
+                },
                 completion: completion)
         }.resume()
     }
 
-    /// Download each patch in order and apply it to a copy of the local
-    /// DB; only swap the copy in after the whole chain verifies.
+    /// Download each base patch in order and apply it to a copy of
+    /// the local DB; only swap the copy in after the whole chain
+    /// verifies. Addon overlays merged into the old base stay
+    /// merged: only overlay rows a patch touched are restored (the
+    /// overlay wins over the base row, as a full re-merge would),
+    /// their shadows follow the patch, and the addon marker moves
+    /// to the new base version so the addon stays 已最新 instead of
+    /// re-downloading its whole package.
     private func applyPatches(_ chain: [DictionaryPatch],
                               dictionary: CloudDictionary,
+                              localVersion: String,
                               completion: @escaping (Result<Void, Error>) -> Void) {
         let finish: (Result<Void, Error>) -> Void = { result in
             DispatchQueue.main.async { completion(result) }
@@ -482,30 +1107,77 @@ final class Engine {
         do {
             try FileManager.default.createDirectory(
                 at: dictsURL, withIntermediateDirectories: true)
-            if FileManager.default.fileExists(atPath: workURL.path) {
-                try FileManager.default.removeItem(at: workURL)
-            }
+            try? FileManager.default.removeItem(at: workURL)
             try FileManager.default.copyItem(
                 at: dictionaryURL(id: dictionary.id), to: workURL)
         } catch {
             finish(.failure(error))
             return
         }
+        let versions = UserDefaults.standard
+            .dictionary(forKey: "dict_versions") as? [String: String] ?? [:]
+        let overlays = allAddonStates().filter {
+            $0.baseID == dictionary.id
+                && $0.baseVersion == localVersion
+                && versions[$0.addonID + "@base"]
+                    == dictionary.id + "|" + localVersion
+                && versions[$0.addonID] == $0.version
+        }
+        // Final base row per touched key: score row, or nil = deleted.
+        var touched: [String: [String]?] = [:]
         func step(_ index: Int) {
             if index == chain.count {
+                var recordVersions = [dictionary.id: dictionary.version]
+                var newStates: [AddonState] = []
+                for state in overlays {
+                    let rows = Self.rowDict(state.rows) ?? [:]
+                    var shadow = Self.rowDict(state.shadow) ?? [:]
+                    var restore: [[String]] = []
+                    for (key, baseRow) in touched where rows[key] != nil {
+                        restore.append(rows[key]!)
+                        if let baseRow {
+                            shadow[key] = baseRow
+                        } else {
+                            shadow.removeValue(forKey: key)
+                        }
+                    }
+                    if !restore.isEmpty {
+                        let ops = PatchPayload(
+                            from: localVersion, to: dictionary.version,
+                            upserts: restore, deletes: [])
+                        guard Self.apply(ops, to: workURL) else {
+                            try? FileManager.default.removeItem(at: workURL)
+                            finish(.failure(EngineError.badDictionary))
+                            return
+                        }
+                    }
+                    var newState = state
+                    newState.baseVersion = dictionary.version
+                    newState.shadow = shadow.values
+                        .sorted { $0[0] + $0[1] < $1[0] + $1[1] }
+                    newStates.append(newState)
+                    recordVersions[state.addonID] = state.version
+                    recordVersions[state.addonID + "@base"] =
+                        dictionary.id + "|" + dictionary.version
+                }
                 guard Self.isValidDictionary(at: workURL) else {
+                    try? FileManager.default.removeItem(at: workURL)
                     finish(.failure(EngineError.badDictionary))
                     return
                 }
                 Self.ensureWordIndex(atPath: workURL.path)
                 swapInDictionary(
                     stagingURL: workURL, id: dictionary.id,
-                    recordVersions: [dictionary.id: dictionary.version],
+                    recordVersions: recordVersions,
+                    onSuccess: { [weak self] in
+                        newStates.forEach { self?.saveAddonState($0) }
+                    },
                     completion: completion)
                 return
             }
             let patch = chain[index]
             guard let url = URL(string: patch.url) else {
+                try? FileManager.default.removeItem(at: workURL)
                 finish(.failure(EngineError.badCatalog))
                 return
             }
@@ -514,6 +1186,7 @@ final class Engine {
             request.timeoutInterval = 60
             URLSession.shared.dataTask(with: request) { data, _, error in
                 if let error {
+                    try? FileManager.default.removeItem(at: workURL)
                     finish(.failure(error))
                     return
                 }
@@ -522,10 +1195,19 @@ final class Engine {
                       let payload = try? JSONDecoder()
                           .decode(PatchPayload.self, from: data),
                       payload.from == patch.from, payload.to == patch.to,
+                      Self.rowDict(payload.upserts) != nil,
+                      payload.deletes.allSatisfy({ $0.count == 2 }),
                       Self.apply(payload, to: workURL)
                 else {
+                    try? FileManager.default.removeItem(at: workURL)
                     finish(.failure(EngineError.badDictionary))
                     return
+                }
+                for row in payload.deletes {
+                    touched[Self.rowKey(row[0], row[1])] = .some(nil)
+                }
+                for row in payload.upserts {
+                    touched[Self.rowKey(row[0], row[1])] = .some(row)
                 }
                 step(index + 1)
             }.resume()
@@ -630,6 +1312,7 @@ final class Engine {
     /// recorded. Versions are recorded only after a successful open.
     private func swapInDictionary(stagingURL: URL, id: String,
                                   recordVersions: [String: String],
+                                  onSuccess: (() -> Void)? = nil,
                                   completion: @escaping (Result<Void, Error>) -> Void) {
         DispatchQueue.main.async { [self] in
             let destination = dictionaryURL(id: id)
@@ -639,6 +1322,7 @@ final class Engine {
             candidateCache.removeAll()
             queryCache.removeAll()
             fuzzyCache.removeAll()
+            fuzzyVariantCache.removeAll()
             pairWordCache.removeAll()
             shortPrefixCache.removeAll()
             assocCache.removeAll()
@@ -679,6 +1363,7 @@ final class Engine {
                     .dictionary(forKey: "dict_versions") as? [String: String] ?? [:]
                 for (key, value) in recordVersions { versions[key] = value }
                 UserDefaults.standard.set(versions, forKey: "dict_versions")
+                onSuccess?()
                 completion(.success(()))
             } catch {
                 _ = openDictionary(id: id)
@@ -712,6 +1397,7 @@ final class Engine {
         candidateCache.removeAll()
         queryCache.removeAll()
         fuzzyCache.removeAll()
+        fuzzyVariantCache.removeAll()
         pairWordCache.removeAll()
         assocCache.removeAll()
     }
@@ -926,6 +1612,92 @@ final class Engine {
         return result
     }
 
+    /// Learned phrases for `code`, best first. Ranking is decayed
+    /// count (same 7d / 30d age brackets as userBoost), then most
+    /// recently picked, then text so the order is deterministic.
+    /// One accidental pick (count 1, fresh) is therefore pushed
+    /// back below the intended text by a single correct pick:
+    /// counts tie and recency decides. Legacy phrases with no
+    /// recorded time count as epoch 0 for recency and take the
+    /// middle decay factor (their age is unknown, not infinite),
+    /// keeping their relative count order among themselves.
+    /// Also feeds trackExpiry so a cached candidate list cannot
+    /// outlive the next decay-bracket boundary of a phrase it used.
+    private func rankedPhrases(
+        for code: String
+    ) -> [(text: String, effective: Double, lastPicked: Double)] {
+        guard let phrases = userPhrases[code] else { return [] }
+        let times = userPhraseTimes[code] ?? [:]
+        return phrases.map { text, count in
+            let last = times[text] ?? 0
+            let ageDays = (boostNow - last) / 86400
+            if trackDepth > 0, last > 0 {
+                if ageDays < 7 {
+                    trackExpiry = min(trackExpiry, last + 7 * 86400)
+                } else if ageDays < 30 {
+                    trackExpiry = min(trackExpiry, last + 30 * 86400)
+                }
+            }
+            let factor = last == 0 ? 0.6
+                : (ageDays < 7 ? 1.0 : (ageDays < 30 ? 0.6 : 0.3))
+            return (text: text,
+                    effective: Double(count) * factor,
+                    lastPicked: last)
+        }.sorted {
+            if $0.effective != $1.effective {
+                return $0.effective > $1.effective
+            }
+            if $0.lastPicked != $1.lastPicked {
+                return $0.lastPicked > $1.lastPicked
+            }
+            return $0.text < $1.text
+        }
+    }
+
+    /// Dictionary rows for `code` with the user's learned phrases
+    /// for that exact code merged in. Boosts only re-rank rows a
+    /// query already fetched, so a learned rare character ranked
+    /// below the fetch limit could never resurface in partial or
+    /// beam candidates no matter how often it was picked. The
+    /// phrase table is keyed by code, so merging is a dictionary
+    /// lookup, not another query. At most two phrases merge. The
+    /// merged score is a target net score tied to the phrase's
+    /// decayed count: 2300 + 300 per effective pick, capped at
+    /// 3500. Basis: a common dictionary word sits around 4200
+    /// (记不住 exact is 4218), so even a well-established learned
+    /// phrase stays below common words and cannot push them out
+    /// of the segment's kept slots, while 2300 is well above the
+    /// rare-character tail it has to beat to enter partial's
+    /// top 8; a fresh single pick (effective 1) lands at 2600
+    /// and fades with the same 7d/30d decay as the ranking.
+    /// Callers add userBoost on top of every row, and the pick
+    /// that taught the phrase also fed userCounts via learn(),
+    /// so the boost is subtracted back out here: the phrase is
+    /// counted once, at the target, not target + boost. A phrase
+    /// already in the rows keeps the higher raw score, so a
+    /// dictionary row's own score plus its boost is unchanged.
+    private func rowsWithLearnedPhrases(
+        _ rows: [(String, Int)], code: String
+    ) -> [(String, Int)] {
+        // The result now depends on this segment code's phrases,
+        // not just the whole buffer's: record it so learnPhrase
+        // for the segment drops cached lists that merged it in.
+        trackCodes.insert(code.hashValue)
+        let learned = rankedPhrases(for: code).prefix(2)
+        guard !learned.isEmpty else { return rows }
+        var merged = rows
+        for phrase in learned {
+            let target = 2300 + Int(min(phrase.effective, 4) * 300)
+            let score = target - userBoost(phrase.text)
+            if let index = merged.firstIndex(where: { $0.0 == phrase.text }) {
+                merged[index].1 = max(merged[index].1, score)
+            } else {
+                merged.append((phrase.text, score))
+            }
+        }
+        return merged
+    }
+
     private func computeCandidates(for buffer: String) -> [Candidate] {
         guard !buffer.isEmpty else { return [] }
         var result: [Candidate] = []
@@ -946,16 +1718,18 @@ final class Engine {
         // picked sentence that is not a dictionary entry it is the
         // only path by which the pick can ever resurface.
         trackCodes.insert(buffer.hashValue)
-        if let phrases = userPhrases[buffer] {
-            for (text, count) in phrases
-                .sorted(by: { $0.value > $1.value }).prefix(3) {
-                add(text, buffer.count, 100_000 + count)
-            }
+        for phrase in rankedPhrases(for: buffer).prefix(3) {
+            add(phrase.text, buffer.count,
+                100_000 + Int(phrase.effective * 100))
         }
 
         let syllables = buffer.count / 2
         if buffer.count % 2 == 0 {
-            let exactRows = Array(boosted(exact(buffer, limit: 60)).prefix(30))
+            // Fetch wider than the 30 kept: the personal boost can
+            // only re-rank fetched rows, so a learned word ranked
+            // below the fetch limit by raw score never resurfaces.
+            // 90 rows sorted per keystroke is noise next to beam.
+            let exactRows = Array(boosted(exact(buffer, limit: 90)).prefix(30))
             // Adjacent-key typo correction (nihj / nihl -> 你好). Fuzzy
             // rows get NO personal-frequency boost and are capped below
             // the best exact match: a frequently picked 和 (he) must
@@ -1001,7 +1775,14 @@ final class Engine {
             if syllables >= 2 {
                 for length in stride(from: min(4, syllables - 1), through: 1, by: -1) {
                     let code = String(buffer.prefix(length * 2))
-                    for row in boosted(exact(code, limit: 16)).prefix(8) {
+                    // Fetch 40, keep 8 after boosting, and merge
+                    // phrases learned for this segment code: a
+                    // rare character picked from the expanded
+                    // panel ranks below any sane fetch limit by
+                    // raw score, so widening alone cannot save it.
+                    let rows = rowsWithLearnedPhrases(
+                        exact(code, limit: 40), code: code)
+                    for row in boosted(rows).prefix(8) {
                         add(row.0, length * 2, row.1)
                     }
                 }
@@ -1155,11 +1936,47 @@ final class Engine {
         return result
     }
 
+    /// Rows for one fuzzy variant code. Must NOT go through
+    /// queryCache (via exact): a long buffer generates hundreds
+    /// of variant codes, most with no dictionary entry, and
+    /// caching those misses in the shared 800-entry cache evicted
+    /// the exact-code rows beam and partial candidates need --
+    /// the same flooding pairWordCache was split out for. Only
+    /// non-empty results are kept here; empty variants are one
+    /// indexed lookup to re-ask, and whole-buffer results are
+    /// already memoized in fuzzyCache.
+    private var fuzzyVariantCache =
+        HalfEvictingCache<[(String, Int)]>(limit: 1500)
+
+    private func fuzzyVariantRows(_ code: String) -> [(String, Int)] {
+        if let hit = fuzzyVariantCache[code] { return hit }
+        let rows = query(
+            sql: "SELECT word, score FROM entries WHERE code = ? "
+                + "ORDER BY score DESC LIMIT ?",
+            bind: code, limit: 3)
+        if !rows.isEmpty { fuzzyVariantCache[code] = rows }
+        return rows
+    }
+
     private func fuzzyUncached(_ buffer: String) -> [(String, Int)] {
         let chars = Array(buffer)
         var variants = Set<String>()
-        // Adjacent-key substitution (nihj / nihl for nihk).
-        for index in chars.indices {
+        // Adjacent-key substitution (nihj / nihl for nihk). Short
+        // buffers check every position; past 10 letters the
+        // variant count (and SQL) grows linearly while a
+        // whole-buffer dictionary entry that long gets rare, so
+        // substitutions only cover the last 8 letters -- the part
+        // just typed, where an unnoticed typo is most likely and
+        // correction still has a word to find. Transpositions and
+        // deletions below stay whole-buffer: they cost at most
+        // one variant per position. This also bounds the odd-
+        // length path, which runs fuzzy for the odd buffer on top
+        // of the nested even-prefix computation.
+        let substitutionStart = max(0, chars.count - 8)
+        let substitutionRange = chars.count <= 10
+            ? chars.indices
+            : substitutionStart..<chars.count
+        for index in substitutionRange {
             for neighbour in Self.neighbours[chars[index]] ?? [] {
                 var variant = chars
                 variant[index] = neighbour
@@ -1185,7 +2002,7 @@ final class Engine {
         variants.remove(buffer)
         var best: [String: Int] = [:]
         for variant in variants {
-            for row in exact(variant, limit: 3) {
+            for row in fuzzyVariantRows(variant) {
                 let score = row.1 - 2600
                 if best[row.0] == nil || score > best[row.0]! {
                     best[row.0] = score
@@ -1237,7 +2054,13 @@ final class Engine {
             for length in 1...4 where i + length <= syllables {
                 let code = String(chars[(i * 2)..<((i + length) * 2)])
                 // Boost once per row, not once per beam path per row.
-                rowsByLength[length] = Array(exact(code, limit: 16)
+                // Fetch 40 and merge phrases learned for this
+                // segment code, then keep the same 8 rows per
+                // length: beam path count (the expensive part) is
+                // unchanged, only the per-length sort grows.
+                rowsByLength[length] = Array(
+                    rowsWithLearnedPhrases(exact(code, limit: 40),
+                                           code: code)
                     .map { ($0.0, $0.1 + userBoost($0.0) - 8500) }
                     .sorted { $0.1 > $1.1 }.prefix(8))
             }
@@ -1439,8 +2262,10 @@ final class Engine {
         lastLearned.removeValue(forKey: word)
         for code in Array(userPhrases.keys) {
             userPhrases[code]?.removeValue(forKey: word)
+            userPhraseTimes[code]?.removeValue(forKey: word)
             if userPhrases[code]?.isEmpty == true {
                 userPhrases.removeValue(forKey: code)
+                userPhraseTimes.removeValue(forKey: code)
             }
         }
         bigrams.removeValue(forKey: word)
@@ -1486,8 +2311,10 @@ final class Engine {
         let bigramSnapshot = bigrams
         let countsSnapshot = userCounts
         let phrasesSnapshot = userPhrases
+        let phraseTimesSnapshot = userPhraseTimes
         let countsURL = userCountsURL
         let phrasesURL = userPhrasesURL
+        let phraseTimesURL = userPhraseTimesURL
         Self.persistQueue.async {
             UserDefaults.standard.set(
                 learnedSnapshot, forKey: "user_last_learned")
@@ -1498,6 +2325,10 @@ final class Engine {
             }
             if let data = try? JSONEncoder().encode(phrasesSnapshot) {
                 try? data.write(to: phrasesURL, options: .atomic)
+            }
+            if let data = try? JSONEncoder()
+                .encode(phraseTimesSnapshot) {
+                try? data.write(to: phraseTimesURL, options: .atomic)
             }
         }
     }
@@ -1565,18 +2396,38 @@ final class Engine {
     func learnPhrase(code: String, text: String) {
         guard code.count >= 2, !text.isEmpty, text != code else { return }
         userPhrases[code, default: [:]][text, default: 0] += 1
+        userPhraseTimes[code, default: [:]][text] =
+            Date().timeIntervalSince1970
+        // rankedPhrases reads boostNow; outside a candidate
+        // computation it may be stale, so refresh it before the
+        // pruning sorts below use decayed counts.
+        boostNow = Date().timeIntervalSince1970
         if let row = userPhrases[code], row.count > 10 {
-            userPhrases[code] = Dictionary(uniqueKeysWithValues:
-                row.sorted { $0.value > $1.value }.prefix(10)
-                    .map { ($0.key, $0.value) })
+            let keep = Set(rankedPhrases(for: code)
+                .prefix(10).map { $0.text })
+            userPhrases[code] = row.filter { keep.contains($0.key) }
+            userPhraseTimes[code] = userPhraseTimes[code]?
+                .filter { keep.contains($0.key) }
         }
         if userPhrases.count > 3000 {
-            let keep = userPhrases
-                .sorted { ($0.value.values.max() ?? 0)
-                    > ($1.value.values.max() ?? 0) }
-                .prefix(2500)
-            userPhrases = Dictionary(uniqueKeysWithValues:
-                keep.map { ($0.key, $0.value) })
+            // Keep codes by their best phrase's decayed count and
+            // recency, not raw count alone: a code learned once
+            // yesterday outranks a code picked twice last year, so
+            // a fresh count-1 phrase is not pruned on arrival.
+            let keep = Set(userPhrases.keys
+                .map { code -> (String, Double, Double) in
+                    let best = rankedPhrases(for: code).first
+                    return (code, best?.effective ?? 0,
+                            best?.lastPicked ?? 0)
+                }
+                .sorted {
+                    if $0.1 != $1.1 { return $0.1 > $1.1 }
+                    return $0.2 > $1.2
+                }
+                .prefix(2500).map { $0.0 })
+            userPhrases = userPhrases.filter { keep.contains($0.key) }
+            userPhraseTimes = userPhraseTimes
+                .filter { keep.contains($0.key) }
         }
         // Only results that consulted this code's phrases can change.
         let codeHash = code.hashValue

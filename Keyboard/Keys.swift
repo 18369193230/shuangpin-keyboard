@@ -32,6 +32,12 @@ final class KeyButton: UIControl {
     /// Letter keys fire on touch-down like system keyboards, so fast
     /// rollover typing cannot lose letters waiting for touchesEnded.
     var firesOnTouchDown = false
+    /// Character keys (letters/digits) count a second finger on
+    /// the same key as another press. Function keys must not:
+    /// a second finger on space/Shift/toggle/123/comma is the
+    /// same press, not a double-space period, caps lock, a
+    /// double mode switch or two commas.
+    var repeatsOnExtraTouch = false
     /// Undo a touch-down firing when the gesture turns into an
     /// alternate swipe, long press, or cursor drag instead.
     var onUndoTouchDown: (() -> Void)?
@@ -77,8 +83,9 @@ final class KeyButton: UIControl {
     private var isHighlightedKey = false
     private weak var activeTouch: UITouch?
     /// Additional fingers landing on this same key while the primary
-    /// touch is still down (fast rollover / overlapping hit areas):
-    /// each still counts as a press. Value = fired on touch-down.
+    /// touch is still down (fast rollover / overlapping hit areas).
+    /// Only repeatsOnExtraTouch character keys count each as a
+    /// press. Value = fired on touch-down.
     private var extraTouches: [ObjectIdentifier: Bool] = [:]
     private var optionsView: UIView?
     private var optionLabels: [UILabel] = []
@@ -267,9 +274,12 @@ final class KeyButton: UIControl {
                activeTouch.phase == .began || activeTouch.phase == .moved
                 || activeTouch.phase == .stationary {
                 // Second finger on the same key while the first is
-                // still down: count the press, but gestures stay with
-                // the primary touch.
-                let fired = firesOnTouchDown
+                // still down: character keys count the press, but
+                // gestures stay with the primary touch. Function
+                // keys ignore it entirely (see repeatsOnExtraTouch),
+                // which also keeps their single-slot undo closures
+                // from being overwritten by a repeat firing.
+                let fired = firesOnTouchDown && repeatsOnExtraTouch
                 extraTouches[ObjectIdentifier(touch)] = fired
                 if fired { onTap?() }
                 continue
@@ -375,7 +385,11 @@ final class KeyButton: UIControl {
             if !dragging {
                 // A mostly-upward swipe on a key with an alternate keeps
                 // firing the alternate; other directions slide the cursor.
+                // Once the hold gate has armed cursor control, upward
+                // means "cursor up a line" instead -- the alternate
+                // only wins on an unarmed (fast) swipe up.
                 let upwardAlternate = onAlternate != nil
+                    && !dragArmed
                     && translation.y < -10
                     && abs(translation.y) > abs(translation.x) * 1.5
                 // Distance-based detection: a clear slide starts
@@ -387,7 +401,7 @@ final class KeyButton: UIControl {
                 // misread as cursor drag and undid the letter
                 // (occasional dropped letters). Deliberate cursor
                 // slides hold first (armed, 10pt) or travel far.
-                let threshold: CGFloat = dragArmed ? 20 : 64
+                let threshold: CGFloat = dragArmed ? 10 : 64
                 if !upwardAlternate,
                    dragArmed || touch.timestamp - touchBeganAt >= 0.12,
                    hypot(translation.x, translation.y) > threshold {

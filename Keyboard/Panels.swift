@@ -247,7 +247,9 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
     private var showingPhrases: Bool { segmented.selectedSegmentIndex == 1 }
     private var earlierExpanded = false
 
-    private var lastSignature = ""
+    // nil until the first reload runs, so a panel that opens on an
+    // empty list still gets its empty-state label configured.
+    private var lastSignature: String?
     func reload() {
         // The 1.5s capture timer calls this constantly; reloading
         // unconditionally recreated cells and snapped swiped cards
@@ -255,14 +257,17 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
         // The history carries a modification counter, so the 1.5s
         // timer no longer concatenates every item's text to find out
         // whether anything changed.
-        // An empty list keeps the empty signature, exactly as before.
+        // The signature always carries its segment (and, for the
+        // clipboard, the full-access flag the empty text depends
+        // on), so switching between two empty lists — or granting
+        // full access — still refreshes the empty-state label.
         let signature: String
         if showingPhrases {
-            let joined = phrases.joined(separator: "\u{1}")
-            signature = joined.isEmpty ? "" : "p" + joined
+            signature = "p" + phrases.joined(separator: "\u{1}")
+        } else if ClipboardStore.shared.items.isEmpty {
+            signature = hasFullAccess ? "c-empty" : "c-noaccess"
         } else {
-            signature = ClipboardStore.shared.items.isEmpty
-                ? "" : "c\(ClipboardStore.shared.revision)"
+            signature = "c\(ClipboardStore.shared.revision)"
         }
         guard signature != lastSignature else { return }
         lastSignature = signature
@@ -859,6 +864,21 @@ final class SettingsPanelView: UIView {
     private let dictionaryStack = UIStackView()
     private let hasFullAccess: Bool
     private var catalog: [CloudDictionary] = []
+    // True while a check-for-updates run or a row import is in
+    // flight. Imports run strictly one at a time (Engine also
+    // guards this); the flag keeps the other entry point from
+    // starting a second import that would only fail as busy.
+    // Shared across panel instances: leaving the panel mid-import
+    // and coming back creates a fresh panel, and it must still
+    // know an import is running instead of starting a second one
+    // that bounces off Engine's guard with a misleading error.
+    // Every exit path below clears it, including the weak-self
+    // early returns, so it cannot stick on.
+    private static var dictionaryUpdateInFlight = false
+    private var isUpdatingDictionaries: Bool {
+        get { Self.dictionaryUpdateInFlight }
+        set { Self.dictionaryUpdateInFlight = newValue }
+    }
 
     init(intensity: Double, hasFullAccess: Bool) {
         self.hasFullAccess = hasFullAccess
@@ -1039,7 +1059,9 @@ final class SettingsPanelView: UIView {
         ])
         updateValueLabel()
         // Catalog is only fetched when the user taps 检查更新.
-        dictionaryStatusLabel.text = Engine.shared.hasDictionary ? "" : "未导入"
+        dictionaryStatusLabel.text = isUpdatingDictionaries
+            ? "正在导入词库，请稍候"
+            : Engine.shared.hasDictionary ? "" : "未导入"
         let hint = UILabel()
         hint.text = "点「检查更新」查看并导入云端词库更新"
         hint.font = .systemFont(ofSize: 14)
@@ -1061,54 +1083,142 @@ final class SettingsPanelView: UIView {
     // MARK: Dictionary import
 
     /// Manual update check: fetch the catalog, then sequentially
-    /// import/merge everything with a newer version — base dictionary
-    /// updates first (only if already imported), then addon packs.
+    /// import/merge everything with a newer version — base
+    /// dictionaries first, then addon packs. With no base
+    /// dictionary yet (first install), the base is imported first
+    /// in the same run so addons have something to merge into;
+    /// one tap sets everything up.
     private func checkForUpdates() {
         guard hasFullAccess else {
             dictionaryStatusLabel.text = "需开启完全访问"
             return
         }
+        guard !isUpdatingDictionaries else {
+            dictionaryStatusLabel.text = "正在导入词库，请稍候"
+            return
+        }
+        isUpdatingDictionaries = true
         checkUpdateButton.isEnabled = false
         checkUpdateButton.setTitle("检查中…", for: .normal)
         dictionaryStatusLabel.text = ""
         Engine.shared.fetchCatalog { [weak self] result in
-            guard let self else { return }
+            guard let self else {
+                // Panel left before the catalog arrived; no import
+                // was started, so release the shared flag.
+                Self.dictionaryUpdateInFlight = false
+                return
+            }
             switch result {
             case .failure(let error):
+                self.isUpdatingDictionaries = false
                 self.checkUpdateButton.isEnabled = true
                 self.checkUpdateButton.setTitle("检查更新", for: .normal)
                 self.dictionaryStatusLabel.text =
                     "读取失败：\(error.localizedDescription)。请检查网络后重试"
             case .success(let dictionaries):
                 self.catalog = dictionaries
-                let pendingBases = dictionaries.filter {
-                    !$0.isAddon
-                        && Engine.shared.importedVersion($0) != nil
-                        && Engine.shared.importedVersion($0) != $0.version
-                }
+                let needsBase = !Engine.shared.hasDictionary
+                // First install: prefer a base already on disk at
+                // the catalog version (reused, or re-downloaded by
+                // Engine if the file is corrupt), else the first
+                // base in the catalog. Other bases are not pulled
+                // in behind the user's back.
+                let baseToInstall = needsBase
+                    ? (dictionaries.first {
+                           !$0.isAddon
+                               && Engine.shared.importedVersion($0)
+                                   == $0.version
+                       } ?? dictionaries.first { !$0.isAddon })
+                    : nil
+                let pendingBases = needsBase
+                    ? (baseToInstall.map { [$0] } ?? [])
+                    : dictionaries.filter {
+                        !$0.isAddon
+                            && Engine.shared.importedVersion($0) != nil
+                            && Engine.shared.importedVersion($0) != $0.version
+                    }
                 let pendingAddons = dictionaries.filter {
                     $0.isAddon
                         && Engine.shared.importedVersion($0) != $0.version
                 }
-                let pending = pendingBases + pendingAddons
+                var pending = pendingBases + pendingAddons
                 self.reloadDictionaryRows()
-                guard !pending.isEmpty else {
+                // Catalog has addons but no base and none is
+                // installed: the addons would all be skipped in
+                // the queue below and the run would report a fake
+                // "已更新 0 个词库". Say what is actually wrong.
+                guard !(needsBase && baseToInstall == nil) else {
+                    self.isUpdatingDictionaries = false
                     self.checkUpdateButton.isEnabled = true
                     self.checkUpdateButton.setTitle("检查更新", for: .normal)
-                    self.dictionaryStatusLabel.text = "已是最新"
+                    self.dictionaryStatusLabel.text =
+                        "未找到基础词库，请稍后重试"
+                    return
+                }
+                guard !pending.isEmpty else {
+                    self.isUpdatingDictionaries = false
+                    self.checkUpdateButton.isEnabled = true
+                    self.checkUpdateButton.setTitle("检查更新", for: .normal)
+                    self.reloadDictionaryRows()
+                    self.dictionaryStatusLabel.text = needsBase
+                        ? "未找到基础词库，请稍后重试"
+                        : "已是最新"
                     return
                 }
                 var updated = 0
                 var firstError: Error?
+                var attemptedAddons: Set<String> = []
                 func step(_ index: Int) {
+                    if index == pending.count {
+                        // A base update in this run can make an addon
+                        // pending that was current when the queue was
+                        // built (legacy installs without overlay
+                        // state). Pick those up in the same run
+                        // instead of waiting for the next manual
+                        // check; attempted addons are not retried.
+                        let newlyPending = dictionaries.filter {
+                            $0.isAddon
+                                && !attemptedAddons.contains($0.id)
+                                && Engine.shared.hasDictionary
+                                && Engine.shared.importedVersion($0)
+                                    != $0.version
+                        }
+                        if !newlyPending.isEmpty {
+                            pending += newlyPending
+                            step(index)
+                            return
+                        }
+                    }
                     guard index < pending.count else {
+                        self.isUpdatingDictionaries = false
                         self.checkUpdateButton.isEnabled = true
                         self.checkUpdateButton.setTitle("检查更新", for: .normal)
                         self.reloadDictionaryRows()
-                        self.dictionaryStatusLabel.text = firstError.map {
-                            "更新失败：\($0.localizedDescription)。可稍后重试"
-                        } ?? "已更新 \(updated) 个词库"
+                        if let firstError,
+                           (firstError as? Engine.EngineError) == .importBusy {
+                            // Another import is still running (e.g.
+                            // started before this panel existed);
+                            // that is not a failure or a network
+                            // problem.
+                            self.dictionaryStatusLabel.text =
+                                "正在导入词库，请稍候"
+                        } else {
+                            self.dictionaryStatusLabel.text = firstError.map {
+                                "更新失败：\($0.localizedDescription)。可稍后重试"
+                            } ?? "已更新 \(updated) 个词库"
+                        }
                         return
+                    }
+                    // The base import ahead of this addon failed:
+                    // merging now could only fail the same way, so
+                    // skip it and keep the base error as the report.
+                    if pending[index].isAddon,
+                       !Engine.shared.hasDictionary {
+                        step(index + 1)
+                        return
+                    }
+                    if pending[index].isAddon {
+                        attemptedAddons.insert(pending[index].id)
                     }
                     self.dictionaryStatusLabel.text =
                         "更新中 \(index + 1)/\(pending.count)…"
@@ -1159,6 +1269,13 @@ final class SettingsPanelView: UIView {
             if isActive && imported == dictionary.version {
                 button.setTitle("已最新", for: .normal)
                 button.isEnabled = false
+            } else if isUpdatingDictionaries {
+                // An import run is in flight; row taps would only
+                // bounce off Engine's one-at-a-time guard.
+                button.setTitle(imported == nil ? "一键导入"
+                                : imported == dictionary.version ? "使用"
+                                : "云更新", for: .normal)
+                button.isEnabled = false
             } else if imported == dictionary.version {
                 button.setTitle("使用", for: .normal)
             } else if imported != nil {
@@ -1187,20 +1304,68 @@ final class SettingsPanelView: UIView {
     }
 
     private func importDictionary(_ dictionary: CloudDictionary, button: UIButton) {
+        guard !isUpdatingDictionaries else {
+            dictionaryStatusLabel.text = "正在导入词库，请稍候"
+            return
+        }
+        // An addon merges into the base DB; with no base yet,
+        // import the base first in the same tap instead of
+        // failing with "请先导入基础词库".
+        var queue = [dictionary]
+        if dictionary.isAddon, !Engine.shared.hasDictionary {
+            guard let base = catalog.first(where: {
+                !$0.isAddon
+                    && Engine.shared.importedVersion($0) == $0.version
+            }) ?? catalog.first(where: { !$0.isAddon }) else {
+                dictionaryStatusLabel.text =
+                    "请先点「检查更新」导入基础词库"
+                return
+            }
+            queue = [base, dictionary]
+        }
+        isUpdatingDictionaries = true
         button.isEnabled = false
-        button.setTitle("导入中…", for: .normal)
-        Engine.shared.importDictionary(dictionary) { [weak self] result in
-            guard let self else { return }
-            switch result {
-            case .success:
+        button.backgroundColor = .systemGray
+        func step(_ index: Int) {
+            guard index < queue.count else {
+                self.isUpdatingDictionaries = false
                 self.reloadDictionaryRows()
-            case .failure(let error):
-                button.isEnabled = true
-                button.setTitle("重试", for: .normal)
-                self.dictionaryStatusLabel.text =
-                    "\(error.localizedDescription)。请检查网络后重试"
+                return
+            }
+            button.setTitle(queue[index].isAddon ? "导入中…"
+                            : "导入基础词库中…", for: .normal)
+            Engine.shared.importDictionary(queue[index]) { [weak self] result in
+                guard let self else {
+                    // Panel is gone; this import just finished and
+                    // the queue stops here, so release the flag.
+                    Self.dictionaryUpdateInFlight = false
+                    return
+                }
+                switch result {
+                case .success:
+                    step(index + 1)
+                case .failure(let error):
+                    // Stop the queue: an addon after a failed base
+                    // import could only fail again.
+                    self.isUpdatingDictionaries = false
+                    if (error as? Engine.EngineError) == .importBusy {
+                        // Another import is still running; not a
+                        // network problem. Rebuild the rows so the
+                        // button state matches reality.
+                        self.reloadDictionaryRows()
+                        self.dictionaryStatusLabel.text =
+                            "正在导入词库，请稍候"
+                    } else {
+                        button.isEnabled = true
+                        button.backgroundColor = .systemGreen
+                        button.setTitle("重试", for: .normal)
+                        self.dictionaryStatusLabel.text =
+                            "\(error.localizedDescription)。请检查网络后重试"
+                    }
+                }
             }
         }
+        step(0)
     }
 }
 

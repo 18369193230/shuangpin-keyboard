@@ -157,7 +157,13 @@ final class KeyboardViewController: UIInputViewController {
     private var shiftOn = false
     private var capsLock = false
     private var lastShiftTap: Date?
-    private var buffer = ""
+    private var buffer = "" {
+        didSet { bufferEditGeneration &+= 1 }
+    }
+    /// Bumped on every buffer mutation, so a press can tell
+    /// whether rollover input changed the composition after it
+    /// fired (even if the text later returns to the same value).
+    private var bufferEditGeneration = 0
     /// Picks made within the current composition, accumulated so a
     /// word assembled by hand from partial picks (bibi -> pick 屄
     /// for bi, then 屄 for the remaining bi) is remembered as a
@@ -192,6 +198,11 @@ final class KeyboardViewController: UIInputViewController {
     private var expandSingleOnly = false
     private var expandFilterConsumed = 0  // 0 = all
     private var expandSignature = ""
+    /// Filter state at the last grid rebuild, to tell a filter/tab
+    /// switch (scroll back to top: a different list) apart from a
+    /// buffer edit while expanded (keep the scroll position).
+    private var expandLastFilterConsumed = 0
+    private var expandLastSingleOnly = false
     private var resetPopupButton: UIButton?
     private var resetPopupWord: String?
     private var pendingTouchDownCount = 0
@@ -204,6 +215,29 @@ final class KeyboardViewController: UIInputViewController {
     private var cursorDragLast: CGPoint = .zero
     private var cursorDragRemainderX: CGFloat = 0
     private var cursorDragRemainderY: CGFloat = 0
+    /// Host context read ONCE when a cursor drag begins, plus
+    /// the net offset applied so far in this drag. Reading
+    /// documentContextBefore/AfterInput on every step was a
+    /// cross-process fetch per step; in long documents the
+    /// steps landed unevenly, which read as the cursor
+    /// jumping. The cached characters (before + after, cursor
+    /// at cursorDragBeforeCount + cursorDragAppliedOffset)
+    /// also drive vertical line movement: the host gives no
+    /// line layout, so lines are computed from newline
+    /// characters in this cache. Premise: during one drag the
+    /// host text only changes by our own adjustTextPosition
+    /// (no marked text ever lives in the host; the composing
+    /// preview is drawn locally), and drag-begin commits the
+    /// buffer before the read. Another finger typing mid-drag
+    /// would stale the cache -- movement could then over/
+    /// undershoot by that much; the cache is dropped at drag
+    /// end either way. Hosts may also truncate the context
+    /// they return, so line movement is bounded by what the
+    /// host chose to share.
+    private var cursorDragText: [Character]?
+    private var cursorDragBeforeCount: Int?
+    private var cursorDragAfterCount: Int?
+    private var cursorDragAppliedOffset = 0
     private var gapPanActive = false
     private var gapPanBeganAt: Date?
     private var gapPanIgnored = false
@@ -900,7 +934,20 @@ final class KeyboardViewController: UIInputViewController {
         // source of lag; only rebuild when something actually changed.
         let signature = "\(buffer)|\(expandSingleOnly)|\(expandFilterConsumed)|\(candidates.count)|\(candidates.first?.text ?? "")"
         guard signature != expandSignature else { return }
+        // Scroll policy for the rebuild below: a fresh expansion
+        // (signature was cleared while hidden), a syllable-filter
+        // change or a 词频/单字 tab switch shows a different list,
+        // so it starts at the top. A buffer edit while expanded
+        // (typing/deleting with the grid open) keeps the position
+        // the user scrolled to, clamped to the new content --
+        // resetting on every keystroke threw them back to row one.
+        let resetExpandScroll = expandSignature.isEmpty
+            || expandFilterConsumed != expandLastFilterConsumed
+            || expandSingleOnly != expandLastSingleOnly
+        let previousExpandOffsetY = expandScroll.contentOffset.y
         expandSignature = signature
+        expandLastFilterConsumed = expandFilterConsumed
+        expandLastSingleOnly = expandSingleOnly
         view.bringSubviewToFront(expandOverlay)
         // Header like WeChat: code on the left (ni'hk), 词频/单字 tabs.
         var pairs: [String] = []
@@ -981,8 +1028,10 @@ final class KeyboardViewController: UIInputViewController {
         let gridWidth = max(view.bounds.width - 64, 200)
         var currentRow: UIStackView?
         var usedWidth: CGFloat = 0
+        var rowCount = 0
         func flushRow() {
             guard let row = currentRow else { return }
+            rowCount += 1
             self.expandStack.addArrangedSubview(row)
             let separator = UIView()
             separator.backgroundColor = UIColor.separator
@@ -1033,8 +1082,13 @@ final class KeyboardViewController: UIInputViewController {
             // Same touch contract as the strip: tap a cell,
             // select exactly that cell's candidate. No
             // post-scroll guard swallowing the first tap.
-            button.onTap = { [weak self] in
-                guard let self, !button.didLongPressReset
+            // Weak button: a strong capture here formed a retain
+            // cycle (button -> onTap -> button), so every grid
+            // rebuild leaked the whole page of buttons and their
+            // gesture recognizers. The tap fires from the button's
+            // own touchesEnded, so it is alive when this runs.
+            button.onTap = { [weak self, weak button] in
+                guard let self, let button, !button.didLongPressReset
                 else { return }
                 self.feedback()
                 self.selectCandidate(candidate)
@@ -1047,7 +1101,22 @@ final class KeyboardViewController: UIInputViewController {
             usedWidth += cellWidth
         }
         flushRow()
-        expandScroll.setContentOffset(.zero, animated: false)
+        if resetExpandScroll {
+            expandScroll.setContentOffset(.zero, animated: false)
+        } else {
+            // Rows are 50pt + 0.5pt separator, stack padded 6pt
+            // top/bottom (see setupOverlays constraints). Clamp
+            // arithmetically instead of forcing a layout pass just
+            // to read the new contentSize.
+            let contentHeight = CGFloat(rowCount) * 50.5 + 12
+            let maxOffsetY = max(
+                0, contentHeight - expandScroll.bounds.height)
+            let offsetY = min(max(previousExpandOffsetY, 0), maxOffsetY)
+            if expandScroll.contentOffset.y != offsetY {
+                expandScroll.setContentOffset(
+                    CGPoint(x: 0, y: offsetY), animated: false)
+            }
+        }
     }
 
     /// Flat monochrome toolbar icon (SF Symbol), no emoji.
@@ -1611,6 +1680,7 @@ final class KeyboardViewController: UIInputViewController {
             }
         }
         key.firesOnTouchDown = true
+        key.repeatsOnExtraTouch = true
         key.onUndoTouchDown = { [weak self] in
             guard let self else { return }
             self.pendingTouchDownCount = max(0, self.pendingTouchDownCount - 1)
@@ -1653,6 +1723,11 @@ final class KeyboardViewController: UIInputViewController {
         return key
     }
 
+    /// Function keys default to touch-up; callers opt into
+    /// touch-down per key (Shift/123/toggle/返回) where rollover
+    /// order matters and the action is undoable or a panel
+    /// switch. Return deliberately stays touch-up (send +
+    /// long-press newline cannot be undone).
     private func functionKey(_ title: String, fontSize: CGFloat = 17,
                              action: @escaping () -> Void) -> KeyButton {
         let key = KeyButton(title: title, fontSize: fontSize)
@@ -1692,28 +1767,107 @@ final class KeyboardViewController: UIInputViewController {
         return key
     }
 
+    /// Read the host context once for a new cursor drag.
+    /// Call AFTER commitBuffer, so the text includes the just
+    /// committed candidate and the cursor sits after it.
+    private func beginCursorDragCache() {
+        let before = textDocumentProxy.documentContextBeforeInput ?? ""
+        let after = textDocumentProxy.documentContextAfterInput ?? ""
+        cursorDragText = Array(before + after)
+        cursorDragBeforeCount = before.count
+        cursorDragAfterCount = after.count
+        cursorDragAppliedOffset = 0
+    }
+
+    private func endCursorDragCache() {
+        cursorDragText = nil
+        cursorDragBeforeCount = nil
+        cursorDragAfterCount = nil
+        cursorDragAppliedOffset = 0
+    }
+
     /// Sliding on any key except delete moves the cursor, no prompt shown.
-    private func attachCursorDrag(to key: KeyButton) {
+    /// `shouldCommitBuffer` lets the space key refuse the drag-begin
+    /// commit when rollover input changed the composition after
+    /// its touch-down firing (see configureSpaceKey).
+    private func attachCursorDrag(
+        to key: KeyButton,
+        shouldCommitBuffer: @escaping () -> Bool = { true }
+    ) {
         key.onDragBegan = { [weak self] in
             guard let self else { return }
-            self.commitBuffer()
+            if shouldCommitBuffer() { self.commitBuffer() }
             self.cursorDragLast = .zero
             self.cursorDragRemainderX = 0
             self.cursorDragRemainderY = 0
+            self.beginCursorDragCache()
         }
         key.onDragChanged = { [weak self] translation in
             self?.cursorDragged(translation)
         }
-        key.onDragEnded = { }
+        key.onDragEnded = { [weak self] in
+            self?.endCursorDragCache()
+        }
         key.onDragArmed = { }
+    }
+
+    /// Space fires on touch-down like letter keys: with touch-up
+    /// firing, a rollover letter landing before the space finger
+    /// lifted joined the buffer first and the space then selected
+    /// a candidate for the wrong code. If the press turns into a
+    /// cursor drag, onUndoTouchDown reverts the branches that a
+    /// drag never used to commit (see spaceTapped).
+    private func configureSpaceKey(_ space: KeyButton) {
+        space.firesOnTouchDown = true
+        var undoTouchDown: (() -> Void)?
+        var commitTouchDown: (() -> Void)?
+        // Composition state right after this press fired. If
+        // rollover input changes it before the press turns into
+        // a cursor drag, drag-begin must not commit that new
+        // buffer/calculation as a side effect of sliding.
+        var stateAfterTouchDown: (bufferGeneration: Int, calc: String)?
+        space.onTap = { [weak self] in
+            guard let self else { return }
+            let result = self.spaceTapped()
+            undoTouchDown = result.undo
+            commitTouchDown = result.commit
+            stateAfterTouchDown = (self.bufferEditGeneration,
+                                   self.calcBuffer)
+        }
+        space.onTouchUp = {
+            // The press stood (not reclassified as a drag):
+            // deferred side effects (association bigram learning)
+            // may now land.
+            let commit = commitTouchDown
+            commitTouchDown = nil
+            undoTouchDown = nil
+            stateAfterTouchDown = nil
+            commit?()
+        }
+        space.onUndoTouchDown = { [weak self] in
+            // Reclassified as a drag: drop deferred learning and
+            // invalidate any LLM prediction scheduled by the
+            // press, even when the undo's own guards fall through
+            // (rollover input already landed) -- its streamed
+            // words must not refill the restored association bar.
+            commitTouchDown = nil
+            self?.invalidateLLMPrediction()
+            undoTouchDown?()
+            undoTouchDown = nil
+        }
+        attachCursorDrag(to: space) { [weak self] in
+            guard let self, let state = stateAfterTouchDown
+            else { return true }
+            return self.bufferEditGeneration == state.bufferGeneration
+                && self.calcBuffer == state.calc
+        }
     }
 
     private func makeSpaceKey(title: String) -> KeyButton {
         let space = KeyButton(title: title, fontSize: 15)
         space.keyBackground = keyColor
         space.setTitleColor(.secondaryLabel)
-        space.onTap = { [weak self] in self?.spaceTapped() }
-        attachCursorDrag(to: space)
+        configureSpaceKey(space)
         spaceButton = space
         return space
     }
@@ -1941,7 +2095,8 @@ final class KeyboardViewController: UIInputViewController {
             guard !gapPanIgnored else { return }
             let translation = recognizer.translation(in: view)
             if !gapPanActive {
-                // Same 400ms hold gate as the keys.
+                // Short 90ms + 6pt gate: gaps have no key action
+                // to protect, so this arms faster than key drags.
                 guard let beganAt = gapPanBeganAt,
                       Date().timeIntervalSince(beganAt) >= 0.09,
                       hypot(translation.x, translation.y) > 6 else { return }
@@ -1950,6 +2105,7 @@ final class KeyboardViewController: UIInputViewController {
                 cursorDragLast = translation
                 cursorDragRemainderX = 0
                 cursorDragRemainderY = 0
+                beginCursorDragCache()
                 feedback(scale: 0.6)
                 return
             }
@@ -1957,42 +2113,197 @@ final class KeyboardViewController: UIInputViewController {
         case .ended, .cancelled, .failed:
             gapPanActive = false
             gapPanIgnored = false
+            endCursorDragCache()
         default:
             break
         }
     }
 
+    /// One vertical step moves one line. 24pt is a deliberate
+    /// travel (about a host text line height), well above the
+    /// 14pt horizontal character step, so a mostly-horizontal
+    /// slide with a slight diagonal cannot hop lines.
+    private static let cursorLineStep: CGFloat = 24
+    /// Approximation for paragraphs with no newline: the host
+    /// gives no line layout, so a long paragraph's wrapped
+    /// visual lines are approximated at 20 characters per line
+    /// (roughly a phone-width line of body text). Exact for
+    /// newline-separated lines shorter than this; in wide or
+    /// narrow hosts a wrapped line may land a few characters
+    /// off the visual column. Without this, vertical movement
+    /// in a long single paragraph -- the common chat case --
+    /// would do nothing at all.
+    private static let cursorApproxCharsPerLine = 20
+
     private func cursorDragged(_ translation: CGPoint) {
-        let dx = translation.x - cursorDragLast.x + cursorDragRemainderX
+        let rawDX = translation.x - cursorDragLast.x
+        let rawDY = translation.y - cursorDragLast.y
         cursorDragLast = translation
-        let stepsX = Int(dx / 14)
-        cursorDragRemainderX = dx - CGFloat(stepsX) * 14
-        if stepsX != 0 {
-            // Clamp to the text actually around the cursor: overshooting
-            // the start can wrap the cursor back to the end in some hosts.
-            let before = textDocumentProxy.documentContextBeforeInput?.count ?? 0
-            let after = textDocumentProxy.documentContextAfterInput?.count ?? 0
-            let clamped = min(max(stepsX, -before), after)
-            if clamped != 0 {
-                textDocumentProxy.adjustTextPosition(byCharacterOffset: clamped)
+        // Dominant axis wins per movement event; the minor
+        // axis is discarded, not accumulated. Accumulating
+        // both let a diagonal horizontal slide build up
+        // vertical travel and then hop a line mid-slide --
+        // the historical "cursor jumps while sliding" bug.
+        // A deliberate vertical slide (|dy| >= |dx|) moves
+        // lines; a deliberate horizontal slide moves
+        // characters; neither leaks into the other.
+        var charDelta = 0
+        if abs(rawDY) >= abs(rawDX) {
+            let dy = rawDY + cursorDragRemainderY
+            let stepsY = Int(dy / Self.cursorLineStep)
+            cursorDragRemainderY =
+                dy - CGFloat(stepsY) * Self.cursorLineStep
+            if stepsY != 0 {
+                if cursorDragText == nil { beginCursorDragCache() }
+                charDelta = verticalCharDelta(lines: stepsY)
+            }
+        } else {
+            let dx = rawDX + cursorDragRemainderX
+            let stepsX = Int(dx / 14)
+            cursorDragRemainderX = dx - CGFloat(stepsX) * 14
+            charDelta = stepsX
+        }
+        guard charDelta != 0 else { return }
+        // Clamp to the text actually around the cursor: overshooting
+        // the start can wrap the cursor back to the end in some hosts.
+        // Counts come from the drag-begin cache (see
+        // cursorDragText); the net applied offset is clamped
+        // arithmetically, no host reads per step. Horizontal
+        // and vertical movement share this clamp.
+        if cursorDragBeforeCount == nil {
+            beginCursorDragCache()
+        }
+        let before = cursorDragBeforeCount ?? 0
+        let after = cursorDragAfterCount ?? 0
+        let target = min(
+            max(cursorDragAppliedOffset + charDelta, -before), after)
+        let delta = target - cursorDragAppliedOffset
+        if delta != 0 {
+            cursorDragAppliedOffset = target
+            textDocumentProxy.adjustTextPosition(
+                byCharacterOffset: delta)
+        }
+    }
+
+    /// Character offset for moving `lines` lines from the
+    /// current drag position (negative = up), keeping the
+    /// column where the target line is long enough. Computed
+    /// on the drag-begin cache; the cursor index is
+    /// beforeCount + appliedOffset. Paragraphs are split on
+    /// "\n"; a paragraph longer than the approximated line
+    /// length is treated as wrapped visual rows (see
+    /// cursorApproxCharsPerLine).
+    private func verticalCharDelta(lines: Int) -> Int {
+        guard let text = cursorDragText,
+              let before = cursorDragBeforeCount else { return 0 }
+        let perLine = Self.cursorApproxCharsPerLine
+        var index = min(max(before + cursorDragAppliedOffset, 0),
+                        text.count)
+        let start = index
+        // Paragraph bounds around an index: [start, end) with
+        // the newline itself belonging to neither paragraph.
+        func paragraphBounds(_ i: Int) -> (start: Int, end: Int) {
+            var s = i
+            while s > 0, text[s - 1] != "\n" { s -= 1 }
+            var e = i
+            while e < text.count, text[e] != "\n" { e += 1 }
+            return (s, e)
+        }
+        var remaining = lines
+        while remaining != 0 {
+            let bounds = paragraphBounds(index)
+            let length = bounds.end - bounds.start
+            let column = index - bounds.start
+            // Cursor exactly at the end of a full approximated
+            // line belongs to that line's last row, not to a
+            // phantom next row at column 0.
+            let atFullLineEnd = column > 0 && column == length
+                && column % perLine == 0
+            let row = atFullLineEnd
+                ? column / perLine - 1 : column / perLine
+            let visualColumn = atFullLineEnd
+                ? perLine : column % perLine
+            if remaining < 0 {
+                if row > 0 {
+                    // Wrapped row above, same paragraph.
+                    index = bounds.start + (row - 1) * perLine
+                        + min(visualColumn, perLine)
+                } else if bounds.start > 0 {
+                    // Last visual row of the previous paragraph.
+                    let prev = paragraphBounds(bounds.start - 1)
+                    let prevLength = prev.end - prev.start
+                    let prevRows = max(
+                        1, (prevLength + perLine - 1) / perLine)
+                    let lastRowLength =
+                        prevLength - (prevRows - 1) * perLine
+                    index = prev.start + (prevRows - 1) * perLine
+                        + min(visualColumn, lastRowLength)
+                } else {
+                    break // Already on the first line.
+                }
+                remaining += 1
+            } else {
+                let rows = max(1, (length + perLine - 1) / perLine)
+                if row < rows - 1 {
+                    // Wrapped row below, same paragraph; the
+                    // last row may be shorter than a full line.
+                    let nextRowLength = min(
+                        perLine, length - (row + 1) * perLine)
+                    index = bounds.start + (row + 1) * perLine
+                        + min(visualColumn, nextRowLength)
+                } else if bounds.end < text.count {
+                    // First visual row of the next paragraph.
+                    let next = paragraphBounds(bounds.end + 1)
+                    let nextLength = next.end - next.start
+                    index = next.start
+                        + min(visualColumn, min(perLine, nextLength))
+                } else {
+                    break // Already on the last line.
+                }
+                remaining -= 1
             }
         }
-        cursorDragRemainderY = 0
+        return index - start
     }
 
     private func buildBottomRow(leftTitle: String, leftAction: @escaping () -> Void) -> UIStackView {
         let left = functionKey(leftTitle) { leftAction() }
+        // Panel switch on touch-down, like letter keys, so a
+        // rollover digit cannot land before the switch. The key
+        // leaves the window with the rebuild, so cursor drag can
+        // no longer start from it (same trade-off as system
+        // keyboards); no undo is possible or needed.
+        left.firesOnTouchDown = true
         left.widthAnchor.constraint(equalToConstant: 72).isActive = true
 
         let comma = KeyButton(title: "，", alternate: "。", fontSize: 20)
         comma.keyBackground = keyColor
         comma.setTitleColor(.label)
         comma.widthAnchor.constraint(equalToConstant: 46).isActive = true
+        // Touch-down like letter keys (rollover order). The
+        // commitBuffer pick stands if the press is reclassified
+        // (drag-begin commits anyway, as before); only the comma
+        // itself is taken back, so swipe-up still yields 。 and
+        // long-press still opens the punctuation bar comma-free.
+        comma.firesOnTouchDown = true
+        var commaUndo: (() -> Void)?
         comma.onTap = { [weak self] in
             guard let self else { return }
             self.feedback()
             self.commitBuffer()
-            self.textDocumentProxy.insertText(self.chineseMode ? "，" : ",")
+            let inserted = self.chineseMode ? "，" : ","
+            self.textDocumentProxy.insertText(inserted)
+            commaUndo = { [weak self] in
+                guard let self,
+                      (self.textDocumentProxy
+                        .documentContextBeforeInput ?? "")
+                        .hasSuffix(inserted) else { return }
+                self.textDocumentProxy.deleteBackward()
+            }
+        }
+        comma.onUndoTouchDown = {
+            commaUndo?()
+            commaUndo = nil
         }
         comma.onAlternate = { [weak self] in
             guard let self else { return }
@@ -2014,9 +2325,35 @@ final class KeyboardViewController: UIInputViewController {
             self.chineseMode.toggle()
             self.updateToggleTitles()
         }
+        // Touch-down (rollover order); a cursor drag toggles the
+        // mode back -- the commitBuffer pick stands, as drag-begin
+        // committed it before this change too.
+        toggle.firesOnTouchDown = true
+        var toggleUndo: (() -> Void)?
+        let toggleTap = toggle.onTap
+        toggle.onTap = { [weak self] in
+            guard let self else { return }
+            let modeBefore = self.chineseMode
+            toggleTap?()
+            let modeAfter = self.chineseMode
+            toggleUndo = { [weak self] in
+                guard let self, self.chineseMode == modeAfter
+                else { return }
+                self.chineseMode = modeBefore
+                self.updateToggleTitles()
+            }
+        }
+        toggle.onUndoTouchDown = {
+            toggleUndo?()
+            toggleUndo = nil
+        }
         toggle.widthAnchor.constraint(equalToConstant: 52).isActive = true
         toggleButton = toggle
 
+        // Return stays touch-UP on purpose: it sends, which
+        // cannot be undone, and long-press is newline -- firing
+        // on touch-down would send before the hold could ever
+        // be recognised. Rollover order matters least here.
         let returnKey = functionKey("发送", fontSize: 17) { [weak self] in
             self?.returnTapped()
         }
@@ -2052,6 +2389,33 @@ final class KeyboardViewController: UIInputViewController {
 
         let shift = functionKey(capsLock ? "⬆" : (shiftOn ? "⇪" : "⇧"), fontSize: 20) { [weak self] in
             self?.shiftTapped()
+        }
+        // Touch-down so Shift+letter rollover cannot produce a
+        // lowercase letter before the shift finger lifts. A
+        // cursor drag restores the pre-press shift state (only
+        // if nothing consumed/changed it in between).
+        shift.firesOnTouchDown = true
+        var shiftUndo: (() -> Void)?
+        let shiftTap = shift.onTap
+        shift.onTap = { [weak self] in
+            guard let self else { return }
+            let before = (self.shiftOn, self.capsLock, self.lastShiftTap)
+            shiftTap?()
+            let after = (self.shiftOn, self.capsLock)
+            shiftUndo = { [weak self] in
+                guard let self,
+                      self.shiftOn == after.0,
+                      self.capsLock == after.1 else { return }
+                self.shiftOn = before.0
+                self.capsLock = before.1
+                self.lastShiftTap = before.2
+                self.shiftButton?.setTitle(
+                    self.capsLock ? "⬆" : (self.shiftOn ? "⇪" : "⇧"))
+            }
+        }
+        shift.onUndoTouchDown = {
+            shiftUndo?()
+            shiftUndo = nil
         }
         shift.widthAnchor.constraint(equalToConstant: 52).isActive = true
         shiftButton = shift
@@ -2117,6 +2481,7 @@ final class KeyboardViewController: UIInputViewController {
             // (+ -> x, - -> ÷) and cursor drag undo the touch-down
             // insert first, same contract as letter keys.
             key.firesOnTouchDown = true
+            key.repeatsOnExtraTouch = true
             key.onUndoTouchDown = { [weak self] in
                 guard let self, self.calcBuffer.hasSuffix(text),
                       (self.textDocumentProxy.documentContextBeforeInput
@@ -2203,6 +2568,8 @@ final class KeyboardViewController: UIInputViewController {
             self?.feedback()
             self?.showPanel(.letters)
         }
+        // Panel switch on touch-down, same as 123 (see there).
+        backKey.firesOnTouchDown = true
         attachCursorDrag(to: backKey)
         let leftStack = UIStackView(arrangedSubviews: [symbolScroll, backKey])
         leftStack.axis = .vertical
@@ -2213,6 +2580,7 @@ final class KeyboardViewController: UIInputViewController {
         let symbolKey = padKey("符号", fontSize: 17) { [weak self] in
             self?.showPanel(.symbols)
         }
+        symbolKey.firesOnTouchDown = true
         let middleRows: [[UIView]] = [
             ["1", "2", "3"].map { insertKey($0) },
             ["4", "5", "6"].map { insertKey($0) },
@@ -2233,15 +2601,18 @@ final class KeyboardViewController: UIInputViewController {
         let spaceKey = KeyButton(title: "空格", fontSize: 17)
         spaceKey.keyBackground = functionKeyColor
         spaceKey.setTitleColor(.label)
-        // spaceTapped does its own haptic and commits a pending
-        // calculation candidate first, like the letter space key.
-        spaceKey.onTap = { [weak self] in self?.spaceTapped() }
-        attachCursorDrag(to: spaceKey)
+        // Same touch-down + drag-undo contract as the letter
+        // space key; spaceTapped does its own haptic and commits
+        // a pending calculation candidate first.
+        configureSpaceKey(spaceKey)
         let emojiKey = padKey("☺︎", function: true, fontSize: 24) {
             [weak self] in
             self?.emojiReturnPanel = .numbers
             self?.showPanel(.emoji)
         }
+        emojiKey.firesOnTouchDown = true
+        // Return stays touch-up: send/newline cannot be undone
+        // and long-press is newline (see letter return key).
         let returnKey = padKey("换行", function: true, fontSize: 17) {
             [weak self] in self?.returnTapped()
         }
@@ -2275,10 +2646,12 @@ final class KeyboardViewController: UIInputViewController {
 
     private func buildPanelWithBottomBar(panelView: UIView) -> UIView {
         let back = functionKey("返回") { [weak self] in self?.showPanel(.letters) }
+        back.firesOnTouchDown = true
         back.widthAnchor.constraint(equalToConstant: 72).isActive = true
         let space = makeSpaceKey(title: "空格")
         let deleteKey = makeDeleteKey()
         deleteKey.widthAnchor.constraint(equalToConstant: 72).isActive = true
+        // Touch-up on purpose (send + long-press newline).
         let returnKey = functionKey("发送") { [weak self] in self?.returnTapped() }
         returnKey.onLongPress = { [weak self] in self?.newlineTapped() }
         returnKey.widthAnchor.constraint(equalToConstant: 84).isActive = true
@@ -2492,36 +2865,108 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    private func spaceTapped() {
+    /// Space fires on touch-down (rollover order vs letter keys),
+    /// so a press that turns into a cursor drag must be undoable.
+    /// Returns the undo for the branches where a drag previously
+    /// did NOT commit anything (association pick, calc pick,
+    /// literal space): those revert to the pre-press state.
+    /// A composing candidate/raw pick returns no undo -- it stands,
+    /// because drag-begin commits the buffer anyway (the old
+    /// touch-up behaviour was commit-then-slide), and undoing
+    /// only to re-select would double-count the learning.
+    /// `commit` carries side effects that must wait until the
+    /// press is confirmed not to be a drag (association bigram
+    /// learning: Engine has no unlearn, so learning on
+    /// touch-down would pollute it on every space-drag).
+    private func spaceTapped()
+        -> (undo: (() -> Void)?, commit: (() -> Void)?) {
         flushCandidateRefresh()
         feedback()
         if buffer.isEmpty, let first = assocSuggestions.first {
             // Space commits the first association word; a literal space
             // only comes after the association bar is cleared (the x).
-            selectAssoc(first)
+            let assocBefore = assocSuggestions
+            let llmMarkedBefore = llmMarkedWords
+            let lastWordBefore = lastCommittedWord
+            let result = selectAssoc(first, deferLearning: true)
+            let inserted = result.inserted
+            let undo: () -> Void = { [weak self] in
+                guard let self, self.buffer.isEmpty,
+                      (self.textDocumentProxy
+                        .documentContextBeforeInput ?? "")
+                        .hasSuffix(inserted) else { return }
+                for _ in inserted {
+                    self.textDocumentProxy.deleteBackward()
+                }
+                self.assocSuggestions = assocBefore
+                self.llmMarkedWords = llmMarkedBefore
+                self.lastCommittedWord = lastWordBefore
+                self.refreshTopBar()
+            }
+            return (undo, result.commitLearning)
         } else if buffer.isEmpty, let first = calcCandidates.first {
+            let expression = calcBuffer
             selectCalcCandidate(first)
+            let undo: () -> Void = { [weak self] in
+                guard let self, self.buffer.isEmpty,
+                      self.calcBuffer.isEmpty,
+                      (self.textDocumentProxy
+                        .documentContextBeforeInput ?? "")
+                        .hasSuffix(first) else { return }
+                for _ in first {
+                    self.textDocumentProxy.deleteBackward()
+                }
+                self.textDocumentProxy.insertText(expression)
+                self.calcBuffer = expression
+                self.refreshTopBar()
+            }
+            return (undo, nil)
         } else if !buffer.isEmpty {
             if let first = candidates.first {
                 selectCandidate(first)
             } else {
                 insertRawBuffer()
             }
+            return (nil, nil)
         } else {
+            let calcBefore = calcBuffer
+            let lastTapBefore = lastSpaceTapAt
             calcBuffer = ""
             let now = Date()
             let before = textDocumentProxy.documentContextBeforeInput ?? ""
+            let inserted: String
+            let deleted: String
             if let last = lastSpaceTapAt, now.timeIntervalSince(last) < 0.35,
                before.hasSuffix(" ") {
                 // Double-space inserts a period, WeChat/system style.
                 textDocumentProxy.deleteBackward()
-                textDocumentProxy.insertText(chineseMode ? "。" : ". ")
+                inserted = chineseMode ? "。" : ". "
+                deleted = " "
+                textDocumentProxy.insertText(inserted)
                 lastSpaceTapAt = nil
             } else {
-                textDocumentProxy.insertText(" ")
+                inserted = " "
+                deleted = ""
+                textDocumentProxy.insertText(inserted)
                 lastSpaceTapAt = now
             }
             refreshTopBar()
+            let undo: () -> Void = { [weak self] in
+                guard let self, self.buffer.isEmpty,
+                      (self.textDocumentProxy
+                        .documentContextBeforeInput ?? "")
+                        .hasSuffix(inserted) else { return }
+                for _ in inserted {
+                    self.textDocumentProxy.deleteBackward()
+                }
+                if !deleted.isEmpty {
+                    self.textDocumentProxy.insertText(deleted)
+                }
+                self.calcBuffer = calcBefore
+                self.lastSpaceTapAt = lastTapBefore
+                self.refreshTopBar()
+            }
+            return (undo, nil)
         }
     }
 
@@ -2896,8 +3341,17 @@ final class KeyboardViewController: UIInputViewController {
             }
     }
 
-    private func selectAssoc(_ title: String) {
-        Engine.shared.learnBigram(previous: lastCommittedWord, next: title)
+    /// `deferLearning` is for the space key's touch-down firing:
+    /// the word lands immediately, but bigram learning waits in
+    /// `commitLearning` until the press is confirmed not to be
+    /// a cursor drag (Engine has no unlearn to roll it back).
+    /// LLM prediction still schedules immediately; the space
+    /// undo path invalidates its generation instead.
+    @discardableResult
+    private func selectAssoc(
+        _ title: String, deferLearning: Bool = false
+    ) -> (inserted: String, commitLearning: (() -> Void)?) {
+        let previous = lastCommittedWord
         lastCommittedWord = title
         let inserted = autoSpaced(title)
         textDocumentProxy.insertText(inserted)
@@ -2907,6 +3361,26 @@ final class KeyboardViewController: UIInputViewController {
         defer { contextHint = nil }
         showLocalAssociations()
         scheduleLLMPrediction()
+        guard deferLearning else {
+            Engine.shared.learnBigram(previous: previous, next: title)
+            return (inserted, nil)
+        }
+        let commitLearning: () -> Void = { [weak self] in
+            // Only learn if the pick still stands as the latest
+            // committed word at the cursor: a rollover candidate
+            // pick, a deletion or a cursor move in between means
+            // this press no longer represents the final text
+            // (the rollover pick already learned its own bigram
+            // from this word). A host that hides its context
+            // cannot prove deletion, so it still learns.
+            guard let self, self.lastCommittedWord == title
+            else { return }
+            if let before = self.textDocumentProxy
+                .documentContextBeforeInput,
+               !before.hasSuffix(inserted) { return }
+            Engine.shared.learnBigram(previous: previous, next: title)
+        }
+        return (inserted, commitLearning)
     }
 
     /// Local association is primary and instant; the large model only
@@ -2919,10 +3393,18 @@ final class KeyboardViewController: UIInputViewController {
         refreshTopBar()
     }
 
-    private func clearLLMSuggestions(refresh: Bool = true) {
+    /// Invalidate any in-flight LLM prediction without touching
+    /// the association bar itself (the space-drag undo restores
+    /// a snapshot there; streamed words from the undone press
+    /// must not land in it afterwards).
+    private func invalidateLLMPrediction() {
         llmGeneration += 1
         llmTask?.cancel()
         llmTask = nil
+    }
+
+    private func clearLLMSuggestions(refresh: Bool = true) {
+        invalidateLLMPrediction()
         llmMarkedWords = []
         if !assocSuggestions.isEmpty {
             assocSuggestions = []
