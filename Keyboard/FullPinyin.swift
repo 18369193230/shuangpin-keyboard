@@ -195,38 +195,64 @@ enum FullPinyin {
                existing.penalty <= parse.penalty { continue }
             bestByCode[key] = parse
         }
-        // A weak or missing exact hit must not keep a bad
-        // segmentation in front: wuanan is wu+an+an, not wa+nan,
-        // once the dictionary has a word for the former and none
-        // for the latter. Same syllable count is broken by score
-        // (jinan 济南 over 金安, fangan 方案 over 反感). When both
-        // parses are real words, shape still wins, so xian stays 先
-        // ahead of xi+an.
-        let useful = 300
+        // Rank complete parses by dictionary evidence per
+        // syllable, not by whole-string exact hit alone: wuanan
+        // is wu+an+an （午安+安） even though neither wuajaj nor
+        // wa+nan's wanj is a dictionary word. Evidence sums the
+        // best score of each syllable, each adjacent pair and
+        // the whole code, averaged per syllable so more
+        // syllables do not win by accumulation (xian stays 先
+        // ahead of xi+an, nabian stays na+bian). Precomputed
+        // once per parse; the comparator must not query the
+        // dictionary (a swap mid-sort would break strict weak
+        // ordering). Unfinished tail parses (nih/niha predicting
+        // 你好） keep penalty ordering against complete parses.
         func evidence(_ parse: Parse) -> Int {
-            guard parse.isComplete, !parse.engineCode.isEmpty else { return 0 }
-            return Engine.shared.bestExactScore(for: parse.engineCode)
+            guard parse.isComplete, !parse.engineCode.isEmpty
+            else { return 0 }
+            let chars = Array(parse.engineCode)
+            let units = stride(from: 0, to: chars.count, by: 2)
+                .map { String(chars[$0..<min($0 + 2, chars.count)]) }
+            var total = Engine.shared.bestExactScore(
+                for: parse.engineCode)
+            for unit in units {
+                total += Engine.shared.bestExactScore(for: unit)
+            }
+            for index in units.indices.dropLast() {
+                total += Engine.shared.bestExactScore(
+                    for: units[index] + units[index + 1])
+            }
+            return total / max(units.count, 1) - parse.penalty
         }
-        return bestByCode.values
+        let ranked = bestByCode.values.map {
+            (parse: $0, evidence: evidence($0))
+        }
+        return ranked
             .sorted { a, b in
-                let aScore = evidence(a)
-                let bScore = evidence(b)
-                let aUseful = aScore >= useful
-                let bUseful = bScore >= useful
-                if aUseful != bUseful { return aUseful }
-                if a.penalty != b.penalty { return a.penalty < b.penalty }
-                if aScore != bScore { return aScore > bScore }
-                if a.syllables.count != b.syllables.count {
-                    return a.syllables.count < b.syllables.count
+                if a.parse.isComplete && b.parse.isComplete,
+                   a.evidence != b.evidence {
+                    return a.evidence > b.evidence
                 }
-                if a.syllables.joined() != b.syllables.joined() {
-                    return a.syllables.joined() < b.syllables.joined()
+                if a.parse.penalty != b.parse.penalty {
+                    return a.parse.penalty < b.parse.penalty
                 }
-                if a.tail != b.tail { return a.tail < b.tail }
-                return a.engineCode < b.engineCode
+                if a.parse.syllables.count
+                    != b.parse.syllables.count {
+                    return a.parse.syllables.count
+                        < b.parse.syllables.count
+                }
+                if a.parse.syllables.joined()
+                    != b.parse.syllables.joined() {
+                    return a.parse.syllables.joined()
+                        < b.parse.syllables.joined()
+                }
+                if a.parse.tail != b.parse.tail {
+                    return a.parse.tail < b.parse.tail
+                }
+                return a.parse.engineCode < b.parse.engineCode
             }
             .prefix(8)
-            .map { $0 }
+            .map(\.parse)
     }
 
     static func primaryParse(for buffer: String) -> Parse? {
