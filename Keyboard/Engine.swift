@@ -1518,12 +1518,17 @@ final class Engine {
         return locked {
             let rows: [(String, Int, String)]
             if prefix.isEmpty {
-                // No leading syllable to bound the scan. Take a
-                // wider flat slice so a mid-list word is not cut
-                // off before the syllable filter.
-                rows = queryRows(
-                    sql: "SELECT word, score, code FROM entries WHERE flat = ? ORDER BY score DESC LIMIT ?",
-                    bind: flat, limit: max(limit * 20, 200))
+                // No leading syllable: push every determined
+                // syllable into a GLOB so the database drops
+                // mismatches instead of a flat slice cut at 200.
+                // bu+c+yong -> flat 'b c y', code GLOB 'bu * yong'.
+                let glob = units.map {
+                    $0.isSyllable ? $0.text : "*"
+                }.joined(separator: " ")
+                rows = queryRows3(
+                    sql: "SELECT word, score, code FROM entries WHERE flat = ? AND code GLOB ? AND ? = '' ORDER BY score DESC LIMIT ?",
+                    a: flat, b: glob, c: "",
+                    limit: max(limit * 4, 40))
             } else {
                 let start = prefix + " "
                 rows = queryRows3(
