@@ -27,6 +27,9 @@ private struct HomeView: View {
     @State private var modelStatus = ""
     @State private var testText = ""
     @State private var promptAlert: String?
+    @State private var showEnable = false
+    @State private var showPrompts = false
+    @State private var showAbout = false
 
     var body: some View {
         NavigationStack {
@@ -49,81 +52,99 @@ private struct HomeView: View {
                     .padding(.vertical, 4)
                 }
 
-                Section("启用") {
-                    Label("设置 → 通用 → 键盘 → 键盘 → 添加新键盘，选「自然双拼」",
-                          systemImage: "keyboard")
-                    Label("剪贴板、词库导入和大模型联想需要开启「完全访问」",
-                          systemImage: "lock.open")
-                    Label("安装包不带词库，打开键盘点齿轮一键导入",
-                          systemImage: "books.vertical")
+                Section {
+                    DisclosureGroup("启用说明", isExpanded: $showEnable) {
+                        Label("设置 → 通用 → 键盘 → 键盘 → 添加新键盘，选「自然双拼」",
+                              systemImage: "keyboard")
+                        Label("剪贴板、词库导入和大模型联想需要开启「完全访问」",
+                              systemImage: "lock.open")
+                        Label("安装包不带词库，打开键盘点齿轮一键导入",
+                              systemImage: "books.vertical")
+                    }
+                    .font(.subheadline)
                 }
-                .font(.subheadline)
+
+                Section("输入测试") {
+                    TextField("点这里测试输入", text: $testText)
+                    TextEditor(text: $testText)
+                        .frame(minHeight: 90)
+                }
 
                 Section {
                     Toggle("大模型联想", isOn: $config.enabled)
-                    TextField("接口地址，如 https://api.deepseek.com/v1",
-                              text: $config.baseURL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-                    SecureField("API Key", text: $config.apiKey)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    if models.isEmpty {
-                        HStack {
-                            Text("模型")
-                            Spacer()
-                            Text(config.model.isEmpty ? "未选择" : config.model)
+                    if config.enabled {
+                        TextField("接口地址，如 https://api.deepseek.com/v1",
+                                  text: $config.baseURL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                        SecureField("API Key", text: $config.apiKey)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        if models.isEmpty {
+                            HStack {
+                                Text("模型")
+                                Spacer()
+                                Text(config.model.isEmpty ? "未选择" : config.model)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else {
+                            Picker("模型", selection: $config.model) {
+                                ForEach(models, id: \.self) { model in
+                                    Text(model).tag(model)
+                                }
+                            }
+                            .onChange(of: config.model) { _ in save() }
+                        }
+                        Button {
+                            save()
+                            fetchModels()
+                        } label: {
+                            if fetchingModels {
+                                ProgressView()
+                            } else {
+                                Text("获取模型列表")
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(fetchingModels)
+                        if !modelStatus.isEmpty {
+                            Text(modelStatus)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        Button {
+                            save()
+                            testConnection()
+                        } label: {
+                            if testing {
+                                ProgressView()
+                            } else {
+                                Text("保存并测试连接")
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .frame(maxWidth: .infinity)
+                        .disabled(testing)
+                        Button {
+                            save()
+                            // Plain string on purpose: this is the proven
+                            // transfer path when App Group does not meet.
+                            // The keyboard excludes this JSON from clipboard
+                            // history and clears it after a successful import.
+                            UIPasteboard.general.string = config.exportJSON()
+                            testStatus = "配置已复制，去键盘齿轮里点「从剪贴板导入大模型配置」"
+                        } label: {
+                            Text("复制配置到键盘（App Group 不通时用）")
+                        }
+                        .buttonStyle(.bordered)
+                        if !testStatus.isEmpty {
+                            Text(testStatus)
+                                .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
                     } else {
-                        Picker("模型", selection: $config.model) {
-                            ForEach(models, id: \.self) { model in
-                                Text(model).tag(model)
-                            }
-                        }
-                        .onChange(of: config.model) { _ in save() }
-                    }
-                    Button {
-                        save()
-                        fetchModels()
-                    } label: {
-                        if fetchingModels {
-                            ProgressView()
-                        } else {
-                            Text("获取模型列表")
-                        }
-                    }
-                    .disabled(fetchingModels)
-                    if !modelStatus.isEmpty {
-                        Text(modelStatus)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                    Button {
-                        save()
-                        testConnection()
-                    } label: {
-                        if testing {
-                            ProgressView()
-                        } else {
-                            Text("保存并测试连接")
-                        }
-                    }
-                    .disabled(testing)
-                    Button {
-                        save()
-                        // Plain string on purpose: this is the proven
-                        // transfer path when App Group does not meet.
-                        // The keyboard excludes this JSON from clipboard
-                        // history and clears it after a successful import.
-                        UIPasteboard.general.string = config.exportJSON()
-                        testStatus = "配置已复制，去键盘齿轮里点「从剪贴板导入大模型配置」"
-                    } label: {
-                        Text("复制配置到键盘（App Group 不通时用）")
-                    }
-                    if !testStatus.isEmpty {
-                        Text(testStatus)
+                        Text("开启后配置接口地址、Key 和模型，候选栏会出模型预测的下个词。")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
@@ -133,7 +154,9 @@ private struct HomeView: View {
                     Text("上屏一个词后，键盘会把光标前最近一小段文字发给模型，候选栏出它预测的下个词。只发当前上下文，不发剪贴板。配置保存在本机，键盘通过 App Group 读取。")
                 }
 
+                if config.enabled {
                 Section {
+                    DisclosureGroup(isExpanded: $showPrompts) {
                     promptEditor("联想提示词", text: $config.associationPrompt)
                     promptEditor("纠错提示词", text: $config.correctionPrompt)
                     promptEditor("整句提示词", text: $config.sentencePrompt)
@@ -151,6 +174,7 @@ private struct HomeView: View {
                             promptAlert = "已保存。App Group 不通时，再点上面「复制配置到键盘」并在键盘里导入。"
                         }
                     }
+                    .buttonStyle(.borderedProminent)
                     Button("恢复默认提示词") {
                         config.associationPrompt =
                             LLMClient.defaultAssociationPrompt
@@ -161,26 +185,31 @@ private struct HomeView: View {
                         save()
                         promptAlert = "已恢复默认并保存。"
                     }
-                } header: {
-                    Text("大模型提示词")
+                    .foregroundStyle(.secondary)
+                    } label: {
+                        HStack {
+                            Text("大模型提示词")
+                            Spacer()
+                            Text(promptsCustomized ? "已自定义" : "默认")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 } footer: {
                     Text("改完保存即可，调优不用更新 App。输出格式的硬性限定内置在键盘里，改提示词不会破坏它。App Group 不通时，改完点上面「复制配置到键盘」，去键盘齿轮里导入。")
                 }
-
-                Section("输入测试") {
-                    TextField("点这里测试输入", text: $testText)
-                    TextEditor(text: $testText)
-                        .frame(minHeight: 90)
                 }
 
-                Section("功能") {
-                    feature("自然码双拼连打选词，拼音在输入框以全拼展示", "textformat")
-                    feature("整个键盘滑动移光标，删除键左滑删、右滑恢复", "cursorarrow.motionlines")
-                    feature("剪贴板历史、表情、符号多分类", "doc.on.clipboard")
-                    feature("数字键盘输算式，候选栏直接出结果", "calculator")
-                    feature("震动强度可调，无键盘音效", "waveform")
+                Section {
+                    DisclosureGroup("关于", isExpanded: $showAbout) {
+                        feature("自然码双拼连打选词，拼音在输入框以全拼展示", "textformat")
+                        feature("整个键盘滑动移光标，删除键左滑删、右滑恢复", "cursorarrow.motionlines")
+                        feature("剪贴板历史、表情、符号多分类", "doc.on.clipboard")
+                        feature("数字键盘输算式，候选栏直接出结果", "calculator")
+                        feature("震动强度可调，无键盘音效", "waveform")
+                    }
+                    .font(.subheadline)
                 }
-                .font(.subheadline)
             }
             .overlay {
                 if let promptAlert {
@@ -234,6 +263,12 @@ private struct HomeView: View {
             }
             .onDisappear { save() }
         }
+    }
+
+    private var promptsCustomized: Bool {
+        config.associationPrompt != LLMClient.defaultAssociationPrompt
+            || config.correctionPrompt != LLMClient.defaultCorrectionPrompt
+            || config.sentencePrompt != LLMClient.defaultSentencePrompt
     }
 
     private func promptEditor(_ title: String,

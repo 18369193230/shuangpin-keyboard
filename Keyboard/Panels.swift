@@ -886,7 +886,7 @@ final class SettingsPanelView: UIView {
 
         let title = UILabel()
         title.text = "震动强度"
-        title.font = .systemFont(ofSize: 17, weight: .semibold)
+        title.font = .systemFont(ofSize: 16, weight: .medium)
         valueLabel.font = .systemFont(ofSize: 15)
         valueLabel.textColor = .secondaryLabel
         valueLabel.textAlignment = .right
@@ -900,7 +900,7 @@ final class SettingsPanelView: UIView {
 
         let dictionaryTitle = UILabel()
         dictionaryTitle.text = "词库"
-        dictionaryTitle.font = .systemFont(ofSize: 17, weight: .semibold)
+        dictionaryTitle.font = .systemFont(ofSize: 16, weight: .medium)
         dictionaryStatusLabel.font = .systemFont(ofSize: 14)
         dictionaryStatusLabel.textColor = .secondaryLabel
         dictionaryStatusLabel.textAlignment = .right
@@ -926,7 +926,7 @@ final class SettingsPanelView: UIView {
 
         let llmTitle = UILabel()
         llmTitle.text = "大模型联想"
-        llmTitle.font = .systemFont(ofSize: 17, weight: .semibold)
+        llmTitle.font = .systemFont(ofSize: 16, weight: .medium)
         let llmStatus = UILabel()
         let llmConfig = LLMConfig.load()
         llmStatus.text = llmConfig.isReady
@@ -958,7 +958,7 @@ final class SettingsPanelView: UIView {
 
         let heightTitle = UILabel()
         heightTitle.text = "键盘高度"
-        heightTitle.font = .systemFont(ofSize: 17, weight: .semibold)
+        heightTitle.font = .systemFont(ofSize: 16, weight: .medium)
         let heightSlider = UISlider()
         heightSlider.minimumValue = 260
         heightSlider.maximumValue = 360
@@ -999,7 +999,7 @@ final class SettingsPanelView: UIView {
 
         let leavesTitle = UILabel()
         leavesTitle.text = "落叶效果"
-        leavesTitle.font = .systemFont(ofSize: 17, weight: .semibold)
+        leavesTitle.font = .systemFont(ofSize: 16, weight: .medium)
         let leavesSwitch = UISwitch()
         leavesSwitch.isOn = UserDefaults.standard.bool(forKey: "falling_leaves")
         // Style picker, only shown while the effect is on.
@@ -1028,13 +1028,37 @@ final class SettingsPanelView: UIView {
         leavesRow.axis = .horizontal
         leavesRow.alignment = .center
 
+        // Grouped layout: small spacing inside a group, large
+        // spacing between groups. Order and callbacks unchanged.
+        func group(_ name: String, _ views: [UIView]) -> UIStackView {
+            let header = UILabel()
+            header.text = name
+            header.font = .systemFont(ofSize: 13, weight: .semibold)
+            header.textColor = .secondaryLabel
+            let body = UIStackView(arrangedSubviews: views)
+            body.axis = .vertical
+            body.spacing = 8
+            body.isLayoutMarginsRelativeArrangement = true
+            body.layoutMargins = UIEdgeInsets(
+                top: 12, left: 14, bottom: 12, right: 14)
+            body.backgroundColor = UIColor.label.withAlphaComponent(0.06)
+            body.layer.cornerRadius = 14
+            body.clipsToBounds = true
+            let outer = UIStackView(arrangedSubviews: [header, body])
+            outer.axis = .vertical
+            outer.spacing = 6
+            return outer
+        }
         let stack = UIStackView(arrangedSubviews: [
-            titleRow, slider, leavesRow, leavesStyleSegment,
-            dictionaryRow, dictionaryStack,
-            heightTitle, heightSlider, llmRow, importButton, bulkButton
+            group("外观与手感", [heightTitle, heightSlider,
+                                titleRow, slider,
+                                leavesRow, leavesStyleSegment]),
+            group("词库", [dictionaryRow, dictionaryStack]),
+            group("大模型", [llmRow, importButton]),
+            group("剪贴板", [bulkButton])
         ])
         stack.axis = .vertical
-        stack.spacing = 8
+        stack.spacing = 20
         stack.translatesAutoresizingMaskIntoConstraints = false
         let scroll = UIScrollView()
         scroll.showsVerticalScrollIndicator = false
