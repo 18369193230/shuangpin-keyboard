@@ -1177,6 +1177,7 @@ final class KeyboardViewController: UIInputViewController {
         if candidateExpanded, !buffer.isEmpty, !candidates.isEmpty { return }
         let composing = !buffer.isEmpty || !calcCandidates.isEmpty
             || !assocSuggestions.isEmpty || pendingPaste != nil
+            || Engine.shared.isPreparingDictionary
         let toolbarHidden = composing || punctuationBarVisible
             || panel == .numbers
         let punctHidden = !(panel == .numbers && !composing
@@ -1276,6 +1277,15 @@ final class KeyboardViewController: UIInputViewController {
                     self.feedback()
                     self.selectCalcCandidate(title)
                 }
+            }
+            return
+        }
+        if Engine.shared.isPreparingDictionary {
+            setStrip(count: 1) { button, _ in
+                styleStripButton(button, title: "词库准备中",
+                                 green: false, semibold: false)
+                button.tag = 0
+                button.onTap = nil
             }
             return
         }
@@ -2603,10 +2613,8 @@ final class KeyboardViewController: UIInputViewController {
     private func refreshCandidates() {
         dismissResetPopup()
         candidateRefreshScheduled = false
-        if Engine.shared.isPreparingDictionary, !buffer.isEmpty {
-            candidates = [Candidate(
-                text: "词库准备中", consumed: buffer.count,
-                score: 0, engineCode: "")]
+        if Engine.shared.isPreparingDictionary {
+            candidates = []
             updateComposingPreview()
             refreshTopBar()
             return

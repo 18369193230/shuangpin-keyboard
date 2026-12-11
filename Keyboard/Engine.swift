@@ -192,6 +192,13 @@ final class Engine {
         // dicts folder once (no version recorded, so cloud import
         // is still offered and replaces it); the double-pinyin
         // build's dictionary file is never touched.
+        // Drop a half-copied seed from a killed first launch.
+        if let files = try? FileManager.default.contentsOfDirectory(
+            at: dictsURL, includingPropertiesForKeys: nil) {
+            for file in files where file.pathExtension == "tmp" {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
         let bundledID = "fullpinyin-standard"
         let target = dictionaryURL(id: bundledID)
         // Reopen whichever full-pinyin dictionary was active (the
@@ -215,8 +222,13 @@ final class Engine {
                 [weak self] in
                 try? FileManager.default.createDirectory(
                     at: dicts, withIntermediateDirectories: true)
-                try? FileManager.default.copyItem(
-                    at: bundled, to: target)
+                let tmp = target.appendingPathExtension("tmp")
+                try? FileManager.default.removeItem(at: tmp)
+                if (try? FileManager.default.copyItem(
+                    at: bundled, to: tmp)) != nil {
+                    _ = try? FileManager.default.replaceItemAt(
+                        target, withItemAt: tmp)
+                }
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.isPreparingDictionary = false
