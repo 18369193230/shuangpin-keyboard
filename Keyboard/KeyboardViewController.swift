@@ -3063,7 +3063,6 @@ final class KeyboardViewController: UIInputViewController {
             let dictGeneration = Engine.shared.dictionaryGeneration
             let result = Engine.shared.candidates(for: snapshot)
             DispatchQueue.main.async {
-                guard let self else { return }
                 self.candidateStateLock.lock()
                 let still = self.candidateGeneration
                 self.candidateStateLock.unlock()
