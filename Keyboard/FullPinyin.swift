@@ -466,7 +466,7 @@ enum FullPinyin {
                 ["zh": "z", "ch": "c", "sh": "s"][$0] ?? $0
             }.joined(separator: " ")
             let abbr = Engine.shared.learnedPhrases(for: key)
-                + Engine.shared.abbreviation(tokens, limit: 1_000_000)
+                + Engine.shared.abbreviation(tokens, limit: 200)
             let candidates = abbr.map {
                 Candidate(text: $0.0, consumed: buffer.count,
                           score: $0.1, engineCode: tokens.joined(separator: " "))
