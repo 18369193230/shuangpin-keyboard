@@ -458,8 +458,10 @@ enum FullPinyin {
         // A complete syllable parse owns the front, so the
         // abbreviation of those syllables stays behind it.
         // With no complete parse the abbreviation is the reading.
+        // Initials are a primary input mode, single letter
+        // included: one letter must already offer characters.
         let tokens = abbreviationTokens(buffer)
-        if tokens.count >= 2 {
+        if !tokens.isEmpty {
             let key = tokens.map {
                 ["zh": "z", "ch": "c", "sh": "s"][$0] ?? $0
             }.joined(separator: " ")
@@ -471,6 +473,24 @@ enum FullPinyin {
             }
             merge(candidates, primary: !hasComplete,
                   earlyInsert: false)
+            // No whole-phrase entry (spoken sentences rarely
+            // have one): fall back to the longest initials
+            // prefix that matches, so the user can commit it
+            // and keep typing instead of facing raw letters.
+            if tokens.count >= 3 {
+                for k in stride(from: tokens.count - 1, through: 2, by: -1) {
+                    let prefix = Array(tokens.prefix(k))
+                    let rows = Engine.shared.abbreviation(prefix, limit: 8)
+                    if rows.isEmpty { continue }
+                    let consumed = prefix.reduce(0) { $0 + $1.count }
+                    merge(rows.map {
+                        Candidate(text: $0.0, consumed: consumed,
+                                  score: $0.1,
+                                  engineCode: prefix.joined(separator: " "))
+                    }, primary: false, earlyInsert: false)
+                    break
+                }
+            }
         }
         result = englishCandidate(
             for: buffer, into: result,
