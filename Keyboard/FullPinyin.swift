@@ -318,7 +318,10 @@ enum FullPinyin {
             // word keeps first place on its own score.
             var competing = Engine.shared.exactPinyin(
                 parse.engineCode, limit: 1_000_000)
-            if let last = parse.syllables.last {
+            // Single syllable: no completion, or xian would
+            // pull in xiang words ahead of the exact reading.
+            if parse.syllables.count >= 2,
+               let last = parse.syllables.last {
                 let prefix = parse.syllables.dropLast()
                     .joined(separator: " ")
                 competing += Engine.shared.completePinyin(
