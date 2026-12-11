@@ -225,7 +225,9 @@ final class Engine {
                 let tmp = target.appendingPathExtension("tmp")
                 try? FileManager.default.removeItem(at: tmp)
                 if (try? FileManager.default.copyItem(
-                    at: bundled, to: tmp)) != nil {
+                    at: bundled, to: tmp)) == nil {
+                    try? FileManager.default.removeItem(at: tmp)
+                } else {
                     do {
                         if FileManager.default.fileExists(
                             atPath: target.path) {

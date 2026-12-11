@@ -236,6 +236,7 @@ final class KeyboardViewController: UIInputViewController {
     private let expandSidebar = UIScrollView()
     private let contentView = UIView()
     private let wallpaperView = UIImageView()
+    private var wallpaperNeedsReload = false
     private let leavesView = FallingLeavesView()
     private let flashLabel = UILabel()
 
@@ -355,6 +356,7 @@ final class KeyboardViewController: UIInputViewController {
         // touch-down count stuck > 0.
         pendingTouchDownCount = 0
         applyWallpaper()
+        wallpaperNeedsReload = false
         applyLeavesSetting()
         hapticGenerator.prepare()
         // History is decoded off the main thread; captures made before
@@ -385,6 +387,16 @@ final class KeyboardViewController: UIInputViewController {
         Engine.shared.clearCaches()
         wallpaperView.image = nil
         WallpaperStore.releaseCachedImage()
+        wallpaperNeedsReload = true
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        if wallpaperNeedsReload, view.window != nil,
+           WallpaperStore.hasWallpaper {
+            applyWallpaper()
+            wallpaperNeedsReload = false
+        }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -1211,6 +1223,15 @@ final class KeyboardViewController: UIInputViewController {
         }
         guard composing else {
             setStrip(count: 0) { _, _ in }
+            return
+        }
+        if Engine.shared.isPreparingDictionary, buffer.isEmpty {
+            setStrip(count: 1) { button, _ in
+                styleStripButton(button, title: "词库准备中",
+                                 green: false, semibold: false)
+                button.tag = 0
+                button.onTap = nil
+            }
             return
         }
         if buffer.isEmpty, let paste = pendingPaste {

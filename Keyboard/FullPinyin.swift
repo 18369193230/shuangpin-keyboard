@@ -183,8 +183,16 @@ enum FullPinyin {
                 if $0.syllables.count != $1.syllables.count {
                     return $0.syllables.count < $1.syllables.count
                 }
-                return $0.syllableLengths.lexicographicallyPrecedes(
-                    $1.syllableLengths)
+                if $0.syllableLengths != $1.syllableLengths {
+                    return $0.syllableLengths
+                        .lexicographicallyPrecedes($1.syllableLengths)
+                }
+                if $0.syllables.joined() != $1.syllables.joined() {
+                    return $0.syllables.joined()
+                        < $1.syllables.joined()
+                }
+                if $0.tail != $1.tail { return $0.tail < $1.tail }
+                return $0.engineCode < $1.engineCode
             }
             .prefix(8)
             .map { $0 }
@@ -535,15 +543,13 @@ enum FullPinyin {
     /// - pure initials: nh, wm, zgrm
     /// - full syllables + trailing initials: nihaom
     /// - leading initials + full syllables: nhma
-    private static var patternMemo:
-        (buffer: String, result: [PatternParse])?
+    private static var patternMemo: [String: [PatternParse]] = [:]
 
     static func patternParses(for buffer: String) -> [PatternParse] {
-        if let memo = patternMemo, memo.buffer == buffer {
-            return memo.result
-        }
+        if let memo = patternMemo[buffer] { return memo }
         let result = computePatternParses(for: buffer)
-        patternMemo = (buffer, result)
+        if patternMemo.count >= 32 { patternMemo.removeAll() }
+        patternMemo[buffer] = result
         return result
     }
 
@@ -556,7 +562,17 @@ enum FullPinyin {
         var seenPatterns = Set<String>()
         func add(_ pattern: String, _ unitLengths: [Int],
                  _ penalty: Int) {
-            guard seenPatterns.insert(pattern).inserted else { return }
+            if seenPatterns.contains(pattern) {
+                if let index = result.firstIndex(
+                    where: { $0.pattern == pattern }),
+                   penalty < result[index].penalty {
+                    result[index] = PatternParse(
+                        pattern: pattern, unitLengths: unitLengths,
+                        penalty: penalty)
+                }
+                return
+            }
+            seenPatterns.insert(pattern)
             result.append(PatternParse(
                 pattern: pattern, unitLengths: unitLengths,
                 penalty: penalty))
@@ -625,7 +641,9 @@ enum FullPinyin {
         func walkMixed(_ index: Int, _ pattern: String,
                        _ lengths: [Int], _ initials: Int,
                        _ fulls: Int, _ penalty: Int) {
-            let state = "\(index)|\(pattern)|\(initials > 0)|\(fulls > 0)"
+            let state = "\(index)|\(pattern)|"
+                + lengths.map(String.init).joined(separator: ",")
+                + "|\(initials > 0)|\(fulls > 0)"
             guard mixedVisited.insert(state).inserted else { return }
             if index == chars.count {
                 if initials > 0, fulls > 0 {
