@@ -233,7 +233,7 @@ final class FullPinyinRegressionTests: XCTestCase {
         XCTAssertTrue(FullPinyin.candidates(for: "houxuanci")
             .contains { $0.text == "候选词" })
         let niha = FullPinyin.candidates(for: "niha").prefix(10).map(\.text)
-        XCTAssertTrue(niha.contains("你好"), "niha got \(niha)")
+        XCTAssertTrue(niha.prefix(3).contains("你好"), "niha got \(niha)")
         for junk in ["霓虹", "泥沙", "你把"] {
             XCTAssertFalse(niha.contains(junk), junk)
         }
