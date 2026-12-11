@@ -2,12 +2,9 @@ import Foundation
 
 /// Full-pinyin front end for this branch.
 ///
-/// The dictionary and ranking engine still use natural-code codes
 /// internally: a full-pinyin buffer is segmented into syllables,
-/// each syllable is converted to its two-letter natural code, and
 /// Engine candidates are mapped back to full-pinyin letter counts.
 /// That keeps the imported dictionary, learning tables and ranking
-/// behaviour identical to the double-pinyin build while the user
 /// only ever types full pinyin.
 enum FullPinyin {
     struct Parse {
@@ -19,7 +16,6 @@ enum FullPinyin {
         /// Unfinished final syllable, e.g. "h" in "nih" or "qio"
         /// in "qio". Empty for a complete parse.
         let tail: String
-        /// Natural-code code for the complete syllables.
         let engineCode: String
         let penalty: Int
 
@@ -65,7 +61,6 @@ enum FullPinyin {
         return aliases.keys.contains { $0.hasPrefix(text) }
     }
 
-    // MARK: - Natural-code conversion
 
     // MARK: - Parsing
 
@@ -274,7 +269,6 @@ enum FullPinyin {
         _ candidate: Candidate, parse: Parse, queriedCode: String,
         bufferCount: Int, penalty: Int
     ) -> Candidate? {
-        // Engine's raw-letter English candidate carries the natural
         // code, not what the user typed; the full-pinyin English
         // candidate is added separately below.
         if candidate.text == queriedCode { return nil }
@@ -313,6 +307,10 @@ enum FullPinyin {
                                     engineCode: code))
         }
         if parse.tail.isEmpty {
+            for row in Engine.shared.learnedPhrases(
+                for: parse.engineCode) {
+                add(row.0, bufferCount, row.1, parse.engineCode)
+            }
             for row in Engine.shared.exactPinyin(parse.engineCode, limit: 30) {
                 add(row.0, bufferCount, row.1, parse.engineCode)
             }
@@ -410,14 +408,32 @@ enum FullPinyin {
                       earlyLimit: max(0, 3 - earlyInserted))
             }
         }
+        let hasComplete = allParses.contains { $0.isComplete }
+        // Mixed reading: full syllables plus initials
+        // (bu+c+yong, ni+hao+m, n+h+ma).
+        for units in mixedUnits(for: buffer) {
+            let rows = Engine.shared.mixed(units: units, limit: 10)
+            let candidates = rows.map {
+                Candidate(text: $0.0, consumed: buffer.count,
+                          score: $0.1,
+                          engineCode: units.map(\.text)
+                              .joined(separator: " "))
+            }
+            merge(candidates,
+                  primary: !hasComplete && result.isEmpty,
+                  earlyInsert: hasComplete, earlyLimit: 3)
+        }
         // Abbreviation: initials only, zh/ch/sh kept or folded.
         // A complete syllable parse owns the front, so the
         // abbreviation of those syllables stays behind it.
         // With no complete parse the abbreviation is the reading.
-        let hasComplete = allParses.contains { $0.isComplete }
         let tokens = abbreviationTokens(buffer)
         if tokens.count >= 2 {
-            let abbr = Engine.shared.abbreviation(tokens, limit: 20)
+            let key = tokens.map {
+                ["zh": "z", "ch": "c", "sh": "s"][$0] ?? $0
+            }.joined(separator: " ")
+            let abbr = Engine.shared.learnedPhrases(for: key)
+                + Engine.shared.abbreviation(tokens, limit: 20)
             let candidates = abbr.map {
                 Candidate(text: $0.0, consumed: buffer.count,
                           score: $0.1, engineCode: tokens.joined(separator: " "))
@@ -466,6 +482,45 @@ enum FullPinyin {
                 Candidate(text: $0.0, consumed: length, score: $0.1,
                           engineCode: first)
             }
+    }
+
+    /// Unit sequences mixing full syllables and initials,
+    /// at least one of each, covering the whole buffer.
+    static func mixedUnits(
+        for buffer: String
+    ) -> [[(text: String, isSyllable: Bool)]] {
+        let chars = Array(buffer)
+        var found: [[(text: String, isSyllable: Bool)]] = []
+        func walk(_ index: Int,
+                  _ units: [(text: String, isSyllable: Bool)]) {
+            if found.count >= 24 { return }
+            if index == chars.count {
+                if units.count >= 2,
+                   units.contains(where: \.isSyllable),
+                   units.contains(where: { !$0.isSyllable }) {
+                    found.append(units)
+                }
+                return
+            }
+            // Full syllable first.
+            for length in stride(from: min(6, chars.count - index),
+                                 through: 1, by: -1) {
+                let text = String(chars[index..<(index + length)])
+                if let canonical = canonical(text) {
+                    walk(index + length,
+                         units + [(canonical, true)])
+                }
+            }
+            // Initial: zh/ch/sh as one unit, else one letter.
+            if index + 1 < chars.count, chars[index + 1] == "h",
+               "zcs".contains(chars[index]) {
+                walk(index + 2,
+                     units + [(String(chars[index]) + "h", false)])
+            }
+            walk(index + 1, units + [(String(chars[index]), false)])
+        }
+        walk(0, [])
+        return found
     }
 
     /// Initials of the buffer, zh/ch/sh taken as one token when typed.
