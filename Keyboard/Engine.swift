@@ -2353,8 +2353,6 @@ final class Engine {
     }
 
     /// Every natural code the dictionary has for this word, highest
-    /// score first. Polyphonic entries dual-write all of them.
-    /// Every natural code the dictionary has for this word, highest
     /// score first. Polyphonic entries need all of them: the
     /// read-time filter keeps a phrase when any of its codes is
     /// the typed key. 16 covers the widest single character in
@@ -2364,10 +2362,14 @@ final class Engine {
         let codes = query(sql: "SELECT code, score FROM entries WHERE word = ? "
               + "ORDER BY score DESC LIMIT ?",
               bind: word, limit: 16).map { $0.0 }
-        if naturalCodeCache.count >= 256 {
-            naturalCodeCache.removeAll()
+        // Do not cache the empty result of a not-yet-open
+        // dictionary; a word genuinely absent still caches.
+        if db != nil {
+            if naturalCodeCache.count >= 256 {
+                naturalCodeCache.removeAll()
+            }
+            naturalCodeCache[word] = codes
         }
-        naturalCodeCache[word] = codes
         return codes
     }
 
