@@ -172,19 +172,21 @@ final class Engine {
     /// outrank 记不住 (4218) on prefix or beam.
     private static let neutralFrequency = 4000
     /// One word boundary in beam scoring (frequency - boundary
-    /// per word). Frequency scores top out around 7900 for the
-    /// most common single characters (的 7886) and daily words
-    /// cluster at 4200-5700, so an extra split can gain at most
-    /// ~7900 of frequency plus one collocation bonus (capped
-    /// at 1000 below). Boundary 9500 > 7900+1000: splitting a
-    /// dictionary word into high-frequency single characters
-    /// never pays for itself, which is what made diyigekw come
-    /// out as 地一个夸 at the old 4500 (each extra word netted
-    /// +2000-3000). Verified on the merged dictionary with a
-    /// 40-sentence sample: top-1 exact segmentation 10/40 at
-    /// 4500, 30/40 at 9500, diyigekw/diyipirf both start with
-    /// 第一 at 9500. The old flat -8500 was close; it still let
-    /// 地一个夸 win because collocation bonuses stacked.
+    /// per word). This is a fitted constant, not a derived
+    /// bound: a split path (f1+f2-boundary+bonuses, where each
+    /// word can also carry up to +3400 codeBoost and up to
+    /// 2600 of collocation/bigram bonus) competes against a
+    /// long-word path whose frequency can be as low as the
+    /// 4000 floor, so no single value makes splitting "never
+    /// pay". 9500 was fitted on the merged dictionary with a
+    /// 40-sentence sample (2026-12-11, local simulation):
+    /// top-1 exact segmentation 10/40 at the old 4500 (which
+    /// made diyigekw come out as 地一个夸, each extra word
+    /// netting +2000-3000), 30/40 at 9500, diyigekw/diyipirf
+    /// both start with 第一 at 9500. Known cost: it biases
+    /// toward fewer, longer words — two daily words
+    /// (5700+5700) lose to a 4200 long entry by 2300 — the
+    /// same bias the old flat -8500 had, slightly stronger.
     private static let boundaryCost = 9500
     /// Collocation bonus per word boundary: a quarter of the
     /// pair entry's frequency, capped. Combined collocation +

@@ -58,17 +58,18 @@ rule; nothing is ranked by sneaking an insert index past another lane.
 
 Replaces the flat −8500 / +2500.
 
-- **Boundary cost 9500** per word. Frequency scores top out around
-  7900 for the most common single characters (的 7886); daily words
-  cluster at 4200–5700. An extra split can therefore gain at most
-  ~7900 of frequency plus one collocation bonus (capped at 1000).
-  9500 > 7900 + 1000, so splitting a dictionary word into
-  high-frequency single characters never pays for itself. The first
-  calibration (4500, comparing only floor-level words) failed
-  exactly there: diyigekw came out as 地一个夸 because each extra
-  word netted +2000–3000. On the merged dictionary with a
-  40-sentence sample, top-1 exact segmentation went 10/40 at 4500
-  to 30/40 at 9500, and diyigekw/diyipirf both start with 第一.
+- **Boundary cost 9500** per word. This is a fitted constant, not a
+  derived bound: a split path also collects per-word codeBoost (up
+  to +3400) and collocation/bigram bonuses, and competes against
+  long entries whose frequency can sit at the 4000 floor, so no
+  value makes splitting never pay. 9500 was fitted on the merged
+  dictionary with a 40-sentence sample (2026-12-11 local
+  simulation): top-1 exact segmentation 10/40 at the first
+  calibration 4500 (diyigekw came out as 地一个夸, each extra word
+  netting +2000–3000), 30/40 at 9500, diyigekw/diyipirf both start
+  with 第一. Known cost: bias toward fewer, longer words (two
+  5700 daily words lose to a 4200 long entry by 2300), same bias
+  as the old flat −8500, slightly stronger.
 - **Collocation** is a quarter of the pair entry's frequency-lane
   score, capped at 1000 per boundary. **User bigram** is
   min(count, 4) × 400. Combined collocation + bigram bonus over a

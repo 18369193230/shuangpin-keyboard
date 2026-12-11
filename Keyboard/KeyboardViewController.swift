@@ -3055,6 +3055,12 @@ final class KeyboardViewController: UIInputViewController {
             let current = self.candidateGeneration
             self.candidateStateLock.unlock()
             guard current == generation else { return }
+            // Capture the dictionary generation the search runs
+            // against, before computing. Reading it when the
+            // result lands would label an old-dictionary result
+            // as current if a swap happened in between, and the
+            // flush guard would then skip recomputing.
+            let dictGeneration = Engine.shared.dictionaryGeneration
             let result = Engine.shared.candidates(for: snapshot)
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -3066,8 +3072,7 @@ final class KeyboardViewController: UIInputViewController {
                 self.dismissResetPopup()
                 self.candidates = result
                 self.candidatesBuffer = snapshot
-                self.candidatesDictGeneration =
-                    Engine.shared.dictionaryGeneration
+                self.candidatesDictGeneration = dictGeneration
                 self.updateComposingPreview()
                 self.refreshTopBar()
                 self.requestLLMSentence()
