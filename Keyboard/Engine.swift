@@ -1461,7 +1461,9 @@ final class Engine {
                              bind: full, limit: limit) {
                 best[row.0] = max(best[row.0] ?? 0, row.1)
             }
-            if flat != full {
+            // Always query flat too: typed z/s may mean zh/sh,
+            // whose initials column differs from the typed letters.
+            if true {
                 for row in query(sql: "SELECT word, score FROM entries WHERE flat = ? ORDER BY score DESC LIMIT ?",
                                  bind: flat, limit: limit) {
                     best[row.0] = max(best[row.0] ?? 0, row.1)
