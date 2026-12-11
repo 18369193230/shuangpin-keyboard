@@ -414,7 +414,18 @@ enum FullPinyin {
         // there inserted n+i+hao style words into nihao.
         let unfinished = allParses.first?.tail.isEmpty == false
         if !hasComplete || unfinished {
-            for units in mixedUnits(for: buffer) {
+            // Long buffers: fewer mixed queries per keystroke.
+            // Syllable-first readings rank ahead of initial-first.
+            let mixedLimit = buffer.count <= 8 ? 24
+                : buffer.count <= 14 ? 6 : 3
+            let rankedUnits = mixedUnits(for: buffer).sorted {
+                let a = $0.first?.isSyllable == true ? 0 : 1
+                let b = $1.first?.isSyllable == true ? 0 : 1
+                if a != b { return a < b }
+                return $0.filter(\.isSyllable).count
+                    > $1.filter(\.isSyllable).count
+            }
+            for units in rankedUnits.prefix(mixedLimit) {
                 let rows = Engine.shared.mixed(units: units, limit: 10)
                 let candidates = rows.map {
                     Candidate(text: $0.0, consumed: buffer.count,
