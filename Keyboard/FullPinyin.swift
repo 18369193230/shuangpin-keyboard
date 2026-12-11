@@ -1,11 +1,11 @@
 import Foundation
 
-/// Full-pinyin front end for this branch.
+/// Full-pinyin front end.
 ///
-/// internally: a full-pinyin buffer is segmented into syllables,
-/// Engine candidates are mapped back to full-pinyin letter counts.
-/// That keeps the imported dictionary, learning tables and ranking
-/// only ever types full pinyin.
+/// Segments the typed letters into pinyin syllables. Dictionary
+/// codes are space-separated syllables ("ni hao"). Mixed readings
+/// run only when there is no complete syllable parse, or the
+/// primary parse does not consume the whole buffer.
 enum FullPinyin {
     struct Parse {
         /// Canonical syllables (aliases such as jv are stored as ju).
@@ -409,19 +409,21 @@ enum FullPinyin {
             }
         }
         let hasComplete = allParses.contains { $0.isComplete }
-        // Mixed reading: full syllables plus initials
-        // (bu+c+yong, ni+hao+m, n+h+ma).
-        for units in mixedUnits(for: buffer) {
-            let rows = Engine.shared.mixed(units: units, limit: 10)
-            let candidates = rows.map {
-                Candidate(text: $0.0, consumed: buffer.count,
-                          score: $0.1,
-                          engineCode: units.map(\.text)
-                              .joined(separator: " "))
+        // Mixed only when the letters are not a finished syllable
+        // reading. A complete parse owns the front; running mixed
+        // there inserted n+i+hao style words into nihao.
+        let unfinished = allParses.first?.tail.isEmpty == false
+        if !hasComplete || unfinished {
+            for units in mixedUnits(for: buffer) {
+                let rows = Engine.shared.mixed(units: units, limit: 10)
+                let candidates = rows.map {
+                    Candidate(text: $0.0, consumed: buffer.count,
+                              score: $0.1, engineCode: $0.2)
+                }
+                merge(candidates,
+                      primary: !hasComplete && result.isEmpty,
+                      earlyInsert: false)
             }
-            merge(candidates,
-                  primary: !hasComplete && result.isEmpty,
-                  earlyInsert: hasComplete, earlyLimit: 3)
         }
         // Abbreviation: initials only, zh/ch/sh kept or folded.
         // A complete syllable parse owns the front, so the

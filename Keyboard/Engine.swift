@@ -1114,6 +1114,30 @@ final class Engine {
         return rows
     }
 
+    private func queryRows3(sql: String, a: String, b: String,
+                            c: String, limit: Int) -> [(String, Int, String)] {
+        guard let db else { return [] }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK
+        else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(stmt, 1, a, -1, transient)
+        sqlite3_bind_text(stmt, 2, b, -1, transient)
+        sqlite3_bind_text(stmt, 3, c, -1, transient)
+        sqlite3_bind_int(stmt, 4, Int32(limit))
+        var rows: [(String, Int, String)] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let w = sqlite3_column_text(stmt, 0),
+               let code = sqlite3_column_text(stmt, 2) {
+                rows.append((String(cString: w),
+                             Int(sqlite3_column_int(stmt, 1)),
+                             String(cString: code)))
+            }
+        }
+        return rows
+    }
+
     private func queryRows(sql: String, bind: String,
                            limit: Int) -> [(String, Int, String)] {
         guard let db else { return [] }
@@ -1476,18 +1500,39 @@ final class Engine {
     /// Mixed reading: some units are full syllables, the rest are
     /// initials. Matches dictionary rows whose initials fit and
     /// whose syllables match every full-syllable unit in place.
+    /// Returns word, score and the dictionary pinyin code. The code
+    /// is what learning stores; the unit text is not a pinyin code.
     func mixed(units: [(text: String, isSyllable: Bool)],
-               limit: Int) -> [(String, Int)] {
+               limit: Int) -> [(String, Int, String)] {
         let flat = units.map {
             $0.isSyllable
                 ? Self.abbreviationKey(forPinyin: $0.text) ?? $0.text
                 : Self.flatInitial($0.text)
         }.joined(separator: " ")
+        var leading: [String] = []
+        for unit in units {
+            if unit.isSyllable { leading.append(unit.text) }
+            else { break }
+        }
+        let prefix = leading.joined(separator: " ")
         return locked {
-            var best: [String: Int] = [:]
-            for row in queryRows(
-                sql: "SELECT word, score, code FROM entries WHERE flat = ? ORDER BY score DESC LIMIT ?",
-                bind: flat, limit: limit * 4) {
+            let rows: [(String, Int, String)]
+            if prefix.isEmpty {
+                // No leading syllable to bound the scan. Take a
+                // wider flat slice so a mid-list word is not cut
+                // off before the syllable filter.
+                rows = queryRows(
+                    sql: "SELECT word, score, code FROM entries WHERE flat = ? ORDER BY score DESC LIMIT ?",
+                    bind: flat, limit: max(limit * 20, 200))
+            } else {
+                let start = prefix + " "
+                rows = queryRows3(
+                    sql: "SELECT word, score, code FROM entries WHERE code >= ? AND code < ? AND flat = ? ORDER BY score DESC LIMIT ?",
+                    a: start, b: start + "{", c: flat,
+                    limit: max(limit * 10, 80))
+            }
+            var best: [String: (Int, String)] = [:]
+            for row in rows {
                 let syllables = row.2.split(separator: " ").map(String.init)
                 guard syllables.count == units.count else { continue }
                 var ok = true
@@ -1495,9 +1540,11 @@ final class Engine {
                 where unit.isSyllable && unit.text != syllable {
                     ok = false; break
                 }
-                if ok { best[row.0] = max(best[row.0] ?? 0, row.1) }
+                if ok, best[row.0] == nil || best[row.0]!.0 < row.1 {
+                    best[row.0] = (row.1, row.2)
+                }
             }
-            return best.map { ($0.key, $0.value) }
+            return best.map { ($0.key, $0.value.0, $0.value.1) }
                 .sorted { $0.1 > $1.1 }.prefix(limit).map { $0 }
         }
     }
