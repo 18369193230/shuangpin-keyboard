@@ -317,6 +317,19 @@ enum FullPinyin {
                 for row in Engine.shared.pinyinSentences(parse.engineCode) {
                     add(row.0, bufferCount, row.1, parse.engineCode)
                 }
+                // Partial picks: nihaoma can commit 你好 first.
+                for length in stride(
+                    from: min(4, parse.syllables.count - 1),
+                    through: 1, by: -1) {
+                    let code = parse.syllables.prefix(length)
+                        .joined(separator: " ")
+                    let consumed = parse.syllableLengths
+                        .prefix(length).reduce(0, +)
+                    for row in Engine.shared.exactPinyin(
+                        code, limit: 8) {
+                        add(row.0, consumed, row.1, code)
+                    }
+                }
             }
         } else {
             let rows = Engine.shared.completePinyin(
@@ -408,6 +421,12 @@ enum FullPinyin {
             }
         }
         let hasComplete = allParses.contains { $0.isComplete }
+        if !hasComplete {
+            // No finished syllable reading: abbreviation/mixed is
+            // the reading. Tail-parse completions must not lead.
+            result = result.filter { $0.consumed != buffer.count }
+            seen = Set(result.map { "\($0.text)|\($0.consumed)" })
+        }
         // Mixed only when the letters are not a finished syllable
         // reading. A complete parse owns the front; running mixed
         // there inserted n+i+hao style words into nihao.
@@ -431,7 +450,7 @@ enum FullPinyin {
                               score: $0.1, engineCode: $0.2)
                 }
                 merge(candidates,
-                      primary: !hasComplete && result.isEmpty,
+                      primary: !hasComplete,
                       earlyInsert: false)
             }
         }
@@ -450,7 +469,7 @@ enum FullPinyin {
                 Candidate(text: $0.0, consumed: buffer.count,
                           score: $0.1, engineCode: tokens.joined(separator: " "))
             }
-            merge(candidates, primary: !hasComplete && result.isEmpty,
+            merge(candidates, primary: !hasComplete,
                   earlyInsert: false)
         }
         result = englishCandidate(
