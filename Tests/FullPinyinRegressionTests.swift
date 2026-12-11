@@ -176,6 +176,44 @@ final class FullPinyinRegressionTests: XCTestCase {
         XCTAssertEqual(firstText("nabian"), "那边")
     }
 
+    func testFullPinyinCoverage() throws {
+        requireDictionary()
+        // Common words, phrases, abbreviation, mixed, unfinished,
+        // ambiguous splits. Expectations are high-frequency
+        // dictionary items, not the reported symptom words.
+        let expectFirst = [
+            "nihao": "你好", "zhongguo": "中国", "women": "我们",
+            "beijing": "北京", "xiexie": "谢谢", "shenme": "什么",
+            "keyi": "可以", "meiyou": "没有",
+            "nh": "你好", "wm": "我们", "bj": "北京",
+            "xian": "先", "wanan": "晚安",
+        ]
+        var hits = 0
+        for (buffer, word) in expectFirst {
+            if firstText(buffer) == word { hits += 1 }
+            else {
+                XCTFail("\(buffer) first \(firstText(buffer) ?? "nil"), want \(word)")
+            }
+        }
+        XCTAssertEqual(hits, expectFirst.count)
+        // A complete syllable reading owns the front: the first
+        // candidate consumes the whole buffer, not a letter-pattern
+        // fragment.
+        for buffer in ["nihao", "beijing", "women", "shenme"] {
+            XCTAssertEqual(
+                FullPinyin.candidates(for: buffer).first?.consumed,
+                buffer.count, buffer)
+        }
+        // Unfinished syllable still predicts.
+        XCTAssertFalse(FullPinyin.candidates(for: "nih").isEmpty)
+        XCTAssertFalse(FullPinyin.candidates(for: "zhon").isEmpty)
+        XCTAssertTrue(FullPinyin.candidates(for: "nih")
+            .prefix(8).map(\.text).contains("你好"))
+        // Other syllable split stays reachable.
+        XCTAssertTrue(FullPinyin.candidates(for: "xian")
+            .map(\.text).contains("西安"))
+    }
+
     func testLearnedAbbreviationPhrase() throws {
         requireDictionary()
         let pattern = FullPinyin.patternParses(for: "nh")

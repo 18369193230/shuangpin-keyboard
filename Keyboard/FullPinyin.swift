@@ -345,46 +345,31 @@ enum FullPinyin {
         var queries: [(code: String, penalty: Int)] = []
         if parse.tail.isEmpty {
             queries.append((parse.engineCode, parse.penalty))
-        } else if parse.tail.count == 1 {
-            // One letter into the next syllable. z/c/s may still
-            // become zh/ch/sh, so query those initials too.
-            let keys: [String]
-            switch parse.tail {
-            case "z": keys = ["z", "v"]
-            case "c": keys = ["c", "i"]
-            case "s": keys = ["s", "u"]
-            default: keys = [parse.tail]
-            }
-            for (offset, key) in keys.enumerated() {
-                queries.append((parse.engineCode + key,
-                                parse.penalty + offset * 160))
-            }
-        } else if ["zh", "ch", "sh"].contains(parse.tail) {
-            // Bare retroflex initial: query by initial only, like
-            // the single-letter tail. Expanding to syllables cut
-            // chang/cheng/zhong off at the 12-completion cap.
-            let key = ["zh": "v", "ch": "i", "sh": "u"][parse.tail]!
-            queries.append((parse.engineCode + key,
-                            parse.penalty + 160))
         } else {
-            // Longer unfinished syllable (qio, zhon): complete it
-            // every way it can still go and merge the predictions.
-            let completions = syllables
-                .filter { $0.hasPrefix(parse.tail) && $0 != parse.tail }
-                .sorted {
-                    $0.count != $1.count
-                        ? $0.count < $1.count : $0 < $1
-                }
-                .prefix(12)
-            for completion in completions {
-                guard let code = naturalCode(for: completion) else { continue }
-                queries.append((parse.engineCode + code,
-                                parse.penalty + 320
-                                    + (completion.count - parse.tail.count) * 40))
+            // Unfinished syllable: complete it as pinyin, then
+            // look the completed syllable up. Do not query a
+            // double-pinyin initial code (v/i/u for zh/ch/sh);
+            // that ranking is a storage detail, not a reading.
+            var prefixes = [parse.tail]
+            switch parse.tail {
+            case "z": prefixes.append("zh")
+            case "c": prefixes.append("ch")
+            case "s": prefixes.append("sh")
+            default: break
             }
-            if queries.isEmpty, let initial = parse.tail.first {
-                queries.append((parse.engineCode + String(initial),
-                                parse.penalty + 320))
+            var completions: [String] = []
+            for prefix in prefixes {
+                completions.append(contentsOf: syllables.filter {
+                    $0.hasPrefix(prefix) && $0 != parse.tail
+                })
+            }
+            let ranked = completions.sorted {
+                if $0.count != $1.count { return $0.count < $1.count }
+                return $0 < $1
+            }
+            for completion in ranked.prefix(10) {
+                guard let code = naturalCode(for: completion) else { continue }
+                queries.append((parse.engineCode + code, parse.penalty))
             }
         }
 
@@ -482,15 +467,20 @@ enum FullPinyin {
                       earlyLimit: max(0, 3 - earlyInserted))
             }
         }
-        // Abbreviation （简拼 nh -> 你好） and mixed full+initial
-        // readings. Primary when no full-pinyin parse exists,
-        // secondary otherwise.
+        // Abbreviation and mixed readings. A complete syllable
+        // parse owns the front: letter-by-letter patterns are a
+        // different reading and must not be inserted ahead of it.
+        // They stay reachable after the full-buffer syllable
+        // candidates. With no complete parse (nh, zgrm) the
+        // abbreviation is the reading, and leads.
+        let hasComplete = allParses.contains { $0.isComplete }
         let patterns = patternParses(for: buffer)
         for (index, patternParse) in patterns.enumerated() {
+            let abbreviationOnly = !hasComplete
             merge(patternCandidates(for: patternParse,
                                     includeSentences: index == 0),
-                  primary: result.isEmpty && index == 0,
-                  earlyInsert: patternParse.penalty <= 120)
+                  primary: abbreviationOnly && result.isEmpty && index == 0,
+                  earlyInsert: false)
         }
         result = englishCandidate(
             for: buffer, into: result,
