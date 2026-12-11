@@ -12,11 +12,16 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Fetch bundled fallback dictionary
+      - name: Check bundled pinyin dictionary
         run: |
-          curl -fsSL --retry 5 --retry-delay 5 -o Keyboard/bundled.db https://jtcdm.xyz/fullpinyin/fullpinyin-standard.db
-          echo "97689e1b6054891c8e54963ffdb44a6a42f26de528353bb0138ab7fca41bc486  Keyboard/bundled.db" | shasum -a 256 -c -
-          ls -la Keyboard/bundled.db
+          test -f Keyboard/bundled.db
+          python3 - << 'PY'
+          import sqlite3
+          db = sqlite3.connect("Keyboard/bundled.db")
+          cols = [r[1] for r in db.execute("PRAGMA table_info(entries)")]
+          assert "initials" in cols and "flat" in cols, cols
+          print("bundled.db pinyin schema ok", db.execute("SELECT COUNT(*) FROM entries").fetchone())
+          PY
 
       - name: Generate project
         run: xcodegen generate
@@ -51,11 +56,16 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Fetch bundled fallback dictionary
+      - name: Check bundled pinyin dictionary
         run: |
-          curl -fsSL --retry 5 --retry-delay 5 -o Keyboard/bundled.db https://jtcdm.xyz/fullpinyin/fullpinyin-standard.db
-          echo "97689e1b6054891c8e54963ffdb44a6a42f26de528353bb0138ab7fca41bc486  Keyboard/bundled.db" | shasum -a 256 -c -
-          ls -la Keyboard/bundled.db
+          test -f Keyboard/bundled.db
+          python3 - << 'PY'
+          import sqlite3
+          db = sqlite3.connect("Keyboard/bundled.db")
+          cols = [r[1] for r in db.execute("PRAGMA table_info(entries)")]
+          assert "initials" in cols and "flat" in cols, cols
+          print("bundled.db pinyin schema ok", db.execute("SELECT COUNT(*) FROM entries").fetchone())
+          PY
 
       - name: Generate project
         run: xcodegen generate

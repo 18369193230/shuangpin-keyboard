@@ -67,43 +67,6 @@ enum FullPinyin {
 
     // MARK: - Natural-code conversion
 
-    private static let zeroInitialCodes: [String: String] = [
-        "a": "aa", "ai": "al", "an": "aj", "ang": "ah", "ao": "ak",
-        "e": "ee", "ei": "ez", "en": "ef", "eng": "eg", "er": "er",
-        "o": "oo", "ou": "ob",
-    ]
-
-    private static let finalCodes: [String: String] = [
-        "a": "a", "ai": "l", "an": "j", "ang": "h", "ao": "k",
-        "e": "e", "ei": "z", "en": "f", "eng": "g",
-        "i": "i", "ia": "w", "ian": "m", "iang": "d", "iao": "c",
-        "ie": "x", "in": "n", "ing": "y", "iong": "s", "iu": "q",
-        "o": "o", "ong": "s", "ou": "b",
-        "u": "u", "ua": "w", "uai": "y", "uan": "r", "uang": "d",
-        "ue": "t", "ui": "v", "un": "p", "uo": "o",
-        "v": "v", "ve": "t",
-    ]
-
-    static func naturalCode(for syllable: String) -> String? {
-        if let code = zeroInitialCodes[syllable] { return code }
-        let initials = ["zh", "ch", "sh", "b", "p", "m", "f", "d", "t",
-                        "n", "l", "g", "k", "h", "j", "q", "x", "r",
-                        "z", "c", "s", "y", "w"]
-        for initial in initials where syllable.hasPrefix(initial) {
-            let final = String(syllable.dropFirst(initial.count))
-            guard let finalCode = finalCodes[final] else { return nil }
-            let initialCode: String
-            switch initial {
-            case "zh": initialCode = "v"
-            case "ch": initialCode = "i"
-            case "sh": initialCode = "u"
-            default: initialCode = initial
-            }
-            return initialCode + finalCode
-        }
-        return nil
-    }
-
     // MARK: - Parsing
 
     // Single-entry memos: candidates, preview and the LLM request
@@ -176,13 +139,13 @@ enum FullPinyin {
             guard maxLength >= 1 else { return }
             for length in stride(from: maxLength, through: 1, by: -1) {
                 let typed = String(chars[index..<(index + length)])
-                guard let syllable = canonical(typed),
-                      let code = naturalCode(for: syllable)
-                else { continue }
+                guard let syllable = canonical(typed) else { continue }
+                let code = engineCode.isEmpty
+                    ? syllable : engineCode + " " + syllable
                 walk(index: index + length,
                      syllables: syllables + [syllable],
                      lengths: lengths + [length],
-                     engineCode: engineCode + code)
+                     engineCode: code)
             }
         }
 
@@ -210,9 +173,7 @@ enum FullPinyin {
         func evidence(_ parse: Parse) -> Int {
             guard parse.isComplete, !parse.engineCode.isEmpty
             else { return 0 }
-            let chars = Array(parse.engineCode)
-            let units = stride(from: 0, to: chars.count, by: 2)
-                .map { String(chars[$0..<min($0 + 2, chars.count)]) }
+            let units = parse.syllables
             var total = Engine.shared.bestExactScore(
                 for: parse.engineCode)
             for unit in units {
@@ -220,7 +181,7 @@ enum FullPinyin {
             }
             for index in units.indices.dropLast() {
                 total += Engine.shared.bestExactScore(
-                    for: units[index] + units[index + 1])
+                    for: units[index] + " " + units[index + 1])
             }
             return total / max(units.count, 1) - parse.penalty
         }
@@ -299,7 +260,7 @@ enum FullPinyin {
         }
         // Long abbreviation input: hand the initials to the model.
         if buffer.count >= 4,
-           !patternParses(for: buffer).isEmpty {
+           abbreviationTokens(buffer).count >= 2 {
             let spaced = buffer.map(String.init).joined(separator: " ")
             return ("\(spaced)（拼音首字母简拼，每字母一个音节）",
                     buffer.count)
@@ -342,48 +303,30 @@ enum FullPinyin {
 
     private static func candidates(for parse: Parse,
                                    bufferCount: Int) -> [Candidate] {
-        var queries: [(code: String, penalty: Int)] = []
-        if parse.tail.isEmpty {
-            queries.append((parse.engineCode, parse.penalty))
-        } else {
-            // Unfinished syllable: complete it as pinyin, then
-            // look the completed syllable up. Do not query a
-            // double-pinyin initial code (v/i/u for zh/ch/sh);
-            // that ranking is a storage detail, not a reading.
-            var prefixes = [parse.tail]
-            switch parse.tail {
-            case "z": prefixes.append("zh")
-            case "c": prefixes.append("ch")
-            case "s": prefixes.append("sh")
-            default: break
-            }
-            var completions: [String] = []
-            for prefix in prefixes {
-                completions.append(contentsOf: syllables.filter {
-                    $0.hasPrefix(prefix) && $0 != parse.tail
-                })
-            }
-            let ranked = completions.sorted {
-                if $0.count != $1.count { return $0.count < $1.count }
-                return $0 < $1
-            }
-            for completion in ranked.prefix(10) {
-                guard let code = naturalCode(for: completion) else { continue }
-                queries.append((parse.engineCode + code, parse.penalty))
-            }
-        }
-
         var result: [Candidate] = []
         var seen = Set<String>()
-        for query in queries {
-            for candidate in Engine.shared.candidates(for: query.code) {
-                guard let mapped = mapCandidate(
-                    candidate, parse: parse, queriedCode: query.code,
-                    bufferCount: bufferCount, penalty: query.penalty)
-                else { continue }
-                let key = "\(mapped.text)|\(mapped.consumed)"
-                guard seen.insert(key).inserted else { continue }
-                result.append(mapped)
+        func add(_ text: String, _ consumed: Int, _ score: Int, _ code: String) {
+            let key = "\(text)|\(consumed)"
+            guard seen.insert(key).inserted else { return }
+            result.append(Candidate(text: text, consumed: consumed,
+                                    score: score - parse.penalty,
+                                    engineCode: code))
+        }
+        if parse.tail.isEmpty {
+            for row in Engine.shared.exactPinyin(parse.engineCode, limit: 30) {
+                add(row.0, bufferCount, row.1, parse.engineCode)
+            }
+            if parse.syllables.count >= 2 {
+                for row in Engine.shared.pinyinSentences(parse.engineCode) {
+                    add(row.0, bufferCount, row.1, parse.engineCode)
+                }
+            }
+        } else {
+            let rows = Engine.shared.completePinyin(
+                prefix: parse.engineCode, tail: parse.tail, limit: 20)
+            let consumed = bufferCount
+            for row in rows {
+                add(row.0, consumed, row.1, parse.engineCode)
             }
         }
         return result
@@ -467,19 +410,19 @@ enum FullPinyin {
                       earlyLimit: max(0, 3 - earlyInserted))
             }
         }
-        // Abbreviation and mixed readings. A complete syllable
-        // parse owns the front: letter-by-letter patterns are a
-        // different reading and must not be inserted ahead of it.
-        // They stay reachable after the full-buffer syllable
-        // candidates. With no complete parse (nh, zgrm) the
-        // abbreviation is the reading, and leads.
+        // Abbreviation: initials only, zh/ch/sh kept or folded.
+        // A complete syllable parse owns the front, so the
+        // abbreviation of those syllables stays behind it.
+        // With no complete parse the abbreviation is the reading.
         let hasComplete = allParses.contains { $0.isComplete }
-        let patterns = patternParses(for: buffer)
-        for (index, patternParse) in patterns.enumerated() {
-            let abbreviationOnly = !hasComplete
-            merge(patternCandidates(for: patternParse,
-                                    includeSentences: index == 0),
-                  primary: abbreviationOnly && result.isEmpty && index == 0,
+        let tokens = abbreviationTokens(buffer)
+        if tokens.count >= 2 {
+            let abbr = Engine.shared.abbreviation(tokens, limit: 20)
+            let candidates = abbr.map {
+                Candidate(text: $0.0, consumed: buffer.count,
+                          score: $0.1, engineCode: tokens.joined(separator: " "))
+            }
+            merge(candidates, primary: !hasComplete && result.isEmpty,
                   earlyInsert: false)
         }
         result = englishCandidate(
@@ -514,274 +457,53 @@ enum FullPinyin {
     /// Single characters for the first syllable （单字 tab).
     static func singleCharacters(for buffer: String) -> [Candidate] {
         guard let parse = primaryParse(for: buffer),
-              let firstLength = parse.syllableLengths.first
-        else {
-            guard let first = buffer.first else { return [] }
-            return Engine.shared.patternCandidates(
-                pattern: initialPattern(for: first)).filter { $0.text.count == 1 }
-             .map {
-                Candidate(text: $0.text, consumed: 1, score: $0.score,
-                          engineCode: $0.engineCode)
+              let first = parse.syllables.first
+        else { return [] }
+        let length = parse.syllableLengths.first ?? 1
+        return Engine.shared.exactPinyin(first, limit: 40)
+            .filter { $0.0.count == 1 }
+            .map {
+                Candidate(text: $0.0, consumed: length, score: $0.1,
+                          engineCode: first)
+            }
+    }
+
+    /// Initials of the buffer, zh/ch/sh taken as one token when typed.
+    static func abbreviationTokens(_ buffer: String) -> [String] {
+        let chars = Array(buffer)
+        var tokens: [String] = []
+        var i = 0
+        while i < chars.count {
+            if i + 1 < chars.count, chars[i + 1] == "h",
+               "zcs".contains(chars[i]) {
+                tokens.append(String(chars[i]) + "h")
+                i += 2
+            } else {
+                tokens.append(String(chars[i]))
+                i += 1
             }
         }
-        return Engine.shared.singleCharacters(for: parse.engineCode)
-            .map {
-                Candidate(text: $0.text, consumed: firstLength,
-                          score: $0.score,
-                          engineCode: String(parse.engineCode.prefix(2)))
-            }
+        return tokens
     }
 
     /// Partial words for the expanded panel's 全部 tab.
     static func prefixPartialCandidates(
         for buffer: String, limit: Int
     ) -> [Candidate] {
-        guard let parse = primaryParse(for: buffer) else { return [] }
-        return Engine.shared
-            .prefixPartialCandidates(for: parse.engineCode, limit: limit)
-            .compactMap {
-                mapCandidate($0, parse: parse,
-                             queriedCode: parse.engineCode,
-                             bufferCount: buffer.count, penalty: 0)
+        guard let parse = primaryParse(for: buffer),
+              parse.syllables.count >= 2 else { return [] }
+        var result: [Candidate] = []
+        for length in stride(from: min(4, parse.syllables.count - 1),
+                              through: 1, by: -1) {
+            let code = parse.syllables.prefix(length).joined(separator: " ")
+            let consumed = parse.syllableLengths.prefix(length).reduce(0, +)
+            for row in Engine.shared.exactPinyin(code, limit: limit) {
+                result.append(Candidate(
+                    text: row.0, consumed: consumed, score: row.1,
+                    engineCode: code))
             }
-    }
-
-    // MARK: - Abbreviation （简拼） and mixed patterns
-
-    struct PatternParse {
-        let pattern: String
-        /// Typed letter count per unit, for mapping consumed
-        /// units back to typed letters.
-        let unitLengths: [Int]
-        let penalty: Int
-    }
-
-    /// GLOB unit for one typed initial. Flat/retroflex mix freely:
-    /// z stands for z or zh, c for c or ch, s for s or sh, so
-    /// "zssm" matches 这是什么 in a single query.
-    private static func initialPattern(for letter: Character) -> String {
-        switch letter {
-        case "z": return "[zv]?"
-        case "c": return "[ci]?"
-        case "s": return "[su]?"
-        default: return "\(letter)?"
         }
-    }
-
-    /// All ways to read typed letters as initials, where zh/ch/sh
-    /// may be typed in full as one initial: "shsm" reads as
-    /// sh+s+m （说什么） as well as s+h+s+m. Digraph readings
-    /// come first.
-    private static func initialsParses(
-        _ chars: [Character]
-    ) -> [(pattern: String, unitLengths: [Int])] {
-        var result: [(String, [Int])] = []
-        func walk(_ index: Int, _ pattern: String,
-                  _ lengths: [Int]) {
-            guard result.count < 8 else { return }
-            if index == chars.count {
-                result.append((pattern, lengths))
-                return
-            }
-            if index + 1 < chars.count, chars[index + 1] == "h" {
-                let digraph: String? = switch chars[index] {
-                case "z": "v?"
-                case "c": "i?"
-                case "s": "u?"
-                default: nil
-                }
-                if let digraph {
-                    walk(index + 2, pattern + digraph,
-                         lengths + [2])
-                }
-            }
-            walk(index + 1,
-                 pattern + initialPattern(for: chars[index]),
-                 lengths + [1])
-        }
-        walk(0, "", [])
         return result
     }
 
-    /// Abbreviation and mixed readings of the buffer:
-    /// - pure initials: nh, wm, zgrm
-    /// - full syllables + trailing initials: nihaom
-    /// - leading initials + full syllables: nhma
-    private static var patternMemo: [String: [PatternParse]] = [:]
-
-    static func patternParses(for buffer: String) -> [PatternParse] {
-        memoLock.lock(); defer { memoLock.unlock() }
-        if let memo = patternMemo[buffer] { return memo }
-        let result = computePatternParses(for: buffer)
-        if patternMemo.count >= 32 { patternMemo.removeAll() }
-        patternMemo[buffer] = result
-        return result
-    }
-
-    private static func computePatternParses(
-        for buffer: String
-    ) -> [PatternParse] {
-        let chars = Array(buffer)
-        guard chars.count >= 2 else { return [] }
-        var result: [PatternParse] = []
-        var seenPatterns = Set<String>()
-        func add(_ pattern: String, _ unitLengths: [Int],
-                 _ penalty: Int) {
-            if seenPatterns.contains(pattern) {
-                if let index = result.firstIndex(
-                    where: { $0.pattern == pattern }),
-                   penalty < result[index].penalty {
-                    result[index] = PatternParse(
-                        pattern: pattern, unitLengths: unitLengths,
-                        penalty: penalty)
-                }
-                return
-            }
-            seenPatterns.insert(pattern)
-            result.append(PatternParse(
-                pattern: pattern, unitLengths: unitLengths,
-                penalty: penalty))
-        }
-        // A vowel typed as a standalone initial is almost never
-        // intended: initials are consonants, a vowel letter means
-        // a full syllable is being typed. Without this, nssha
-        // reads as pure initials n+s+s+h+a （年深岁寒） instead of
-        // n+s+sha （你说啥/你是啥）, and niss as n+i+s+s instead
-        // of ni+s+s. Penalize each vowel-initial unit so mixed
-        // readings (penalty 80) win over pure-initial ones.
-        func vowelPenalty(_ letters: [Character],
-                          _ unitLengths: [Int]) -> Int {
-            var penalty = 0
-            var index = 0
-            for length in unitLengths {
-                if length == 1, index < letters.count,
-                   "aeiou".contains(letters[index]) {
-                    penalty += 120
-                }
-                index += length
-            }
-            return penalty
-        }
-        // Pure abbreviation. Capped: a 70-letter buffer is a full
-        // sentence, not initials, and pattern queries over it
-        // would only waste the keystroke.
-        if chars.count <= 24 {
-            for parse in initialsParses(chars) {
-                add(parse.pattern, parse.unitLengths,
-                    vowelPenalty(chars, parse.unitLengths))
-            }
-        }
-        // Full prefix + initial suffix, and initial prefix + full
-        // suffix. Suffix/prefix initial runs are capped at 6.
-        for split in 1..<chars.count {
-            let head = String(chars[..<split])
-            let tail = String(chars[split...])
-            if tail.count <= 6, head.count <= 36,
-               let parse = parses(for: head).first,
-               parse.isComplete {
-                for initials in initialsParses(Array(tail)) {
-                    add(parse.engineCode + initials.pattern,
-                        parse.syllableLengths + initials.unitLengths,
-                        80 + vowelPenalty(Array(tail),
-                                          initials.unitLengths))
-                }
-            }
-            if head.count <= 6, tail.count <= 36,
-               let parse = parses(for: tail).first,
-               parse.isComplete {
-                for initials in initialsParses(Array(head)) {
-                    add(initials.pattern + parse.engineCode,
-                        initials.unitLengths + parse.syllableLengths,
-                        80 + vowelPenalty(Array(head),
-                                          initials.unitLengths))
-                }
-            }
-        }
-
-        // Interleaved full syllables and initials anywhere:
-        // bu+c+yong （不常用）, ni+h+ma. The head/tail splits above
-        // cannot express an initial in the middle, so bucyong
-        // fell back to pure-initial beam garbage （不才用哦你个）.
-        var mixedVisited = Set<String>()
-        func walkMixed(_ index: Int, _ pattern: String,
-                       _ lengths: [Int], _ initials: Int,
-                       _ fulls: Int, _ penalty: Int) {
-            let state = "\(index)|\(pattern)|"
-                + lengths.map(String.init).joined(separator: ",")
-                + "|\(initials > 0)|\(fulls > 0)"
-            guard mixedVisited.insert(state).inserted else { return }
-            if index == chars.count {
-                if initials > 0, fulls > 0 {
-                    add(pattern, lengths, penalty)
-                }
-                return
-            }
-            guard lengths.count < 8 else { return }
-            // Full syllable first (longest match).
-            let maxLength = min(6, chars.count - index)
-            for length in stride(from: maxLength, through: 2, by: -1) {
-                let typed = String(chars[index..<(index + length)])
-                guard let syllable = canonical(typed),
-                      let code = naturalCode(for: syllable)
-                else { continue }
-                walkMixed(index + length, pattern + code,
-                          lengths + [length], initials, fulls + 1,
-                          penalty)
-            }
-            // Digraph initial typed in full: zh/ch/sh.
-            if index + 1 < chars.count, chars[index + 1] == "h" {
-                let digraph: String? = switch chars[index] {
-                case "z": "v?"
-                case "c": "i?"
-                case "s": "u?"
-                default: nil
-                }
-                if let digraph {
-                    walkMixed(index + 2, pattern + digraph,
-                              lengths + [2], initials + 1, fulls,
-                              penalty + 60)
-                }
-            }
-            // Single initial.
-            let letter = chars[index]
-            walkMixed(index + 1,
-                      pattern + initialPattern(for: letter),
-                      lengths + [1], initials + 1, fulls,
-                      penalty + 60
-                          + ("aeiou".contains(letter) ? 120 : 0))
-        }
-        if chars.count <= 24 {
-            walkMixed(0, "", [], 0, 0, 0)
-        }
-
-        // Stable by insertion order on penalty ties, so digraph
-        // readings (sh as one initial) stay ahead of split ones.
-        return result.enumerated()
-            .sorted {
-                if $0.element.penalty != $1.element.penalty {
-                    return $0.element.penalty < $1.element.penalty
-                }
-                return $0.offset < $1.offset
-            }
-            .prefix(5).map { $0.element }
-    }
-
-    private static func patternCandidates(
-        for patternParse: PatternParse,
-        includeSentences: Bool = true
-    ) -> [Candidate] {
-        Engine.shared.patternCandidates(
-            pattern: patternParse.pattern,
-            includeSentences: includeSentences)
-            .map { candidate in
-                let units = min(candidate.consumed,
-                                patternParse.unitLengths.count)
-                let consumed = patternParse.unitLengths
-                    .prefix(units).reduce(0, +)
-                return Candidate(
-                    text: candidate.text, consumed: consumed,
-                    score: candidate.score - patternParse.penalty,
-                    engineCode: candidate.engineCode)
-            }
-    }
 }

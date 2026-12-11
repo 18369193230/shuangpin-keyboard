@@ -53,26 +53,13 @@ final class FullPinyinRegressionTests: XCTestCase {
                        [2, 5, 7])
     }
 
-    func testPatternParsesAbbreviations() {
-        XCTAssertFalse(FullPinyin.patternParses(for: "nh").isEmpty)
-        XCTAssertFalse(FullPinyin.patternParses(for: "zgrm").isEmpty)
-        // Flat/retroflex mix in one pattern.
-        XCTAssertTrue(FullPinyin.patternParses(for: "zssm")
-            .contains { $0.pattern.contains("[zv]") })
-        // Digraph typed in full at any position.
-        XCTAssertFalse(FullPinyin.patternParses(for: "shsm").isEmpty)
-        XCTAssertFalse(FullPinyin.patternParses(for: "sshm").isEmpty)
-        // Interleaved initial: bu+c+yong.
-        XCTAssertFalse(FullPinyin.patternParses(for: "bucyong")
-            .isEmpty)
-    }
-
-    func testPatternParsesDeterministic() {
-        let a = FullPinyin.patternParses(for: "nssha")
-            .map { "\($0.pattern)|\($0.penalty)" }
-        let b = FullPinyin.patternParses(for: "nssha")
-            .map { "\($0.pattern)|\($0.penalty)" }
-        XCTAssertEqual(a, b)
+    func testAbbreviationTokens() {
+        XCTAssertEqual(FullPinyin.abbreviationTokens("nh"), ["n", "h"])
+        XCTAssertEqual(FullPinyin.abbreviationTokens("zgrm"), ["z", "g", "r", "m"])
+        XCTAssertEqual(FullPinyin.abbreviationTokens("zhg"), ["zh", "g"])
+        XCTAssertEqual(FullPinyin.abbreviationTokens("shsm"), ["sh", "s", "m"])
+        XCTAssertEqual(FullPinyin.abbreviationTokens("bucyong"),
+                       ["b", "u", "c", "y", "o", "n", "g"])
     }
 
     // MARK: Candidates (dictionary required)
@@ -166,13 +153,13 @@ final class FullPinyinRegressionTests: XCTestCase {
         XCTAssertEqual(
             FullPinyin.primaryParse(for: "wuanan")?.syllables,
             ["wu", "an", "an"])
-        Engine.shared.learnPhrase(code: "wuajaj", text: "午安安")
+        Engine.shared.learnPhrase(code: "wu an an", text: "午安安")
         XCTAssertEqual(firstText("wuanan"), "午安安")
     }
 
     func testAbbreviationLearningDoesNotPolluteFullPinyin() throws {
         requireDictionary()
-        Engine.shared.learnPhrase(code: "n?b?", text: "牛逼")
+        Engine.shared.learnPhrase(code: "n b", text: "牛逼")
         XCTAssertEqual(firstText("nabian"), "那边")
     }
 
@@ -216,9 +203,7 @@ final class FullPinyinRegressionTests: XCTestCase {
 
     func testLearnedAbbreviationPhrase() throws {
         requireDictionary()
-        let pattern = FullPinyin.patternParses(for: "nh")
-            .first?.pattern ?? "n?h?"
-        Engine.shared.learnPhrase(code: pattern, text: "你好")
+        Engine.shared.learnPhrase(code: "n h", text: "你好")
         XCTAssertEqual(firstText("nh"), "你好")
     }
 }

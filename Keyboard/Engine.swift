@@ -227,8 +227,7 @@ final class Engine {
         var migratedPhrases = false
         for (code, phrases) in userPhrases
         where !code.contains("?") && !code.contains("[") {
-            guard let pattern = Self.patternKey(
-                forNaturalCode: code) else { continue }
+            guard let pattern = Self.abbreviationKey(forPinyin: code) else { continue }
             for (text, count) in phrases
             where (userPhrases[pattern]?[text] ?? 0) < count {
                 userPhrases[pattern, default: [:]][text] = count
@@ -394,7 +393,7 @@ final class Engine {
         pairWordCache.removeAll()
         shortPrefixCache.removeAll()
         assocCache.removeAll()
-        naturalCodeCache.removeAll()
+        pinyinCodeCache.removeAll()
         if let db { sqlite3_close(db) }
         db = nil
         let path = dictionaryURL(id: id).path
@@ -407,6 +406,18 @@ final class Engine {
             return false
         }
         db = handle
+        // Old natural-code databases have no initials column.
+        // Refuse them so the caller re-seeds the pinyin bundled db.
+        var stmt: OpaquePointer?
+        let ok = sqlite3_prepare_v2(
+            handle, "SELECT initials FROM entries LIMIT 1",
+            -1, &stmt, nil) == SQLITE_OK
+        sqlite3_finalize(stmt)
+        if !ok {
+            sqlite3_close(handle)
+            db = nil
+            return false
+        }
         UserDefaults.standard.set(id, forKey: "active_dict_id")
         return true
     }
@@ -980,7 +991,7 @@ final class Engine {
             pairWordCache.removeAll()
             shortPrefixCache.removeAll()
             assocCache.removeAll()
-            naturalCodeCache.removeAll()
+            pinyinCodeCache.removeAll()
             if let db { sqlite3_close(db) }
             db = nil
             do {
@@ -1059,7 +1070,7 @@ final class Engine {
         fuzzyCache.removeAll()
         pairWordCache.removeAll()
         assocCache.removeAll()
-        naturalCodeCache.removeAll()
+        pinyinCodeCache.removeAll()
     }
 
     private var stmtCache: [String: OpaquePointer] = [:]
@@ -1070,13 +1081,41 @@ final class Engine {
     /// word -> dictionary codes, for the read-time phrase filter.
     /// Dictionary-derived: dropped with the other caches on swap
     /// and memory warning. Only touched under access.
-    private var naturalCodeCache: [String: [String]] = [:]
+    private var pinyinCodeCache: [String: [String]] = [:]
 
     private func cachedRows(_ key: String,
                             _ fetch: () -> [(String, Int)]) -> [(String, Int)] {
         if let hit = queryCache[key] { return hit }
         let rows = fetch()
         queryCache[key] = rows
+        return rows
+    }
+
+    private func queryRange(sql: String, lower: String, upper: String,
+                            limit: Int) -> [(String, Int)] {
+        guard let db else { return [] }
+        let stmt: OpaquePointer?
+        if let cached = stmtCache[sql] {
+            stmt = cached
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+        } else {
+            var prepared: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &prepared, nil) == SQLITE_OK
+            else { return [] }
+            stmt = prepared
+            stmtCache[sql] = prepared
+        }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(stmt, 1, lower, -1, transient)
+        sqlite3_bind_text(stmt, 2, upper, -1, transient)
+        sqlite3_bind_int(stmt, 3, Int32(limit))
+        var rows: [(String, Int)] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let cText = sqlite3_column_text(stmt, 0) {
+                rows.append((String(cString: cText), Int(sqlite3_column_int(stmt, 1))))
+            }
+        }
         return rows
     }
 
@@ -1141,305 +1180,6 @@ final class Engine {
         return result
     }
 
-
-    // MARK: - Abbreviation （简拼） pattern candidates
-
-    /// Rows whose code matches a GLOB pattern, e.g. "n?h?" for nh
-    /// （你好） and "[zv]?[su]?" for zs （这是/只是/暂时…): one query
-    /// covers every flat/retroflex reading of the initials, ranked
-    /// together by score. codeLength is units * 2.
-    private func patternRows(_ pattern: String, codeLength: Int,
-                             limit: Int) -> [(String, Int)] {
-        cachedRows("a|\(pattern)|\(limit)") {
-            guard let db else { return [] }
-            // Range-bound by the literal prefix so idx_code can
-            // seek instead of scanning the whole dictionary
-            // (768k rows on the extended dict made typing lag
-            // on iPhone 13). Patterns starting with a class
-            // ([zv]?) get two ranges via the first letters.
-            let sql = """
-                SELECT word, score FROM entries
-                WHERE code >= ? AND code < ?
-                  AND length(code) = ? AND code GLOB ?
-                ORDER BY score DESC LIMIT ?
-                """
-            let stmt: OpaquePointer?
-            if let cached = stmtCache[sql] {
-                stmt = cached
-                sqlite3_reset(stmt)
-                sqlite3_clear_bindings(stmt)
-            } else {
-                var prepared: OpaquePointer?
-                guard sqlite3_prepare_v2(db, sql, -1, &prepared, nil)
-                        == SQLITE_OK else { return [] }
-                stmt = prepared
-                stmtCache[sql] = prepared
-            }
-            let transient = unsafeBitCast(
-                -1, to: sqlite3_destructor_type.self)
-            func runQuery(lower: String, upper: String)
-                -> [(String, Int)] {
-                sqlite3_reset(stmt)
-                sqlite3_clear_bindings(stmt)
-                sqlite3_bind_text(stmt, 1, lower, -1, transient)
-                sqlite3_bind_text(stmt, 2, upper, -1, transient)
-                sqlite3_bind_int(stmt, 3, Int32(codeLength))
-                sqlite3_bind_text(stmt, 4, pattern, -1, transient)
-                sqlite3_bind_int(stmt, 5, Int32(limit))
-                var rows: [(String, Int)] = []
-                while sqlite3_step(stmt) == SQLITE_ROW {
-                    if let cText = sqlite3_column_text(stmt, 0) {
-                        rows.append((String(cString: cText),
-                                     Int(sqlite3_column_int(stmt, 1))))
-                    }
-                }
-                return rows
-            }
-            var prefix = ""
-            for ch in pattern {
-                if ch == "?" || ch == "[" { break }
-                prefix.append(ch)
-            }
-            if prefix.isEmpty, pattern.hasPrefix("["),
-               let close = pattern.firstIndex(of: "]") {
-                // Class first unit ([ci]?): one narrow range per
-                // letter, merged. A single c...i range scanned
-                // seven initials' rows.
-                let letters = pattern[
-                    pattern.index(after: pattern.startIndex)..<close]
-                var best: [String: Int] = [:]
-                for letter in letters {
-                    let lower = String(letter)
-                    let upper = String(UnicodeScalar(
-                        letter.unicodeScalars.first!.value + 1)!)
-                    for row in runQuery(lower: lower, upper: upper) {
-                        best[row.0] = max(best[row.0] ?? 0, row.1)
-                    }
-                }
-                return best.map { ($0.key, $0.value) }
-                    .sorted { $0.1 > $1.1 }
-                    .prefix(limit).map { $0 }
-            }
-            let upper = prefix.isEmpty ? "{" : prefix + "{"
-            let rows = runQuery(lower: prefix, upper: upper)
-            return rows
-        }
-    }
-
-    /// Split a pattern into per-syllable units: an exact unit is
-    /// two code letters ("ni"), an initial unit is a letter or a
-    /// flat/retroflex class plus "?" ("n?", "[zv]?").
-    static func patternUnits(_ pattern: String) -> [String] {
-        var units: [String] = []
-        var rest = Substring(pattern)
-        while !rest.isEmpty {
-            if rest.first == "[",
-               let close = rest.firstIndex(of: "]") {
-                let end = rest.index(after: close)
-                let after = end < rest.endIndex
-                    ? rest.index(after: end) : end
-                units.append(String(rest[..<after]))
-                rest = rest[after...]
-            } else {
-                units.append(String(rest.prefix(2)))
-                rest = rest.dropFirst(2)
-            }
-        }
-        return units
-    }
-
-    /// Candidates for an abbreviation/mixed pattern: one unit per
-    /// syllable ("n?h?" = nh, "nihkm?" = nihao+m, "[zv]?[su]?" =
-    /// zs with flat/retroflex mixed). Exact pattern words first,
-    /// then a beam sentence over the units for long input, then
-    /// partial words. Candidate.consumed counts units; the caller
-    /// maps units back to typed letters. engineCode carries the
-    /// pattern itself so phrase learning is keyed by the
-    /// abbreviation typed.
-    func patternCandidates(pattern: String,
-                           includeSentences: Bool = true) -> [Candidate] {
-        access.lock(); defer { access.unlock() }
-        let unitStrings = Self.patternUnits(pattern)
-        let units = unitStrings.count
-        guard units >= 1 else { return [] }
-        var result: [Candidate] = []
-        var seen = Set<String>()
-        func add(_ text: String, _ consumedUnits: Int, _ score: Int) {
-            let key = "\(text)|\(consumedUnits)"
-            guard seen.insert(key).inserted else { return }
-            result.append(Candidate(
-                text: text, consumed: consumedUnits, score: score,
-                engineCode: unitStrings.prefix(consumedUnits).joined()))
-        }
-        func boosted(_ rows: [(String, Int)]) -> [(String, Int)] {
-            rows.map { ($0.0, $0.1 + userBoost($0.0)) }
-                .sorted { $0.1 > $1.1 }
-        }
-        trackCodes.insert(pattern.hashValue)
-        if let phrases = mergedPhrases(for: pattern) {
-            for (text, count) in phrases
-                .sorted(by: { $0.value > $1.value }).prefix(3) {
-                add(text, units, 100_000 + count)
-            }
-        }
-        // A few chat-common phrases raw dictionary scores bury
-        // under abbreviation collisions (nh: 女孩/你会 above 你好）.
-        let boosts = Self.abbreviationBoosts[pattern] ?? [:]
-        let exactRows = Array(
-            boosted(patternRows(pattern, codeLength: units * 2,
-                                limit: 60))
-                .map { ($0.0, $0.1 + (boosts[$0.0] ?? 0)) }
-                .sorted { $0.1 > $1.1 }
-                .prefix(30))
-        // Chat-common phrases first: behind ten exact rows they
-        // were invisible (slm 睡了吗 under 所罗门/死了吗/...).
-        for phrase in Self.abbreviationPhrases[pattern] ?? [] {
-            add(phrase, units, 90_000)
-        }
-        // Five exact rows, then beam sentences, then the rest:
-        // ten exact rows buried every sentence candidate.
-        for row in exactRows.prefix(units >= 3 ? 5 : 30) {
-            add(row.0, units, row.1)
-        }
-        if units >= 2, includeSentences {
-            for sentence in patternSentences(pattern).prefix(5) {
-                add(sentence.0, units, sentence.1)
-            }
-        }
-        if units >= 3 {
-            for row in exactRows.dropFirst(5) {
-                add(row.0, units, row.1)
-            }
-        }
-        if units >= 2 {
-            for length in stride(
-                from: min(4, units - 1), through: 1, by: -1) {
-                let sub = unitStrings.prefix(length).joined()
-                for row in boosted(patternRows(
-                    sub, codeLength: length * 2, limit: 16)).prefix(8) {
-                    add(row.0, length, row.1)
-                }
-            }
-        }
-        return Array(result.prefix(60))
-    }
-
-    private static let abbreviationPhrases: [String: [String]] = [
-        "n?[zv]?g?[su]?m?": ["你在干什么"],
-        "n?[zv]?g?m?": ["你在干嘛"],
-        "n?z?n?l?": ["你在哪"],
-        "w?b?[zv]?d?": ["我不知道"],
-        "m?[su]?m?": ["没什么"],
-        "[zv]?m?l?": ["怎么了"],
-        "w?[su]?m?": ["为什么"],
-        "[zv]?m?b?": ["怎么办"],
-        "w?x?n?l?": ["我想你了"],
-        "[ci]?f?l?m?": ["吃饭了吗"],
-        "[su]?l?m?": ["睡了吗"],
-        "w?a?n?": ["我爱你"],
-        "d?b?q?": ["对不起"],
-        "w?f?l?": ["我服了"],
-        "m?g?x?": ["没关系"],
-        "d?y?x?": ["等一下"],
-        "m?[su]?d?": ["马上到"],
-        "w?d?l?": ["我到了"],
-        "n?d?l?m?": ["你到了吗"],
-        "n?h?m?": ["你好吗"],
-        "x?x?n?": ["谢谢你"],
-        // niss (ni + s + s) and nss: 你说啥 is absent from the
-        // standard dictionary and buried at rank ~15 even in the
-        // extended one; beam segments （说啥/啥） are cut from the
-        // pool, so importing the big dictionary does not fix it.
-        "ni[su]?[su]?": ["你说啥"],
-        "n?[su]?[su]?": ["你说啥"],
-    ]
-
-    private static let abbreviationBoosts: [String: [String: Int]] = [
-        "n?h?": ["你好": 400],
-        "x?x?": ["谢谢": 100],
-        "x?t?": ["系统": 800],
-        "[zv]?t?": ["昨天": 600],
-        "l?[su]?": ["老师": 900],
-        "j?[su]?": ["结束": 900],
-        "d?n?": ["电脑": 400],
-        "[su]?j?": ["手机": 400],
-        "[zv]?d?l?": ["知道了": 800],
-    ]
-
-    /// Beam sentence over abbreviation units, mirroring
-    /// bestSentences: word rows per segment length, pair bonuses
-    /// for dictionary phrases and learned bigrams.
-    private func patternSentences(
-        _ pattern: String
-    ) -> [(String, Int)] {
-        let unitStrings = Self.patternUnits(pattern)
-        let units = unitStrings.count
-        // (capped score, text, last segment, raw score sum). The
-        // cap flattens most segment scores to the same value, so
-        // ties are broken by the uncapped sum instead of by
-        // generation order.
-        var dp: [[(Int, String, String, Int)]] = Array(
-            repeating: [], count: units + 1)
-        dp[0] = [(0, "", "", 0)]
-        var pairMemo: [String: Int] = [:]
-        for i in 0..<units {
-            var rowsByLength: [Int: [(String, Int, Int)]] = [:]
-            for length in 1...4 where i + length <= units {
-                let sub = unitStrings[i..<(i + length)].joined()
-                rowsByLength[length] = Array(
-                    patternRows(sub, codeLength: length * 2, limit: 32)
-                        .map { ($0.0, min($0.1, 5700)
-                            + userBoost($0.0) - 8500, $0.1) }
-                        .sorted {
-                            if $0.1 != $1.1 { return $0.1 > $1.1 }
-                            return $0.2 > $1.2
-                        }.prefix(12))
-            }
-            for current in dp[i] {
-                for length in 1...4 {
-                    let j = i + length
-                    if j > units { break }
-                    for row in rowsByLength[length] ?? [] {
-                        var bonus = 0
-                        if !current.2.isEmpty {
-                            let pairKey = current.2 + "\u{1}" + row.0
-                            if let memo = pairMemo[pairKey] {
-                                bonus = memo
-                            } else {
-                                if isDictionaryWord(current.2 + row.0) {
-                                    bonus += 2500
-                                }
-                                trackPrevs.insert(current.2.hashValue)
-                                if let count = bigrams[current.2]?[row.0] {
-                                    bonus += min(count, 4) * 700
-                                }
-                                pairMemo[pairKey] = bonus
-                            }
-                        }
-                        dp[j].append((current.0 + row.1 + bonus,
-                                      current.1 + row.0, row.0,
-                                      current.3 + row.2))
-                    }
-                }
-            }
-            if i + 1 <= units {
-                dp[i + 1] = Array(dp[i + 1]
-                    .sorted {
-                        if $0.0 != $1.0 { return $0.0 > $1.0 }
-                        return $0.3 > $1.3
-                    }.prefix(40))
-            }
-        }
-        var seen = Set<String>()
-        return dp[units]
-            .map { ($0.0 + userBoost($0.1), $0.1, $0.3) }
-            .sorted {
-                if $0.0 != $1.0 { return $0.0 > $1.0 }
-                return $0.2 > $1.2
-            }.filter {
-                !$0.1.isEmpty && seen.insert($0.1).inserted
-            }.prefix(5).map { ($0.1, $0.0) }
-    }
 
     private func exact(_ code: String, limit: Int) -> [(String, Int)] {
         cachedRows("e|\(code)|\(limit)") {
@@ -2248,21 +1988,138 @@ final class Engine {
     /// composed sentence with no dictionary entry of its own.
     /// Pattern key for a natural code: initials of each syllable
     /// pair, flat/retroflex merged (nihk -> n?h?).
-    static func patternKey(forNaturalCode code: String) -> String? {
-        let chars = Array(code)
-        guard chars.count >= 2, chars.count % 2 == 0,
-              chars.allSatisfy({ $0.isLetter }) else { return nil }
-        var pattern = ""
-        for index in stride(from: 0, to: chars.count, by: 2) {
-            switch chars[index] {
-            case "z": pattern += "[zv]?"
-            case "c": pattern += "[ci]?"
-            case "s": pattern += "[su]?"
-            default: pattern += "\(chars[index])?"
+    // MARK: - Full-pinyin queries
+    // code is space-separated syllables ("ni hao"). initials keeps
+    // zh/ch/sh ("zh g"); flat folds them ("z g"). Natural codes are
+    // not used.
+
+    func exactPinyin(_ code: String, limit: Int) -> [(String, Int)] {
+        guard !code.isEmpty else { return [] }
+        return locked {
+            query(sql: "SELECT word, score FROM entries WHERE code = ? ORDER BY score DESC LIMIT ?",
+                  bind: code, limit: limit)
+        }
+    }
+
+    /// Words whose next syllable starts with `tail`. Ranked by
+    /// dictionary score, not by spelling order.
+    func completePinyin(prefix: String, tail: String,
+                        limit: Int) -> [(String, Int)] {
+        let start = prefix.isEmpty ? tail : prefix + " " + tail
+        let end = start + "{"
+        return locked {
+            queryRange(sql: "SELECT word, score FROM entries WHERE code >= ? AND code < ? ORDER BY score DESC LIMIT ?",
+                       lower: start, upper: end, limit: limit)
+        }
+    }
+
+    func abbreviation(_ tokens: [String], limit: Int) -> [(String, Int)] {
+        guard !tokens.isEmpty else { return [] }
+        let full = tokens.joined(separator: " ")
+        let flat = tokens.map { Self.flatInitial($0) }.joined(separator: " ")
+        return locked {
+            var best: [String: Int] = [:]
+            for row in query(sql: "SELECT word, score FROM entries WHERE initials = ? ORDER BY score DESC LIMIT ?",
+                             bind: full, limit: limit) {
+                best[row.0] = max(best[row.0] ?? 0, row.1)
+            }
+            if flat != full {
+                for row in query(sql: "SELECT word, score FROM entries WHERE flat = ? ORDER BY score DESC LIMIT ?",
+                                 bind: flat, limit: limit) {
+                    best[row.0] = max(best[row.0] ?? 0, row.1)
+                }
+            }
+            let boosts = Self.abbreviationBoosts[flat] ?? [:]
+            return best.map { ($0.key, $0.value + (boosts[$0.key] ?? 0)) }
+                .sorted { $0.1 > $1.1 }
+                .prefix(limit).map { $0 }
+        }
+    }
+
+    func pinyinSentences(_ code: String) -> [(String, Int)] {
+        let syllables = code.split(separator: " ").map(String.init)
+        guard syllables.count >= 2 else { return [] }
+        return locked { beamSentences(syllables) }
+    }
+
+    func pinyinCodes(forWord word: String) -> [String] {
+        locked { cachedPinyinCodes(word) }
+    }
+
+    private func cachedPinyinCodes(_ word: String) -> [String] {
+        if let hit = pinyinCodeCache[word] { return hit }
+        let codes = query(sql: "SELECT code, score FROM entries WHERE word = ? ORDER BY score DESC LIMIT ?",
+                          bind: word, limit: 16).map { $0.0 }
+        if pinyinCodeCache.count >= 256 { pinyinCodeCache.removeAll() }
+        pinyinCodeCache[word] = codes
+        return codes
+    }
+
+    private static func flatInitial(_ token: String) -> String {
+        switch token {
+        case "zh": return "z"
+        case "ch": return "c"
+        case "sh": return "s"
+        default: return token
+        }
+    }
+
+    private static let abbreviationBoosts: [String: [String: Int]] = [
+        "n h": ["你好": 800],
+        "w m": ["我们": 400],
+        "b j": ["北京": 400],
+        "x x": ["谢谢": 200],
+        "s m": ["什么": 400],
+        "z m": ["怎么": 400],
+        "k y": ["可以": 200],
+        "m y": ["没有": 200],
+    ]
+
+    private func beamSentences(_ syllables: [String]) -> [(String, Int)] {
+        let n = syllables.count
+        var dp: [[(Int, String, String)]] = Array(repeating: [], count: n + 1)
+        dp[0] = [(0, "", "")]
+        var rowsBySpan: [String: [(String, Int)]] = [:]
+        func rows(_ i: Int, _ length: Int) -> [(String, Int)] {
+            let key = "\(i)|\(length)"
+            if let hit = rowsBySpan[key] { return hit }
+            let code = syllables[i..<(i + length)].joined(separator: " ")
+            let got = exact(code, limit: 8).map {
+                ($0.0, $0.1 + userBoost($0.0) - 8500
+                    + min(max(0, $0.0.count - 1), 2) * 2000)
+            }
+            rowsBySpan[key] = got
+            return got
+        }
+        for i in 0..<n {
+            for length in 1...min(4, n - i) {
+                let got = rows(i, length)
+                for current in dp[i] {
+                    for row in got {
+                        dp[i + length].append((
+                            current.0 + row.1, current.1 + row.0, row.0))
+                    }
+                }
+            }
+            if i + 1 <= n {
+                dp[i + 1] = Array(dp[i + 1].sorted { $0.0 > $1.0 }.prefix(40))
             }
         }
-        return pattern
+        var seen = Set<String>()
+        return dp[n].map { ($0.0 + userBoost($0.1), $0.1) }
+            .sorted { $0.0 > $1.0 }
+            .filter { !$0.1.isEmpty && seen.insert($0.1).inserted }
+            .prefix(5).map { ($0.1, $0.0) }
     }
+
+    /// Abbreviation key for a full-pinyin code: "ni hao" -> "n h".
+    /// zh/ch/sh fold to z/c/s so both typings share one memory.
+    static func abbreviationKey(forPinyin code: String) -> String? {
+        let parts = code.split(separator: " ").map(String.init)
+        guard parts.count >= 1, parts.allSatisfy({ !$0.isEmpty }) else { return nil }
+        return parts.map { flatInitial($0) }.joined(separator: " ")
+    }
+
 
     /// Phrases learned under either key form (natural code or
     /// abbreviation pattern), merged taking the higher count, so
@@ -2280,7 +2137,7 @@ final class Engine {
             // must not resurface. Sentences with no dictionary
             // code （午安安） stay.
             merged = merged.filter { text, _ in
-                let codes = naturalCodes(forWord: text)
+                let codes = cachedPinyinCodes(text)
                 return codes.isEmpty || codes.contains(key)
             }
         }
@@ -2290,7 +2147,7 @@ final class Engine {
             // this pattern key; do not scan every natural-code key.
             alternate = nil
         } else {
-            alternate = Self.patternKey(forNaturalCode: key)
+            alternate = Self.abbreviationKey(forPinyin: key)
         }
         if let alternate, let phrases = userPhrases[alternate] {
             // The pattern key is lossy: n?b? holds every word
@@ -2303,7 +2160,7 @@ final class Engine {
             // picked under (already in userPhrases[key]); length
             // matching is not enough, that is what let 牛逼 leak.
             for (text, count) in phrases {
-                let codes = naturalCodes(forWord: text)
+                let codes = cachedPinyinCodes(text)
                 guard codes.contains(key) else { continue }
                 merged[text] = max(merged[text] ?? 0, count)
             }
@@ -2317,7 +2174,7 @@ final class Engine {
     func canLearnPhrase(_ text: String,
                         underExactCode code: String) -> Bool {
         locked {
-            let codes = naturalCodes(forWord: text)
+            let codes = cachedPinyinCodes(text)
             return codes.isEmpty || codes.contains(code)
         }
     }
@@ -2331,12 +2188,11 @@ final class Engine {
         // abbreviation picks recognize each other. Polyphonic
         // words get every dictionary code, not only the top one.
         if code.contains("?") || code.contains("[") {
-            for natural in naturalCodes(forWord: text) {
+            for natural in cachedPinyinCodes(text) {
                 userPhrases[natural, default: [:]][text,
                     default: 0] += 1
             }
-        } else if let pattern = Self.patternKey(
-            forNaturalCode: code) {
+        } else if let pattern = Self.abbreviationKey(forPinyin: code) {
             userPhrases[pattern, default: [:]][text,
                 default: 0] += 1
         }
@@ -2360,27 +2216,6 @@ final class Engine {
         schedulePersist()
     }
 
-    /// Every natural code the dictionary has for this word, highest
-    /// score first. Polyphonic entries need all of them: the
-    /// read-time filter keeps a phrase when any of its codes is
-    /// the typed key. 16 covers the widest single character in
-    /// the bundled dictionary (8 dropped the 9th reading).
-    private func naturalCodes(forWord word: String) -> [String] {
-        if let hit = naturalCodeCache[word] { return hit }
-        let codes = query(sql: "SELECT code, score FROM entries WHERE word = ? "
-              + "ORDER BY score DESC LIMIT ?",
-              bind: word, limit: 16).map { $0.0 }
-        // Do not cache the empty result of a not-yet-open
-        // dictionary; a word genuinely absent still caches.
-        if db != nil {
-            if naturalCodeCache.count >= 256 {
-                naturalCodeCache.removeAll()
-            }
-            naturalCodeCache[word] = codes
-        }
-        return codes
-    }
-
     /// Flush debounced learning persistence now (keyboard going
     /// away): the 1s debounce otherwise loses the last picks if
     /// the extension process is reaped before it fires.
@@ -2392,115 +2227,3 @@ final class Engine {
 
 /// Decodes natural-code double pinyin codes back to full pinyin for display
 /// in the host text field (marked text), e.g. "nihk" -> "nihao".
-enum PinyinDisplay {
-    // Zero-initial syllables, classic and final-key spellings.
-    private static let zeroInitial: [String: String] = [
-        "aa": "a", "ai": "ai", "al": "ai", "an": "an", "aj": "an",
-        "ah": "ang", "ao": "ao", "ak": "ao",
-        "ee": "e", "ei": "ei", "ez": "ei", "en": "en", "ef": "en",
-        "eg": "eng", "er": "er",
-        "oo": "o", "ou": "ou", "ob": "ou"
-    ]
-
-    static func fullPinyin(for buffer: String) -> String {
-        let chars = Array(buffer)
-        var result = ""
-        var index = 0
-        while index + 1 < chars.count {
-            result += decodePair(chars[index], chars[index + 1])
-            index += 2
-        }
-        if index < chars.count {
-            result += initialName(chars[index])
-        }
-        return result
-    }
-
-    /// Marked-text preview of a double-pinyin buffer: complete
-    /// syllables in full pinyin, a dangling initial as its pinyin
-    /// letters (v -> zh, i -> ch, u -> sh), separated by spaces
-    /// ("nihk" -> "ni hao", "erq" -> "er q"). If englishTailLetters
-    /// is given, that many letters at the end are an English word and
-    /// are shown as given in englishTail after a space
-    /// ("hfnice" -> "hen nice"). Display only: fullPinyin is unchanged.
-    static func preview(for buffer: String,
-                        englishTailLetters: Int = 0,
-                        englishTail: String = "") -> String {
-        let chars = Array(buffer)
-        let chineseCount = max(0, chars.count - englishTailLetters)
-        var parts: [String] = []
-        var index = 0
-        while index + 1 < chineseCount {
-            parts.append(decodePair(chars[index], chars[index + 1]))
-            index += 2
-        }
-        if index < chineseCount {
-            parts.append(initialName(chars[index]))
-        }
-        var result = parts.joined(separator: " ")
-        if englishTailLetters > 0, !englishTail.isEmpty {
-            result = result.isEmpty ? englishTail : result + " " + englishTail
-        }
-        return result
-    }
-
-    private static func initialName(_ key: Character) -> String {
-        switch key {
-        case "v": return "zh"
-        case "i": return "ch"
-        case "u": return "sh"
-        default: return String(key)
-        }
-    }
-
-    private static func decodePair(_ first: Character, _ second: Character) -> String {
-        let pair = String([first, second])
-        if let syllable = zeroInitial[pair] { return syllable }
-        if "aeo".contains(first) { return pair }
-
-        let initial = initialName(first)
-        let final: String
-        switch second {
-        case "q": final = "iu"
-        case "w":
-            if initial == "y" { final = "a" }
-            else if "jqx".contains(first) { final = "ia" }
-            else { final = "ua" }
-        case "e": final = "e"
-        case "r": final = "uan"
-        case "t": final = (first == "n" || first == "l") ? "üe" : "ue"
-        case "y":
-            final = ["g", "k", "h", "zh", "ch", "sh"].contains(initial) ? "uai" : "ing"
-        case "u": final = "u"
-        case "i": final = "i"
-        case "o":
-            if initial == "w" { final = "o" }
-            else if "bpmf".contains(first) { final = "o" }
-            else { final = "uo" }
-        case "p": final = "un"
-        case "a": final = "a"
-        case "s": final = "jqx".contains(first) ? "iong" : "ong"
-        case "d":
-            final = "jqxnl".contains(first) ? "iang"
-                : (initial == "y" ? "ang" : "uang")
-        case "f": final = "en"
-        case "g": final = "eng"
-        case "h": final = "ang"
-        case "j": final = "an"
-        case "k": final = "ao"
-        case "l": final = "ai"
-        case "z": final = "ei"
-        case "x": final = initial == "y" ? "e" : "ie"
-        case "c": final = initial == "y" ? "ao" : "iao"
-        case "v":
-            if "jqxy".contains(first) { final = "u" }
-            else if first == "n" || first == "l" { final = "ü" }
-            else { final = "ui" }
-        case "b": final = "ou"
-        case "n": final = "in"
-        case "m": final = "ian"
-        default: final = String(second)
-        }
-        return initial + final
-    }
-}
