@@ -458,8 +458,9 @@ final class Engine {
                     completion(.failure(EngineError.badCatalog))
                     return
                 }
-                // This branch has no addon packs (no adult dictionary).
-                let dictionaries = catalog.dictionaries.filter { !$0.isAddon }
+                // Addon packs merge into the base; new word packs
+                // are incremental, never a full re-download.
+                let dictionaries = catalog.dictionaries
                 self.lastCatalog = dictionaries
                 completion(.success(dictionaries))
             }
@@ -640,6 +641,58 @@ final class Engine {
             finish(.failure(EngineError.noBaseDictionary))
             return
         }
+        // SQLite delta pack (gzip): merge rows into the base.
+        if let gzip = dictionary.gzipURL, let url = URL(string: gzip) {
+            var request = URLRequest(url: url)
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.timeoutInterval = 120
+            progress(0.2)
+            URLSession.shared.downloadTask(with: request) {
+                [weak self] tempURL, _, error in
+                guard let self else { return }
+                if let error { finish(.failure(error)); return }
+                progress(0.7)
+                guard let tempURL,
+                      Self.sha256(of: tempURL)
+                        == (dictionary.gzipSha256 ?? "").lowercased()
+                else { finish(.failure(EngineError.badDictionary)); return }
+                let addonURL = self.dictsURL.appendingPathComponent(
+                    "\(dictionary.id).addon.db")
+                try? FileManager.default.createDirectory(
+                    at: self.dictsURL, withIntermediateDirectories: true)
+                try? FileManager.default.removeItem(at: addonURL)
+                guard Self.gunzip(tempURL, to: addonURL),
+                      Self.isValidDictionary(at: addonURL)
+                else { finish(.failure(EngineError.badDictionary)); return }
+                let workURL = self.dictsURL.appendingPathComponent(
+                    "\(baseID).merging.db")
+                do {
+                    if FileManager.default.fileExists(atPath: workURL.path) {
+                        try FileManager.default.removeItem(at: workURL)
+                    }
+                    try FileManager.default.copyItem(
+                        at: self.dictionaryURL(id: baseID), to: workURL)
+                } catch { finish(.failure(error)); return }
+                guard Self.mergeAddon(addonURL, into: workURL),
+                      Self.isValidDictionary(at: workURL)
+                else {
+                    try? FileManager.default.removeItem(at: workURL)
+                    finish(.failure(EngineError.badDictionary)); return
+                }
+                try? FileManager.default.removeItem(at: addonURL)
+                let baseVersion = UserDefaults.standard
+                    .dictionary(forKey: "dict_versions")
+                    .flatMap { ($0 as? [String: String])?[baseID] } ?? ""
+                self.swapInDictionary(
+                    stagingURL: workURL, id: baseID,
+                    recordVersions: [
+                        dictionary.id: dictionary.version,
+                        dictionary.id + "@base":
+                            baseID + "|" + baseVersion],
+                    completion: completion)
+            }.resume()
+            return
+        }
         guard let url = URL(string: dictionary.url) else {
             finish(.failure(EngineError.badCatalog))
             return
@@ -761,6 +814,32 @@ final class Engine {
             }.resume()
         }
         step(0)
+    }
+
+    /// Merge a SQLite delta pack into a copy of the base DB:
+    /// same code+word rows are replaced, new rows inserted.
+    /// Existing base rows are untouched, so adding a pack never
+    /// re-downloads or rebuilds what is already installed.
+    private static func mergeAddon(_ addonURL: URL, into dbURL: URL) -> Bool {
+        var handle: OpaquePointer?
+        guard sqlite3_open_v2(dbURL.path, &handle,
+                              SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
+              let handle else { return false }
+        defer { sqlite3_close(handle) }
+        let escaped = addonURL.path.replacingOccurrences(
+            of: "'", with: "''")
+        let sql = """
+        ATTACH '\(escaped)' AS addon;
+        BEGIN;
+        DELETE FROM entries WHERE EXISTS (
+            SELECT 1 FROM addon.entries a
+            WHERE a.code = entries.code AND a.word = entries.word);
+        INSERT INTO entries (code, word, score, initials, flat)
+            SELECT code, word, score, initials, flat FROM addon.entries;
+        COMMIT;
+        DETACH addon;
+        """
+        return sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK
     }
 
     private static func apply(_ payload: PatchPayload, to dbURL: URL) -> Bool {
