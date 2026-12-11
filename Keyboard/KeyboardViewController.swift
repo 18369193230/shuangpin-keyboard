@@ -1103,11 +1103,17 @@ final class KeyboardViewController: UIInputViewController {
         flushRow()
         if resetExpandScroll {
             expandScroll.setContentOffset(.zero, animated: false)
-        } else {
+        } else if expandScroll.bounds.height > 1 {
             // Rows are 50pt + 0.5pt separator, stack padded 6pt
             // top/bottom (see setupOverlays constraints). Clamp
             // arithmetically instead of forcing a layout pass just
-            // to read the new contentSize.
+            // to read the new contentSize. Skip while bounds are
+            // still zero so a not-yet-laid-out grid does not keep
+            // a stale offset that later shows blank space.
+            if Date() < expandPanMomentumUntil {
+                expandScroll.layer.removeAllAnimations()
+                expandPanMomentumUntil = .distantPast
+            }
             let contentHeight = CGFloat(rowCount) * 50.5 + 12
             let maxOffsetY = max(
                 0, contentHeight - expandScroll.bounds.height)
@@ -1922,10 +1928,13 @@ final class KeyboardViewController: UIInputViewController {
         case .changed:
             applyStripPanOffset(translationX: translation.x)
         case .ended, .cancelled, .failed:
-            if stripPanDragging, abs(translation.x) > 4 {
+            // Same contract as the expand grid: micro-jitter is a
+            // tap, not a drag. Only a clear slide suppresses the
+            // release, and only briefly.
+            if stripPanDragging, abs(translation.x) > 10 {
                 CandidateButton.suppressTapSetAt = Date()
                 CandidateButton.suppressTapUntil =
-                    Date().addingTimeInterval(0.25)
+                    Date().addingTimeInterval(0.18)
                 let maxOffset = max(
                     0, candidateScroll.contentSize.width
                         - candidateScroll.bounds.width)
@@ -1948,6 +1957,9 @@ final class KeyboardViewController: UIInputViewController {
                     ) {
                         self.candidateScroll.contentOffset =
                             CGPoint(x: target, y: 0)
+                    } completion: { _ in
+                        CandidateButton.suppressTapUntil = nil
+                        CandidateButton.suppressTapSetAt = nil
                     }
                 }
             }
@@ -2798,9 +2810,6 @@ final class KeyboardViewController: UIInputViewController {
     private func letterTapped(_ letter: String) {
         pendingPaste = nil
         feedback()
-        // Keep leaves moving, just cheaper while keys are landing.
-        // A pause made the keyboard feel stuck.
-        leavesView.noteKeystroke()
         calcBuffer = ""
         clearLLMSuggestions(refresh: false)
         if chineseMode && !shiftOn && !capsLock {
