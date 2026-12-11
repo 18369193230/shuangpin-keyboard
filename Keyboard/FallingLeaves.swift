@@ -125,7 +125,7 @@ final class FallingLeavesView: UIView {
     private var lastTimestamp: CFTimeInterval = 0
     private var isRunning = false
     private var isPaused = false
-    private let particleCount = 10
+    private let particleCount = 8
 
     override init(frame: CGRect) {
         style = .saved
@@ -168,7 +168,7 @@ final class FallingLeavesView: UIView {
         lastTimestamp = 0
         let link = CADisplayLink(target: DisplayLinkProxy(self),
                                  selector: #selector(DisplayLinkProxy.tick(_:)))
-        link.preferredFramesPerSecond = 20
+        link.preferredFramesPerSecond = 15
         link.add(to: .main, forMode: .common)
         displayLink = link
     }
@@ -187,6 +187,29 @@ final class FallingLeavesView: UIView {
         isPaused = paused
         displayLink?.isPaused = isPaused
         lastTimestamp = 0
+    }
+
+    private var typingSlowUntil: CFTimeInterval = 0
+    private let normalFPS = 15
+    private let typingFPS = 8
+
+    /// While the user is typing, drop the particle rate but keep
+    /// motion continuous. A hard pause reads as the keyboard freezing.
+    func noteKeystroke() {
+        guard isRunning, !isPaused else { return }
+        let now = CACurrentMediaTime()
+        typingSlowUntil = now + 0.55
+        if displayLink?.preferredFramesPerSecond != typingFPS {
+            displayLink?.preferredFramesPerSecond = typingFPS
+        }
+    }
+
+    private func restoreFrameRateIfIdle() {
+        guard typingSlowUntil > 0, CACurrentMediaTime() >= typingSlowUntil else { return }
+        typingSlowUntil = 0
+        if displayLink?.preferredFramesPerSecond != normalFPS {
+            displayLink?.preferredFramesPerSecond = normalFPS
+        }
     }
 
     private func rebuildParticles() {
@@ -241,6 +264,7 @@ final class FallingLeavesView: UIView {
 
     @objc fileprivate func tick(_ link: CADisplayLink) {
         guard isRunning, !isPaused, bounds.width > 0 else { return }
+        restoreFrameRateIfIdle()
         if lastTimestamp == 0 { lastTimestamp = link.timestamp; return }
         let dt = CGFloat(min(link.timestamp - lastTimestamp, 0.05))
         lastTimestamp = link.timestamp
@@ -264,13 +288,17 @@ final class FallingLeavesView: UIView {
     }
 
     private func applyTransforms(time: CGFloat) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         for particle in particles {
             let sway = sin(time * 1.4 + particle.swayPhase)
                 * particle.swayAmplitude
-            particle.view.center = CGPoint(x: particle.x + sway, y: particle.y)
-            particle.view.transform = CGAffineTransform(
-                rotationAngle: particle.rotation)
+            let layer = particle.view.layer
+            layer.position = CGPoint(x: particle.x + sway, y: particle.y)
+            layer.transform = CATransform3DMakeRotation(
+                particle.rotation, 0, 0, 1)
         }
+        CATransaction.commit()
     }
 
     /// Rendered leaf images, cached by style+color (20 combos):

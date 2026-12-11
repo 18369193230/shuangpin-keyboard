@@ -2425,14 +2425,9 @@ final class KeyboardViewController: UIInputViewController {
     private func letterTapped(_ letter: String) {
         pendingPaste = nil
         feedback()
-        // Pause decorative particles for a short window so rapid
-        // typing does not compete with key rendering. The feature
-        // itself is unchanged; it resumes automatically.
-        leavesView.setPaused(true)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            guard let self, UserDefaults.standard.bool(forKey: "falling_leaves") else { return }
-            self.leavesView.setPaused(false)
-        }
+        // Keep leaves moving, just cheaper while keys are landing.
+        // A pause made the keyboard feel stuck.
+        leavesView.noteKeystroke()
         calcBuffer = ""
         clearLLMSuggestions(refresh: false)
         if chineseMode && !shiftOn && !capsLock {
