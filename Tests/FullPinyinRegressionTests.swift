@@ -159,7 +159,9 @@ final class FullPinyinRegressionTests: XCTestCase {
 
     func testLearnedPhraseComesFirst() throws {
         requireDictionary()
-        Engine.shared.learnPhrase(code: "w?a?a?", text: "午安安")
+        let code = FullPinyin.primaryParse(for: "wuanan")?.engineCode ?? ""
+        XCTAssertFalse(code.isEmpty)
+        Engine.shared.learnPhrase(code: code, text: "午安安")
         XCTAssertEqual(firstText("wuanan"), "午安安")
     }
 

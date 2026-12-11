@@ -948,7 +948,10 @@ final class KeyboardViewController: UIInputViewController {
         guard show else { expandSignature = ""; return }
         // Rebuilding the whole grid on every keystroke was a major
         // source of lag; only rebuild when something actually changed.
-        let signature = "\(buffer)|\(expandSingleOnly)|\(expandFilterConsumed)|\(candidates.count)|\(candidates.first?.text ?? "")"
+        // Count and first word are not enough: a background refresh
+        // can replace the middle of the list without changing either.
+        let texts = candidates.map(\.text).joined(separator: "\u{1}")
+        let signature = "\(buffer)|\(expandSingleOnly)|\(expandFilterConsumed)|\(texts)"
         guard signature != expandSignature else { return }
         expandSignature = signature
         view.bringSubviewToFront(expandOverlay)
@@ -2816,6 +2819,17 @@ final class KeyboardViewController: UIInputViewController {
         if !mixed { Engine.shared.learn(candidate.text) }
         let pickedCode = candidate.engineCode
         Engine.shared.learnPhrase(code: pickedCode, text: candidate.text)
+        // Remember under the code these typed letters will query
+        // next time. A pick from a secondary parse (午安安 while
+        // wuanan was split wa+nan) otherwise lands on a key the
+        // next primary parse never reads.
+        let typed = String(buffer.prefix(candidate.consumed))
+        if let parse = FullPinyin.primaryParse(for: typed),
+           parse.isComplete, !parse.engineCode.isEmpty,
+           parse.engineCode != pickedCode {
+            Engine.shared.learnPhrase(
+                code: parse.engineCode, text: candidate.text)
+        }
         if !mixed {
             Engine.shared.learnSentence(candidate.text)
             Engine.shared.learnBigram(previous: lastCommittedWord, next: candidate.text)

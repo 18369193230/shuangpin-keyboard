@@ -195,24 +195,35 @@ enum FullPinyin {
                existing.penalty <= parse.penalty { continue }
             bestByCode[key] = parse
         }
+        // A weak or missing exact hit must not keep a bad
+        // segmentation in front: wuanan is wu+an+an, not wa+nan,
+        // once the dictionary has a word for the former and none
+        // for the latter. Same syllable count is broken by score
+        // (jinan 济南 over 金安, fangan 方案 over 反感). When both
+        // parses are real words, shape still wins, so xian stays 先
+        // ahead of xi+an.
+        let useful = 300
+        func evidence(_ parse: Parse) -> Int {
+            guard parse.isComplete, !parse.engineCode.isEmpty else { return 0 }
+            return Engine.shared.bestExactScore(for: parse.engineCode)
+        }
         return bestByCode.values
-            .sorted {
-                if $0.penalty != $1.penalty { return $0.penalty < $1.penalty }
-                if $0.syllables.count != $1.syllables.count {
-                    return $0.syllables.count < $1.syllables.count
+            .sorted { a, b in
+                let aScore = evidence(a)
+                let bScore = evidence(b)
+                let aUseful = aScore >= useful
+                let bUseful = bScore >= useful
+                if aUseful != bUseful { return aUseful }
+                if a.penalty != b.penalty { return a.penalty < b.penalty }
+                if aScore != bScore { return aScore > bScore }
+                if a.syllables.count != b.syllables.count {
+                    return a.syllables.count < b.syllables.count
                 }
-                if $0.syllableLengths != $1.syllableLengths {
-                    // Longer syllables earlier: wanan is wan+an
-                    // （晚安）, not wa+nan.
-                    return $1.syllableLengths
-                        .lexicographicallyPrecedes($0.syllableLengths)
+                if a.syllables.joined() != b.syllables.joined() {
+                    return a.syllables.joined() < b.syllables.joined()
                 }
-                if $0.syllables.joined() != $1.syllables.joined() {
-                    return $0.syllables.joined()
-                        < $1.syllables.joined()
-                }
-                if $0.tail != $1.tail { return $0.tail < $1.tail }
-                return $0.engineCode < $1.engineCode
+                if a.tail != b.tail { return a.tail < b.tail }
+                return a.engineCode < b.engineCode
             }
             .prefix(8)
             .map { $0 }

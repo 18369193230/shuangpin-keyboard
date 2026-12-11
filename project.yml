@@ -90,6 +90,8 @@ targets:
       - path: Keyboard/Engine.swift
       - path: Keyboard/FullPinyin.swift
       - path: Keyboard/EnglishWords.swift
+      - path: Keyboard/en_words.txt
+        buildPhase: resources
       - path: Keyboard/bundled.db
         buildPhase: resources
     settings:

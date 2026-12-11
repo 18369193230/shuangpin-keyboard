@@ -1420,6 +1420,14 @@ final class Engine {
         }
     }
 
+    /// Best raw dictionary score for an exact code. Used to rank
+    /// segmentations: a parse that is a real word beats one that is
+    /// not. 0 when the dictionary has no row or is not open.
+    func bestExactScore(for code: String) -> Int {
+        guard !code.isEmpty else { return 0 }
+        return locked { exact(code, limit: 1).first?.1 ?? 0 }
+    }
+
     /// Prefix scans for 1-2 letter codes touch the largest slices of the
     /// dictionary (every code starting with 'n', 'ni', ...) and are the
     /// most expensive queries, hit by the first letters of every new
