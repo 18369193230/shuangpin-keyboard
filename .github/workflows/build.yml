@@ -14,7 +14,8 @@ jobs:
 
       - name: Fetch bundled fallback dictionary
         run: |
-          curl -fsSL -o Keyboard/bundled.db https://jtcdm.xyz/fullpinyin/fullpinyin-standard.db
+          curl -fsSL --retry 5 --retry-delay 5 -o Keyboard/bundled.db https://jtcdm.xyz/fullpinyin/fullpinyin-standard.db
+          echo "6d143c2d16d48b00b4079fb3862e8063daaa379b409f7220b1b6af613fc94654  Keyboard/bundled.db" | shasum -a 256 -c -
           ls -la Keyboard/bundled.db
 
       - name: Generate project

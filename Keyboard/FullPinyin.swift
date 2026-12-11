@@ -108,16 +108,15 @@ enum FullPinyin {
 
     // Single-entry memos: candidates, preview and the LLM request
     // all parse the same buffer within one keystroke.
-    private static var parseMemo: (buffer: String, result: [Parse])?
+    private static var parseMemo: [String: [Parse]] = [:]
     private static var candidateMemo:
         (buffer: String, generation: Int, result: [Candidate])?
 
     static func parses(for buffer: String) -> [Parse] {
-        if let memo = parseMemo, memo.buffer == buffer {
-            return memo.result
-        }
+        if let memo = parseMemo[buffer] { return memo }
         let result = computeParses(for: buffer)
-        parseMemo = (buffer, result)
+        if parseMemo.count >= 32 { parseMemo.removeAll() }
+        parseMemo[buffer] = result
         return result
     }
 
@@ -125,10 +124,18 @@ enum FullPinyin {
         let chars = Array(buffer.lowercased())
         guard !chars.isEmpty else { return [] }
         var found: [Parse] = []
+        var deadEnds = Set<Int>()
 
         func walk(index: Int, syllables: [String], lengths: [Int],
                   engineCode: String) {
-            guard found.count < 24 else { return }
+            guard found.count < 24, !deadEnds.contains(index)
+            else { return }
+            let foundBefore = found.count
+            defer {
+                if found.count == foundBefore {
+                    deadEnds.insert(index)
+                }
+            }
             if index == chars.count {
                 // Prefer fewer, longer syllables: xian is 先 first,
                 // xi'an (西安) second.
@@ -173,7 +180,11 @@ enum FullPinyin {
         return bestByCode.values
             .sorted {
                 if $0.penalty != $1.penalty { return $0.penalty < $1.penalty }
-                return $0.syllables.count < $1.syllables.count
+                if $0.syllables.count != $1.syllables.count {
+                    return $0.syllables.count < $1.syllables.count
+                }
+                return $0.syllableLengths.lexicographicallyPrecedes(
+                    $1.syllableLengths)
             }
             .prefix(8)
             .map { $0 }
@@ -283,12 +294,22 @@ enum FullPinyin {
                 queries.append((parse.engineCode + key,
                                 parse.penalty + offset * 160))
             }
+        } else if ["zh", "ch", "sh"].contains(parse.tail) {
+            // Bare retroflex initial: query by initial only, like
+            // the single-letter tail. Expanding to syllables cut
+            // chang/cheng/zhong off at the 12-completion cap.
+            let key = ["zh": "v", "ch": "i", "sh": "u"][parse.tail]!
+            queries.append((parse.engineCode + key,
+                            parse.penalty + 160))
         } else {
             // Longer unfinished syllable (qio, zhon): complete it
             // every way it can still go and merge the predictions.
             let completions = syllables
                 .filter { $0.hasPrefix(parse.tail) && $0 != parse.tail }
-                .sorted { $0.count < $1.count }
+                .sorted {
+                    $0.count != $1.count
+                        ? $0.count < $1.count : $0 < $1
+                }
                 .prefix(12)
             for completion in completions {
                 guard let code = naturalCode(for: completion) else { continue }
@@ -373,7 +394,8 @@ enum FullPinyin {
         if let primary = allParses.first {
             merge(candidates(for: primary, bufferCount: buffer.count),
                   primary: true)
-            for parse in allParses.dropFirst() {
+            for parse in buffer.count > 24
+                ? [] : Array(allParses.dropFirst()) {
                 merge(candidates(for: parse, bufferCount: buffer.count),
                       primary: false)
             }
@@ -513,7 +535,21 @@ enum FullPinyin {
     /// - pure initials: nh, wm, zgrm
     /// - full syllables + trailing initials: nihaom
     /// - leading initials + full syllables: nhma
+    private static var patternMemo:
+        (buffer: String, result: [PatternParse])?
+
     static func patternParses(for buffer: String) -> [PatternParse] {
+        if let memo = patternMemo, memo.buffer == buffer {
+            return memo.result
+        }
+        let result = computePatternParses(for: buffer)
+        patternMemo = (buffer, result)
+        return result
+    }
+
+    private static func computePatternParses(
+        for buffer: String
+    ) -> [PatternParse] {
         let chars = Array(buffer)
         guard chars.count >= 2 else { return [] }
         var result: [PatternParse] = []
@@ -585,9 +621,12 @@ enum FullPinyin {
         // bu+c+yong （不常用）, ni+h+ma. The head/tail splits above
         // cannot express an initial in the middle, so bucyong
         // fell back to pure-initial beam garbage （不才用哦你个）.
+        var mixedVisited = Set<String>()
         func walkMixed(_ index: Int, _ pattern: String,
                        _ lengths: [Int], _ initials: Int,
                        _ fulls: Int, _ penalty: Int) {
+            let state = "\(index)|\(pattern)|\(initials > 0)|\(fulls > 0)"
+            guard mixedVisited.insert(state).inserted else { return }
             if index == chars.count {
                 if initials > 0, fulls > 0 {
                     add(pattern, lengths, penalty)

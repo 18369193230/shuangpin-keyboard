@@ -1073,6 +1073,10 @@ final class SettingsPanelView: UIView {
         wallpaperImport.titleLabel?.font = .systemFont(ofSize: 14)
         wallpaperImport.contentHorizontalAlignment = .left
         wallpaperImport.addAction(UIAction { [weak self] _ in
+            guard let self, self.hasFullAccess else {
+                wallpaperStatus.text = "请先开启允许完全访问"
+                return
+            }
             switch WallpaperStore.importFromPasteboard() {
             case .success:
                 wallpaperStatus.text = "已设置"

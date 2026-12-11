@@ -162,6 +162,8 @@ final class Engine {
     static let catalogURL = URL(string: "https://jtcdm.xyz/fullpinyin/manifest.json")!
 
     var hasDictionary: Bool { db != nil }
+    private(set) var isPreparingDictionary = false
+    var onDictionaryReady: (() -> Void)?
 
     var activeDictionaryID: String? {
         UserDefaults.standard.string(forKey: "active_dict_id")
@@ -192,13 +194,6 @@ final class Engine {
         // build's dictionary file is never touched.
         let bundledID = "fullpinyin-standard"
         let target = dictionaryURL(id: bundledID)
-        if !FileManager.default.fileExists(atPath: target.path),
-           let bundled = Bundle.main.url(
-               forResource: "bundled", withExtension: "db") {
-            try? FileManager.default.createDirectory(
-                at: dictsURL, withIntermediateDirectories: true)
-            try? FileManager.default.copyItem(at: bundled, to: target)
-        }
         // Reopen whichever full-pinyin dictionary was active (the
         // cloud full dictionary stays active across launches);
         // otherwise fall back to the seeded bundled standard.
@@ -209,6 +204,29 @@ final class Engine {
             openDictionary(id: active)
         } else if FileManager.default.fileExists(atPath: target.path) {
             openDictionary(id: bundledID)
+        } else if let bundled = Bundle.main.url(
+            forResource: "bundled", withExtension: "db") {
+            // First launch: copying 25MB on the main thread froze
+            // the keyboard. Copy in background; candidates show
+            // a preparing placeholder until it lands.
+            isPreparingDictionary = true
+            let dicts = dictsURL
+            DispatchQueue.global(qos: .userInitiated).async {
+                [weak self] in
+                try? FileManager.default.createDirectory(
+                    at: dicts, withIntermediateDirectories: true)
+                try? FileManager.default.copyItem(
+                    at: bundled, to: target)
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.isPreparingDictionary = false
+                    if FileManager.default.fileExists(
+                        atPath: target.path) {
+                        self.openDictionary(id: bundledID)
+                    }
+                    self.onDictionaryReady?()
+                }
+            }
         }
     }
 
@@ -1017,6 +1035,24 @@ final class Engine {
             }
             let transient = unsafeBitCast(
                 -1, to: sqlite3_destructor_type.self)
+            func runQuery(lower: String, upper: String)
+                -> [(String, Int)] {
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+                sqlite3_bind_text(stmt, 1, lower, -1, transient)
+                sqlite3_bind_text(stmt, 2, upper, -1, transient)
+                sqlite3_bind_int(stmt, 3, Int32(codeLength))
+                sqlite3_bind_text(stmt, 4, pattern, -1, transient)
+                sqlite3_bind_int(stmt, 5, Int32(limit))
+                var rows: [(String, Int)] = []
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    if let cText = sqlite3_column_text(stmt, 0) {
+                        rows.append((String(cString: cText),
+                                     Int(sqlite3_column_int(stmt, 1))))
+                    }
+                }
+                return rows
+            }
             var prefix = ""
             for ch in pattern {
                 if ch == "?" || ch == "[" { break }
@@ -1024,29 +1060,26 @@ final class Engine {
             }
             if prefix.isEmpty, pattern.hasPrefix("["),
                let close = pattern.firstIndex(of: "]") {
-                // Class first unit: bound by its smallest letter
-                // to one past its largest.
-                let letters = pattern[pattern.index(after: pattern.startIndex)..<close]
-                prefix = String(letters.min() ?? "a")
-                let upper = String(UnicodeScalar(
-                    (letters.max()?.unicodeScalars.first?.value ?? 97) + 1)!)
-                sqlite3_bind_text(stmt, 1, prefix, -1, transient)
-                sqlite3_bind_text(stmt, 2, upper, -1, transient)
-            } else {
-                let upper = prefix.isEmpty ? "{" : prefix + "{"
-                sqlite3_bind_text(stmt, 1, prefix, -1, transient)
-                sqlite3_bind_text(stmt, 2, upper, -1, transient)
-            }
-            sqlite3_bind_int(stmt, 3, Int32(codeLength))
-            sqlite3_bind_text(stmt, 4, pattern, -1, transient)
-            sqlite3_bind_int(stmt, 5, Int32(limit))
-            var rows: [(String, Int)] = []
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                if let cText = sqlite3_column_text(stmt, 0) {
-                    rows.append((String(cString: cText),
-                                 Int(sqlite3_column_int(stmt, 1))))
+                // Class first unit ([ci]?): one narrow range per
+                // letter, merged. A single c...i range scanned
+                // seven initials' rows.
+                let letters = pattern[
+                    pattern.index(after: pattern.startIndex)..<close]
+                var best: [String: Int] = [:]
+                for letter in letters {
+                    let lower = String(letter)
+                    let upper = String(UnicodeScalar(
+                        letter.unicodeScalars.first!.value + 1)!)
+                    for row in runQuery(lower: lower, upper: upper) {
+                        best[row.0] = max(best[row.0] ?? 0, row.1)
+                    }
                 }
+                return best.map { ($0.key, $0.value) }
+                    .sorted { $0.1 > $1.1 }
+                    .prefix(limit).map { $0 }
             }
+            let upper = prefix.isEmpty ? "{" : prefix + "{"
+            let rows = runQuery(lower: prefix, upper: upper)
             return rows
         }
     }

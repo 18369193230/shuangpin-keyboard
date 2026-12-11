@@ -297,6 +297,9 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        Engine.shared.onDictionaryReady = { [weak self] in
+            self?.refreshCandidates()
+        }
         view.backgroundColor = UIColor(white: 0, alpha: 0.01)
         view.isMultipleTouchEnabled = true
         let savedHeight = UserDefaults.standard.double(forKey: "kb_height")
@@ -380,6 +383,8 @@ final class KeyboardViewController: UIInputViewController {
         super.didReceiveMemoryWarning()
         llmCache.removeAll()
         Engine.shared.clearCaches()
+        wallpaperView.image = nil
+        WallpaperStore.releaseCachedImage()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -2598,6 +2603,14 @@ final class KeyboardViewController: UIInputViewController {
     private func refreshCandidates() {
         dismissResetPopup()
         candidateRefreshScheduled = false
+        if Engine.shared.isPreparingDictionary, !buffer.isEmpty {
+            candidates = [Candidate(
+                text: "词库准备中", consumed: buffer.count,
+                score: 0, engineCode: "")]
+            updateComposingPreview()
+            refreshTopBar()
+            return
+        }
         candidates = FullPinyin.candidates(for: buffer)
         updateComposingPreview()
         refreshTopBar()
@@ -2760,7 +2773,9 @@ final class KeyboardViewController: UIInputViewController {
             // partial picks to assemble, remember the whole
             // hand-made word under the full code that was typed
             // (bibi -> 屄屄), not just each fragment.
-            if composingPickCount > 1 {
+            if composingPickCount > 1,
+               !composingPickCode.contains("?"),
+               !composingPickCode.contains("[") {
                 Engine.shared.learnPhrase(
                     code: composingPickCode, text: composingPickText)
             }

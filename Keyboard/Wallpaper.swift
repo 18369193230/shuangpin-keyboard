@@ -22,16 +22,29 @@ enum WallpaperStore {
             .appendingPathComponent("wallpaper.jpg")
     }
 
+    private static var hasWallpaperCache: Bool?
     static var hasWallpaper: Bool {
-        FileManager.default.fileExists(atPath: fileURL.path)
+        if let hasWallpaperCache { return hasWallpaperCache }
+        let value = FileManager.default.fileExists(
+            atPath: fileURL.path)
+        hasWallpaperCache = value
+        return value
+    }
+
+    static func releaseCachedImage() {
+        cached = nil
+        cachedStamp = nil
     }
 
     /// 0...1, how strongly the image shows through.
     static var opacity: Double {
         get {
-            let value = UserDefaults.standard.double(
+            guard UserDefaults.standard.object(
+                forKey: "wallpaper_opacity") != nil else {
+                return 0.9
+            }
+            return UserDefaults.standard.double(
                 forKey: "wallpaper_opacity")
-            return (value > 0 && value != 0.55) ? value : 0.9
         }
         set {
             UserDefaults.standard.set(newValue, forKey: "wallpaper_opacity")
@@ -85,6 +98,7 @@ enum WallpaperStore {
         } catch {
             return false
         }
+        hasWallpaperCache = true
         cached = WallpaperImage.downsampledImage(from: jpeg)
         cachedStamp = (try? FileManager.default.attributesOfItem(
             atPath: fileURL.path))?[.modificationDate] as? Date
@@ -92,6 +106,7 @@ enum WallpaperStore {
     }
 
     static func remove() {
+        hasWallpaperCache = false
         try? FileManager.default.removeItem(at: fileURL)
         cached = nil
         cachedStamp = nil
