@@ -56,8 +56,11 @@ def main():
     cloud_out = None
     if len(sys.argv) > 2 and sys.argv[1] == "--cloud":
         cloud_out = sys.argv[2]
-    if cloud_out:
-        sources = load("8105", 0) + load("base", 100)
+    if "--extended" in sys.argv:
+        sources = (load("8105", 0) + load("base", 100)
+                   + load("ext", 100))
+    elif cloud_out:
+        sources = load("8105", 0) + load("base", 1000)
     else:
         sources = load("8105", 0) + load("base", 1000)
     entries = {}
