@@ -950,7 +950,9 @@ final class KeyboardViewController: UIInputViewController {
         // source of lag; only rebuild when something actually changed.
         // Count and first word are not enough: a background refresh
         // can replace the middle of the list without changing either.
-        let texts = candidates.map(\.text).joined(separator: "\u{1}")
+        let texts = candidates
+            .map { "\($0.text)\u{2}\($0.consumed)" }
+            .joined(separator: "\u{1}")
         let signature = "\(buffer)|\(expandSingleOnly)|\(expandFilterConsumed)|\(texts)"
         guard signature != expandSignature else { return }
         expandSignature = signature
@@ -2826,7 +2828,9 @@ final class KeyboardViewController: UIInputViewController {
         let typed = String(buffer.prefix(candidate.consumed))
         if let parse = FullPinyin.primaryParse(for: typed),
            parse.isComplete, !parse.engineCode.isEmpty,
-           parse.engineCode != pickedCode {
+           parse.engineCode != pickedCode,
+           Engine.shared.canLearnPhrase(
+               candidate.text, underExactCode: parse.engineCode) {
             Engine.shared.learnPhrase(
                 code: parse.engineCode, text: candidate.text)
         }
