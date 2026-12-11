@@ -2017,7 +2017,15 @@ final class Engine {
                         exact(code, limit: 40), code: code)
                         .map { ($0.0, frequencyScore(code, $0.0, $0.1)) }
                     let ranked = boostedSegment(code, rows)
-                    let kept = keepSegment(ranked, code: code)
+                    var kept = Array(ranked.prefix(8))
+                    // One slot for a learned word the score sort
+                    // pushed out. Common words keep the other seven.
+                    if let learned = rankedPhrases(for: code).first,
+                       !kept.contains(where: { $0.0 == learned.text }),
+                       let row = ranked.first(where: { $0.0 == learned.text }) {
+                        if kept.count >= 8 { kept.removeLast() }
+                        kept.append(row)
+                    }
                     for row in kept {
                         add(row.0, length * 2, row.1)
                     }
@@ -2289,39 +2297,6 @@ final class Engine {
     private var pairFreqCache = HalfEvictingCache<Int>(limit: 4000)
 
 
-    /// 8 slots, path count unchanged. When a segment has both
-    /// single characters and longer words: 2 slots for singles,
-    /// 4 for multi-character, 2 by raw score. Single characters
-    /// have the highest frequency (的 7886, 一 7547) and would
-    /// otherwise fill all 8, so a needed 2-character word ranked
-    /// 9th never enters the path. 2 singles still leave room for
-    /// 的/一. One class only: that class fills all 8. The learned
-    /// phrase still takes one slot if the score sort missed it.
-    private func keepSegment(
-        _ ranked: [(String, Int)], code: String
-    ) -> [(String, Int)] {
-        let singles = ranked.filter { $0.0.count == 1 }
-        let multis = ranked.filter { $0.0.count > 1 }
-        var kept: [(String, Int)]
-        if singles.isEmpty || multis.isEmpty {
-            kept = Array(ranked.prefix(8))
-        } else {
-            kept = Array(singles.prefix(2)) + Array(multis.prefix(4))
-            var used = Set(kept.map { $0.0 })
-            for row in ranked where kept.count < 8 && !used.contains(row.0) {
-                kept.append(row)
-                used.insert(row.0)
-            }
-        }
-        if let learned = rankedPhrases(for: code).first,
-           !kept.contains(where: { $0.0 == learned.text }),
-           let row = ranked.first(where: { $0.0 == learned.text }) {
-            if kept.count >= 8 { kept.removeLast() }
-            kept.append(row)
-        }
-        return kept
-    }
-
     private func bestSentences(_ buffer: String) -> [(String, Int)] {
         let syllables = buffer.count / 2
         // State carries the last word: adjacent-word context is
@@ -2358,7 +2333,14 @@ final class Engine {
                                 + codeBoost(code, $0.0)
                                 - Self.boundaryCost) }
                     .sorted { $0.1 > $1.1 }
-                rowsByLength[length] = keepSegment(ranked, code: code)
+                var kept = Array(ranked.prefix(8))
+                if let learned = rankedPhrases(for: code).first,
+                   !kept.contains(where: { $0.0 == learned.text }),
+                   let row = ranked.first(where: { $0.0 == learned.text }) {
+                    if kept.count >= 8 { kept.removeLast() }
+                    kept.append(row)
+                }
+                rowsByLength[length] = kept
             }
             for current in dp[i] {
                 for length in 1...4 {

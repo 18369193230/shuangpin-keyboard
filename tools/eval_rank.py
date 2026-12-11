@@ -1,10 +1,23 @@
 #!/usr/bin/env python3
 """Offline top-1 eval for the candidate ranker.
 
-Does not ship in the app. Simulates the engine's lane order against a
-local merged dictionary. Not a line-by-line port: exact-lane and beam
-decisions match Engine.computeCandidates / bestSentences as of 1a404f3
-plus the lane-recall and corpus-bigram changes in this branch.
+Does not ship in the app. Beam matches Engine.bestSentences: dp is
+indexed by the landing syllable, and dp[i+1] is sorted and cut to 40
+after position i is expanded. The previous version stuffed every
+length into one list and treated it as dp[i+1]; that was a different
+engine, and its 53/234 number is void.
+
+Not simulated, and why it does not change this file's top-1:
+- userPhrases / userBoost / codeBoost: no learning state in the
+  offline run, those lanes are empty.
+- fuzzy rows (nihj): markers only, kind != rank.
+- prefix lane (n/ni/jib, single letter a): not what top-1 of a full
+  code is decided by.
+- user bigram (min(count,4)*400): empty offline.
+
+Simulated and aligned: fetch 40 per segment, keep 8, boundary 9500,
+collocation min(pairFreq/4, 1000), sentence bonus cap 2000, lane
+order exact-top-10 then 3 beam sentences for 3+ syllables.
 
 Sample generation (written into samples.jsonl by --generate):
 - regression: hand-listed codes and the expected first candidate.
@@ -280,32 +293,30 @@ def load_db(path):
     return by_code, char_code
 
 
-def keep_segment(ranked):
-    """8 slots. Both classes present: 2 single + 4 multi + 2 by score.
-    Single chars (的 7886) would otherwise fill the page. Path count
-    stays 8. One class only: that class fills all 8.
+def keep_rows(ranked, n):
+    """Prefix n of an already score-sorted segment list.
+    A segment is one code length, so every row has the same word
+    length. There is no single/multi split to do here.
     """
-    singles = [r for r in ranked if len(r[0]) == 1]
-    multis = [r for r in ranked if len(r[0]) > 1]
-    if not singles or not multis:
-        return ranked[:8]
-    kept = singles[:2] + multis[:4]
-    used = {w for w, _ in kept}
-    for row in ranked:
-        if len(kept) >= 8:
-            break
-        if row[0] not in used:
-            kept.append(row)
-            used.add(row[0])
-    return kept
+    return ranked[:n]
 
 
-def beam(code, by_code, boundary, bigram, addon_floor):
+def beam(code, by_code, boundary, bigram, addon_floor, keep=None,
+         bigram_cap=1000, stats=None):
+    """Match Engine.bestSentences: dp indexed by landing syllable,
+    prune dp[i+1] to 40 after position i is expanded. Not the old
+    bug of stuffing every length into one nxt and calling it dp[i+1].
+    """
     syllables = len(code) // 2
     if syllables < 2:
         return []
+    if keep is None:
+        keep = {1: 8, 2: 8, 3: 8, 4: 8}
     chars = code
-    dp = [[(0, "", "", 0)]]
+    # (score, text, last word, bonus already taken)
+    dp = [[] for _ in range(syllables + 1)]
+    dp[0] = [(0, "", "", 0)]
+    expansions = 0
     for i in range(syllables):
         rows_by_len = {}
         for length in range(1, 5):
@@ -318,26 +329,41 @@ def beam(code, by_code, boundary, bigram, addon_floor):
                 freq = addon_floor.get((seg, word), score)
                 ranked.append((word, freq - boundary))
             ranked.sort(key=lambda r: -r[1])
-            rows_by_len[length] = keep_segment(ranked)
-        nxt = []
+            n = keep.get(length, 8)
+            # fetch is 40 by stored score; keeping more than that
+            # cannot see rows the fetch already dropped.
+            rows_by_len[length] = keep_rows(ranked, min(n, 40))
         for sc, text, last, bonus_used in dp[i]:
             for length, rows in rows_by_len.items():
-                if i + length > syllables:
-                    continue
+                j = i + length
+                if j > syllables:
+                    break
                 for word, wsc in rows:
                     bonus = 0
                     if last:
-                        pair = by_code_best(by_code, last + word)
+                        pair = WORD_SCORE.get(last + word, 0)
                         if pair:
                             bonus += min(pair // 4, COLLOCATION_CAP)
-                        bonus += bigram.get((last, word), 0)
+                        # Character-successor table: only a single
+                        # character to a single character has a key.
+                        # Applied on that boundary, then clipped by
+                        # the sentence cap, same shape as user bigram.
+                        bg = bigram.get((last, word), 0)
+                        if bg:
+                            bonus += min(bg, bigram_cap)
                         bonus = min(bonus, max(0, SENTENCE_BONUS_CAP - bonus_used))
-                    nxt.append((sc + wsc + bonus, text + word, word,
-                                bonus_used + bonus))
-        nxt.sort(key=lambda r: -r[0])
-        dp.append(nxt[:40])
+                    dp[j].append((sc + wsc + bonus, text + word, word,
+                                  bonus_used + bonus))
+                    expansions += 1
+        if i + 1 <= syllables and dp[i + 1]:
+            dp[i + 1].sort(key=lambda r: -r[0])
+            dp[i + 1] = dp[i + 1][:40]
+    if stats is not None:
+        stats["expansions"] = stats.get("expansions", 0) + expansions
+        stats["final_states"] = stats.get("final_states", 0) + len(dp[syllables])
+        stats["calls"] = stats.get("calls", 0) + 1
     out, seen = [], set()
-    for sc, text, _, _ in dp[syllables]:
+    for sc, text, _, _ in sorted(dp[syllables], key=lambda r: -r[0]):
         if text and text not in seen:
             seen.add(text)
             out.append(text)
@@ -347,18 +373,23 @@ def beam(code, by_code, boundary, bigram, addon_floor):
 
 
 def by_code_best(by_code, word):
-    # Collocation: pair exists as some code's entry. Approximate with
-    # a word->score map built lazily by the caller via word_score.
     return WORD_SCORE.get(word, 0)
 
 
 WORD_SCORE = {}
 
 
-def top1(code, by_code, boundary, bigram, addon_floor):
+def top1(code, by_code, boundary, bigram, addon_floor, keep=None,
+         bigram_cap=1000):
     exact = [w for w, _ in by_code.get(code, [])[:30]]
     syllables = len(code) // 2
-    sentences = beam(code, by_code, boundary, bigram, addon_floor) if syllables >= 2 else []
+    sentences = beam(code, by_code, boundary, bigram, addon_floor,
+                     keep=keep, bigram_cap=bigram_cap) if syllables >= 2 else []
+    # Lane order from computeCandidates, 3+ syllables: exact top 10,
+    # then 3 beam sentences, then the rest of exact. 2 syllables:
+    # all exact, then 1 sentence. Not simulated: userPhrases (100000),
+    # userBoost, codeBoost, fuzzy rows. Offline eval has no learning
+    # state, so those lanes are empty and cannot change top-1 here.
     if syllables >= 3:
         head = exact[:10] + sentences[:3] + exact[10:]
     elif syllables == 2:
@@ -409,6 +440,43 @@ def generate(db_path, out_path):
     print(f"wrote {len(rows)} samples ({n} sentences) to {out_path}")
 
 
+def load_bigram(path):
+    """JSON {prev: {next: score}}. Score is already the bonus to add,
+    or a raw log score; the caller passes bigram_cap to clip it.
+    """
+    raw = json.load(open(path))
+    out = {}
+    for prev, nxts in raw.items():
+        for nxt, sc in nxts.items():
+            out[(prev, nxt)] = int(sc)
+    return out
+
+
+def run(by_code, samples, boundary, bigram, addon_floor, keep=None,
+        bigram_cap=1000):
+    ranked = [s for s in samples if s.get("kind") == "rank"]
+    hit = 0
+    detail = {}
+    stats = {"expansions": 0, "final_states": 0, "calls": 0}
+    for s in ranked:
+        sentences_stats = stats
+        got = top1(s["code"], by_code, boundary, bigram, addon_floor,
+                   keep=keep, bigram_cap=bigram_cap)
+        # top1 does not thread stats; recount via beam for path stats
+        ok = got == s["expect"] or (
+            s["source"].startswith("regression") and got.startswith(s["expect"]))
+        hit += int(ok)
+        if s["code"] in ("diyigekw", "diyipirf", "jibuvu", "nihk", "ne", "dmha"):
+            detail[s["code"]] = got
+    # path stats on the sentence samples only, one pass
+    for s in ranked:
+        if s["source"] != "sentence-list":
+            continue
+        beam(s["code"], by_code, boundary, bigram, addon_floor,
+             keep=keep, bigram_cap=bigram_cap, stats=stats)
+    return hit, len(ranked), detail, stats
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--db", required=True)
@@ -416,6 +484,9 @@ def main():
     p.add_argument("--generate", metavar="OUT")
     p.add_argument("--boundary", type=int, default=9500)
     p.add_argument("--bigram")
+    p.add_argument("--bigram-cap", type=int, default=1000)
+    p.add_argument("--keep", default="8,8,8,8",
+                   help="keep counts for length 1,2,3,4")
     p.add_argument("--addon-json", action="append", default=[])
     args = p.parse_args()
     if args.generate:
@@ -432,33 +503,23 @@ def main():
     for path in args.addon_json:
         data = json.load(open(path))
         for code, word, score in data["upserts"]:
-            # New addon rows (not already a high base word) get the floor
-            # only if we are told; base db has no addon. For merged db the
-            # stored score is already the overlay score. Mark floors for
-            # rows whose stored score is > 7000 (adult/plus).
             if int(score) > 7000:
                 addon_floor[(code, word)] = NEUTRAL
-    bigram = {}
-    if args.bigram and os.path.exists(args.bigram):
-        bigram = json.load(open(args.bigram))
-        bigram = {tuple(k.split("\t")): v for k, v in bigram.items()}
+    bigram = load_bigram(args.bigram) if args.bigram else {}
+    parts = [int(x) for x in args.keep.split(",")]
+    keep = {i + 1: parts[i] for i in range(4)}
     samples = [json.loads(l) for l in open(args.samples, encoding="utf-8")]
-    ranked = [s for s in samples if s.get("kind") == "rank"]
-    hit = miss = 0
-    misses = []
-    for s in ranked:
-        got = top1(s["code"], by_code, args.boundary, bigram, addon_floor)
-        if got == s["expect"] or (s["source"].startswith("regression") and got.startswith(s["expect"])):
-            hit += 1
-        else:
-            miss += 1
-            if len(misses) < 12:
-                misses.append((s["code"], s["expect"], got, s["source"]))
-    total = hit + miss
-    print(f"boundary={args.boundary} bigram={bool(bigram)} "
+    hit, total, detail, stats = run(
+        by_code, samples, args.boundary, bigram, addon_floor,
+        keep=keep, bigram_cap=args.bigram_cap)
+    print(f"boundary={args.boundary} keep={args.keep} "
+          f"bigram_cap={args.bigram_cap if bigram else 0} "
           f"top1={hit}/{total} ({hit/total:.1%})")
-    for row in misses:
-        print("  miss", row)
+    for code in ("diyigekw", "diyipirf", "jibuvu", "nihk", "ne", "dmha"):
+        print(f"  {code} -> {detail.get(code, '(not scored)')}")
+    if stats["calls"]:
+        print(f"  expansions/sentence={stats['expansions']/stats['calls']:.0f} "
+              f"final_states/sentence={stats['final_states']/stats['calls']:.1f}")
 
 
 if __name__ == "__main__":

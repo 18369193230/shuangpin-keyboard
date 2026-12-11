@@ -128,28 +128,50 @@ Nothing is zeroed.
 No device run. No CI. The checklist items below are the contract;
 they are not claimed to pass until a device or a simulator run says so.
 
-## Eval and lane recall (this round)
+## Eval (corrected)
 
-Offline eval: `tools/eval_rank.py`, samples in `tools/eval/samples.jsonl`.
-Not in the app bundle. 228 sentences from a fixed everyday list, each
-character encoded as its highest-score base-dictionary code. Plus the
-checklist codes. The ranker has no per-sample exception.
+`tools/eval_rank.py` beam now matches `bestSentences`: dp is indexed
+by the landing syllable, and `dp[i+1]` is cut to 40 after position i.
+The 53/234 figure from 161e9ec measured a different engine and is void.
 
-Measured on the base dictionary, boundary 9500, 234 rankable samples:
+`keepSegment` was dead code. A segment is one code length, and
+`length(code) == 2*length(word)` for every dictionary row, so single
+characters and longer words never share a pool. The 2/4/2 split never
+ran. It has been removed. Beam and partial are `prefix(8)` plus the
+learned-phrase slot again.
 
-- before lane recall: 53/234 (22.6%)
-- after 2-single / 4-multi / 2-flex slots: 53/234
+Corrected baseline, base dictionary, boundary 9500, 234 rankable
+samples: **171/234 (73.1%)**.
 
-Top-1 did not rise. The step is kept because it did not fall, and it
-is the structural fix for "right word is 9th on this code". Path count
-stays 8 per length.
+- diyigekw → 第一个夸
+- diyipirf → 第一批人
+- jibuvu → 记不住
+- nihk → 你好
+- ne → 呢
+- dmha → 点哈
 
-Corpus bigram was built from rime-ice 2-character words (GPL-3.0),
-top 20 successors, ~42k pairs. As a path bonus it dropped the eval to
-45/234 and brought 地一个夸 back on diyigekw, because 地→一 outscored
-the unsplit 第一. Not wired in. `tools/build_bigram.py` records the
-attempt. A future table has to be unable to pay for a split the
-boundary cost exists to prevent.
+Character-successor table from rime-ice 2-character words (GPL-3.0),
+4525 characters, 42620 pairs, `tools/build_bigram.py`. Bonus is
+`min(table[last][next], cap)` on a single-character boundary, then
+the sentence cap of 2000. Three caps, same samples:
 
-boundaryCost stays 9500. It was not refit: the bigram step that was
-supposed to justify a lower value did not clear the eval.
+- cap 250: 169/234, diyigekw still 第一个夸, jibuvu still 记不住
+- cap 500: 166/234, same two
+- cap 1000: 164/234, same two
+
+Below baseline at every cap, so not wired in. boundaryCost stays 9500;
+nothing in this round earned a refit.
+
+Per-length keep, offline only, engine unchanged. Fetch is 40 by
+stored score. On the base dictionary, codes with more than 8 rows:
+length 1 = 73%, length 2 = 1%, length 3 = 0%, length 4 = 0%. So a
+keep above 8 only has rows to take for single characters and a thin
+slice of 2-character words.
+
+- 8/8/8/8: 171/234, 1540 expansions/sentence
+- 4/12/8/8: 171/234, 798 expansions/sentence
+- 6/12/10/8: 171/234, 1228 expansions/sentence
+
+No top-1 change. Recommendation: leave keep at 8. Raising length 2–4
+cannot see rows the dictionary does not have; raising length 1 grows
+the path count for no gain on this set.
