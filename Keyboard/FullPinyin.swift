@@ -106,7 +106,22 @@ enum FullPinyin {
 
     // MARK: - Parsing
 
+    // Single-entry memos: candidates, preview and the LLM request
+    // all parse the same buffer within one keystroke.
+    private static var parseMemo: (buffer: String, result: [Parse])?
+    private static var candidateMemo:
+        (buffer: String, generation: Int, result: [Candidate])?
+
     static func parses(for buffer: String) -> [Parse] {
+        if let memo = parseMemo, memo.buffer == buffer {
+            return memo.result
+        }
+        let result = computeParses(for: buffer)
+        parseMemo = (buffer, result)
+        return result
+    }
+
+    private static func computeParses(for buffer: String) -> [Parse] {
         let chars = Array(buffer.lowercased())
         guard !chars.isEmpty else { return [] }
         var found: [Parse] = []
@@ -306,6 +321,19 @@ enum FullPinyin {
     static func candidates(for buffer: String) -> [Candidate] {
         let buffer = buffer.lowercased()
         guard !buffer.isEmpty else { return [] }
+        let generation = Engine.shared.learningGeneration
+        if let memo = candidateMemo, memo.buffer == buffer,
+           memo.generation == generation {
+            return memo.result
+        }
+        let result = computeCandidates(for: buffer)
+        candidateMemo = (buffer, generation, result)
+        return result
+    }
+
+    private static func computeCandidates(
+        for buffer: String
+    ) -> [Candidate] {
         let allParses = parses(for: buffer)
         var result: [Candidate] = []
         var seen = Set<String>()

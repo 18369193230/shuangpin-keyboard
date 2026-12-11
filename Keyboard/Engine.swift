@@ -1345,6 +1345,9 @@ final class Engine {
     // MARK: - Candidates
 
     private var candidateCache = HalfEvictingCache<CachedCandidates>(limit: 250)
+    /// Bumped on every learning change; FullPinyin's per-buffer
+    /// memo keys on it so learned words take effect immediately.
+    private(set) var learningGeneration = 0
     private var fuzzyCache = HalfEvictingCache<[(String, Int)]>(limit: 250)
 
     // What the computation in flight has read from the learning state
@@ -1790,6 +1793,7 @@ final class Engine {
             as? [String: [String: Int]]) ?? [:]
 
     func learnBigram(previous: String, next: String) {
+        learningGeneration += 1
         guard !previous.isEmpty, !next.isEmpty, previous != next else { return }
         var row = bigrams[previous] ?? [:]
         row[next, default: 0] += 1
@@ -1998,6 +2002,7 @@ final class Engine {
     /// Learn the words inside a committed sentence (greedy longest
     /// dictionary match), so sentence picks also train word frequency.
     func learnSentence(_ text: String) {
+        learningGeneration += 1
         guard text.count >= 3 else { return }
         let chars = Array(text)
         var previousWord = ""
@@ -2032,6 +2037,7 @@ final class Engine {
     }
 
     func learn(_ word: String) {
+        learningGeneration += 1
         userCounts[word, default: 0] += 1
         lastLearned[word] = Date().timeIntervalSince1970
         candidateCache.removeAll()
@@ -2042,6 +2048,7 @@ final class Engine {
     /// same code offers it first next time even when the text is a
     /// composed sentence with no dictionary entry of its own.
     func learnPhrase(code: String, text: String) {
+        learningGeneration += 1
         guard code.count >= 2, !text.isEmpty, text != code else { return }
         userPhrases[code, default: [:]][text, default: 0] += 1
         if let row = userPhrases[code], row.count > 10 {
