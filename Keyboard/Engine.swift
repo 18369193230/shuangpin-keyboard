@@ -199,6 +199,27 @@ final class Engine {
                .decode([String: [String: Int]].self, from: data) {
             userPhrases = decoded
         }
+        // One-time clear of learned data (2026-12-11, user
+        // request): picks made while abbreviation learning
+        // polluted full-pinyin candidates weighted the old
+        // counts, which would skew retesting the fix.
+        if !UserDefaults.standard.bool(
+            forKey: "learning_reset_20261211") {
+            UserDefaults.standard.set(
+                true, forKey: "learning_reset_20261211")
+            userCounts = [:]
+            userPhrases = [:]
+            UserDefaults.standard.removeObject(
+                forKey: "user_last_learned")
+            UserDefaults.standard.removeObject(
+                forKey: "bigram_counts")
+            if let data = try? JSONEncoder().encode(userCounts) {
+                try? data.write(to: userCountsURL, options: .atomic)
+            }
+            if let data = try? JSONEncoder().encode(userPhrases) {
+                try? data.write(to: userPhrasesURL, options: .atomic)
+            }
+        }
         // One-time migration: phrases learned before dual-write sit
         // only under natural-code keys, invisible to abbreviation
         // pattern reads. Backfill pattern keys (max count, old keys
@@ -2237,6 +2258,17 @@ final class Engine {
         for key: String
     ) -> [String: Int]? {
         var merged = userPhrases[key] ?? [:]
+        if !key.contains("?") && !key.contains("[") {
+            // Read-time filter for already-polluted exact keys:
+            // a dictionary word learned under a code that is not
+            // its own (nabm -> 牛逼 from picking it in nabian)
+            // must not resurface. Sentences with no dictionary
+            // code （午安安） stay.
+            merged = merged.filter { text, _ in
+                let codes = naturalCodes(forWord: text)
+                return codes.isEmpty || codes.contains(key)
+            }
+        }
         let alternate: String?
         if key.contains("?") || key.contains("[") {
             // No reverse index. Dual-write stores the phrase under
@@ -2262,6 +2294,17 @@ final class Engine {
             }
         }
         return merged.isEmpty ? nil : merged
+    }
+
+    /// Whether a phrase may be stored under an exact code:
+    /// dictionary words only under their own code, sentences
+    /// with no dictionary entry anywhere.
+    func canLearnPhrase(_ text: String,
+                        underExactCode code: String) -> Bool {
+        locked {
+            let codes = naturalCodes(forWord: text)
+            return codes.isEmpty || codes.contains(code)
+        }
     }
 
     func learnPhrase(code: String, text: String) {
