@@ -479,7 +479,7 @@ enum FullPinyin {
                 merge(candidates(for: parse, bufferCount: buffer.count),
                       primary: false,
                       earlyInsert: parse.isComplete,
-                      earlyLimit: 3)
+                      earlyLimit: max(0, 3 - earlyInserted))
             }
         }
         // Abbreviation （简拼 nh -> 你好） and mixed full+initial
