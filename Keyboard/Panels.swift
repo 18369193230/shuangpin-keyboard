@@ -1080,7 +1080,7 @@ final class SettingsPanelView: UIView {
             switch WallpaperStore.importFromPasteboard() {
             case .success:
                 wallpaperStatus.text = "已设置"
-                self?.onWallpaperChanged?()
+                self.onWallpaperChanged?()
             case .noImage:
                 wallpaperStatus.text = "剪贴板里没有图片"
             case .failed:
