@@ -173,6 +173,13 @@ final class KeyboardViewController: UIInputViewController {
     private var composingPickText = ""
     private var composingPickCount = 0
     private var candidates: [Candidate] = []
+    /// Buffer (and dictionary generation) the current candidate
+    /// list was computed for. Search is asynchronous, so after a
+    /// fast keystroke the strip can briefly show the previous
+    /// buffer's list; taps and flush check this before trusting
+    /// the list.
+    private var candidatesBuffer: String?
+    private var candidatesDictGeneration = -1
     /// Expression typed on the number pad, mirrored from the text field
     /// so the candidate bar can offer "1+1=2" and "2".
     private var calcBuffer = ""
@@ -1098,7 +1105,15 @@ final class KeyboardViewController: UIInputViewController {
                 guard let self, let button, !button.didLongPressReset
                 else { return }
                 self.feedback()
-                self.selectCandidate(candidate)
+                // Filtered/single-char grids are computed
+                // synchronously for a buffer prefix; only the
+                // unfiltered grid shares the async strip list.
+                if self.expandFilterConsumed == 0,
+                   !self.expandSingleOnly {
+                    self.selectCandidateTapped(candidate, index: offset)
+                } else {
+                    self.selectCandidate(candidate)
+                }
             }
             button.widthAnchor.constraint(
                 equalToConstant: cellWidth).isActive = true
@@ -1350,7 +1365,7 @@ final class KeyboardViewController: UIInputViewController {
             button.onTap = { [weak self] in
                 guard let self else { return }
                 self.feedback()
-                self.selectCandidate(candidate)
+                self.selectCandidateTapped(candidate, index: index)
             }
         }
     }
@@ -3015,13 +3030,15 @@ final class KeyboardViewController: UIInputViewController {
         refreshTopBar()
     }
 
-    /// Candidate computation + strip rebuild used to run
-    /// synchronously inside touchesBegan, so every key-down paid
-    /// engine + layout before the next touch could be processed
-    /// (不跟手, occasional dropped-feeling letters at speed).
-    /// The letter itself lands in buffer immediately; computation
-    /// coalesces to the next runloop turn, before the next touch
-    /// event is dispatched. Space/return/commit flush first.
+    /// Candidate computation used to run synchronously inside
+    /// touchesBegan, so every key-down paid engine + layout
+    /// before the next touch could be processed (不跟手,
+    /// occasional dropped-feeling letters at speed). The letter
+    /// itself lands in buffer immediately and the preview
+    /// follows; the search runs on candidateQueue and only the
+    /// latest generation's result is applied. Space/return/
+    /// commit flush first; a tap on a stale list flushes too
+    /// (selectCandidateTapped).
     private func scheduleCandidateRefresh() {
         candidateStateLock.lock()
         candidateGeneration &+= 1
@@ -3048,6 +3065,9 @@ final class KeyboardViewController: UIInputViewController {
                 self.candidateRefreshScheduled = false
                 self.dismissResetPopup()
                 self.candidates = result
+                self.candidatesBuffer = snapshot
+                self.candidatesDictGeneration =
+                    Engine.shared.dictionaryGeneration
                 self.updateComposingPreview()
                 self.refreshTopBar()
                 self.requestLLMSentence()
@@ -3065,9 +3085,49 @@ final class KeyboardViewController: UIInputViewController {
         candidateStateLock.unlock()
         candidateRefreshScheduled = false
         dismissResetPopup()
+        // Already showing this buffer's result against the
+        // current dictionary: recomputing on the main thread
+        // (and waiting on the engine lock) is pure hitch, and
+        // delete/select paths flush constantly.
+        if candidatesBuffer == buffer,
+           candidatesDictGeneration
+               == Engine.shared.dictionaryGeneration {
+            updateComposingPreview()
+            refreshTopBar()
+            return
+        }
         candidates = Engine.shared.candidates(for: buffer)
+        candidatesBuffer = buffer
+        candidatesDictGeneration = Engine.shared.dictionaryGeneration
         updateComposingPreview()
         refreshTopBar()
+    }
+
+    /// Tap on the strip / unfiltered grid. If the list still
+    /// belongs to a previous buffer (async search not landed),
+    /// flush first and pick the same position in the fresh
+    /// list instead of committing a stale word under the
+    /// wrong code.
+    private func selectCandidateTapped(_ candidate: Candidate,
+                                       index: Int) {
+        guard candidatesBuffer != buffer
+                || candidatesDictGeneration
+                    != Engine.shared.dictionaryGeneration
+        else {
+            selectCandidate(candidate)
+            return
+        }
+        flushCandidateRefresh()
+        // Only commit the word the user actually saw. If it is
+        // gone from the fresh list, show the fresh list and let
+        // them tap again instead of silently committing the
+        // word that now sits at the same position.
+        if let same = candidates.first(where: {
+            $0.text == candidate.text
+                && $0.consumed == candidate.consumed
+        }) {
+            selectCandidate(same)
+        }
     }
 
     private func refreshCandidates() {
@@ -3243,12 +3303,12 @@ final class KeyboardViewController: UIInputViewController {
         let mixed = Self.isMixedChineseEnglish(candidate.text)
         let pickedCode = String(buffer.prefix(
             min(candidate.consumed, buffer.count)))
-        if !mixed { Engine.shared.learn(code: pickedCode, word: candidate.text) }
-        Engine.shared.learnPhrase(code: pickedCode, text: candidate.text)
-        if !mixed {
-            Engine.shared.learnSentence(candidate.text)
-            Engine.shared.learnBigram(previous: lastCommittedWord, next: candidate.text)
-        }
+        Engine.shared.learnSelection(
+            code: pickedCode, text: candidate.text,
+            previousWord: lastCommittedWord, mixed: mixed)
+        // Learning just changed ranking inputs; the flush guard
+        // must not treat the pre-learning list as current.
+        candidatesBuffer = nil
         lastCommittedWord = candidate.text
         composingPickCode += pickedCode
         composingPickText += candidate.text

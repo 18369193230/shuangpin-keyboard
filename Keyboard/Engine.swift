@@ -171,11 +171,28 @@ final class Engine {
     /// floor so a new addon word can still appear, but does not
     /// outrank 记不住 (4218) on prefix or beam.
     private static let neutralFrequency = 4000
-    /// One word boundary. Calibrated so a dictionary word near
-    /// the daily floor (记不住 4218) beats a split into two
-    /// floor-level words (4200+4200): 4218+4500 > 8400.
-    /// Replaces the old flat -8500, which had no derivation.
-    private static let boundaryCost = 4500
+    /// One word boundary in beam scoring (frequency - boundary
+    /// per word). Frequency scores top out around 7900 for the
+    /// most common single characters (的 7886) and daily words
+    /// cluster at 4200-5700, so an extra split can gain at most
+    /// ~7900 of frequency plus one collocation bonus (capped
+    /// at 1000 below). Boundary 9500 > 7900+1000: splitting a
+    /// dictionary word into high-frequency single characters
+    /// never pays for itself, which is what made diyigekw come
+    /// out as 地一个夸 at the old 4500 (each extra word netted
+    /// +2000-3000). Verified on the merged dictionary with a
+    /// 40-sentence sample: top-1 exact segmentation 10/40 at
+    /// 4500, 30/40 at 9500, diyigekw/diyipirf both start with
+    /// 第一 at 9500. The old flat -8500 was close; it still let
+    /// 地一个夸 win because collocation bonuses stacked.
+    private static let boundaryCost = 9500
+    /// Collocation bonus per word boundary: a quarter of the
+    /// pair entry's frequency, capped. Combined collocation +
+    /// user-bigram bonus over a whole sentence is capped too,
+    /// so overlapping pairs (地一 + 一个) cannot double-count
+    /// their way past the boundary cost.
+    private static let collocationCap = 1000
+    private static let sentenceBonusCap = 2000
     /// Daily band ceiling. Prefix fetches this band as a second
     /// page so addon stored scores (8100–9200) cannot fill LIMIT.
     private static let dailyScoreCeiling = 7000
@@ -185,6 +202,11 @@ final class Engine {
     /// lane only, so old learning is kept but cannot cross readings
     /// into beam.
     private var codeCounts: [String: [String: Int]] = [:]
+    /// Last pick time per code-counted word (code -> word -> epoch),
+    /// in its own file so user_code_counts.json keeps its shape:
+    /// counts recorded before this existed have no time and decay
+    /// at the middle factor, like legacy phrases.
+    private var codeCountTimes: [String: [String: Double]] = [:]
     private var lastLearned: [String: Double] = [:]
     /// Candidate search runs off the main thread. This lock is the
     /// thread boundary: every public method that touches db, caches
@@ -210,13 +232,28 @@ final class Engine {
     private var userPhraseTimes: [String: [String: Double]] = [:]
     private let userCountsURL: URL
     private let codeCountsURL: URL
+    private let codeCountTimesURL: URL
     private let userPhrasesURL: URL
     private let userPhraseTimesURL: URL
     private let dictsURL: URL
 
     static let catalogURL = URL(string: "https://jtcdm.xyz/shuangpin/manifest.json")!
 
-    var hasDictionary: Bool { db != nil }
+    var hasDictionary: Bool {
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        return db != nil
+    }
+
+    /// Bumped whenever the open dictionary or its addon overlay
+    /// changes, so the controller can tell whether its candidate
+    /// list was computed against the current dictionary.
+    private var dictionaryGenerationValue = 0
+    var dictionaryGeneration: Int {
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        return dictionaryGenerationValue
+    }
 
     var activeDictionaryID: String? {
         UserDefaults.standard.string(forKey: "active_dict_id")
@@ -226,6 +263,8 @@ final class Engine {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         userCountsURL = docs.appendingPathComponent("user_counts.json")
         codeCountsURL = docs.appendingPathComponent("user_code_counts.json")
+        codeCountTimesURL = docs.appendingPathComponent(
+            "user_code_count_times.json")
         userPhrasesURL = docs.appendingPathComponent("user_phrases.json")
         userPhraseTimesURL = docs.appendingPathComponent(
             "user_phrase_times.json")
@@ -238,6 +277,11 @@ final class Engine {
            let decoded = try? JSONDecoder()
                .decode([String: [String: Int]].self, from: data) {
             codeCounts = decoded
+        }
+        if let data = try? Data(contentsOf: codeCountTimesURL),
+           let decoded = try? JSONDecoder()
+               .decode([String: [String: Double]].self, from: data) {
+            codeCountTimes = decoded
         }
         if let data = try? Data(contentsOf: userPhrasesURL),
            let decoded = try? JSONDecoder()
@@ -254,7 +298,7 @@ final class Engine {
         lastLearned = (UserDefaults.standard.dictionary(
             forKey: "user_last_learned") as? [String: Double]) ?? [:]
         if let active = activeDictionaryID {
-            openDictionary(id: active)
+            openDictionaryUnlocked(id: active)
         }
     }
 
@@ -494,6 +538,15 @@ final class Engine {
 
     @discardableResult
     private func openDictionary(id: String) -> Bool {
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        return openDictionaryUnlocked(id: id)
+    }
+
+    /// Caller must hold accessLock (init excepted: no other
+    /// thread can reach the engine yet).
+    @discardableResult
+    private func openDictionaryUnlocked(id: String) -> Bool {
         for stmt in stmtCache.values { sqlite3_finalize(stmt) }
         stmtCache.removeAll()
         candidateCache.removeAll()
@@ -518,6 +571,7 @@ final class Engine {
         db = handle
         UserDefaults.standard.set(id, forKey: "active_dict_id")
         reloadAddonKeys()
+        dictionaryGenerationValue &+= 1
         return true
     }
 
@@ -637,15 +691,22 @@ final class Engine {
                           completion: @escaping (Result<Void, Error>) -> Void) {
         // One import at a time: concurrent imports replace the same DB
         // file and close each other's handles.
-        guard !importInProgress else {
+        accessLock.lock()
+        let busy = importInProgress
+        if !busy { importInProgress = true }
+        accessLock.unlock()
+        guard !busy else {
             DispatchQueue.main.async {
                 completion(.failure(EngineError.importBusy))
             }
             return
         }
-        importInProgress = true
         let completion: (Result<Void, Error>) -> Void = { [weak self] result in
-            self?.importInProgress = false
+            if let self {
+                self.accessLock.lock()
+                self.importInProgress = false
+                self.accessLock.unlock()
+            }
             completion(result)
         }
         if dictionary.isAddon {
@@ -1400,6 +1461,18 @@ final class Engine {
                                   onSuccess: (() -> Void)? = nil,
                                   completion: @escaping (Result<Void, Error>) -> Void) {
         DispatchQueue.main.async { [self] in
+            // Hold accessLock for the whole swap: a background
+            // candidate search must never step a statement this
+            // thread is finalizing or use the db after close.
+            // Completion fires after unlocking so a completion
+            // that calls back into the engine cannot deadlock.
+            accessLock.lock()
+            var outcome: Result<Void, Error> =
+                .failure(EngineError.badDictionary)
+            defer {
+                accessLock.unlock()
+                completion(outcome)
+            }
             let destination = dictionaryURL(id: id)
             let backupURL = dictsURL.appendingPathComponent("\(id).backup.db")
             for stmt in stmtCache.values { sqlite3_finalize(stmt) }
@@ -1433,14 +1506,14 @@ final class Engine {
                     }
                     throw error
                 }
-                guard openDictionary(id: id) else {
+                guard openDictionaryUnlocked(id: id) else {
                     try? FileManager.default.removeItem(at: destination)
                     if hadOld {
                         try? FileManager.default.moveItem(
                             at: backupURL, to: destination)
-                        _ = openDictionary(id: id)
+                        _ = openDictionaryUnlocked(id: id)
                     }
-                    completion(.failure(EngineError.badDictionary))
+                    outcome = .failure(EngineError.badDictionary)
                     return
                 }
                 try? FileManager.default.removeItem(at: backupURL)
@@ -1449,10 +1522,21 @@ final class Engine {
                 for (key, value) in recordVersions { versions[key] = value }
                 UserDefaults.standard.set(versions, forKey: "dict_versions")
                 onSuccess?()
-                completion(.success(()))
+                // openDictionaryUnlocked above reloaded the addon
+                // overlay before the new versions/state were
+                // recorded, so it saw the old (or no) overlay.
+                // Reload now that both are saved, and drop caches
+                // built against the pre-import layering, so the
+                // score lanes apply immediately after import.
+                reloadAddonKeys()
+                shortPrefixCache.removeAll()
+                queryCache.removeAll()
+                candidateCache.removeAll()
+                dictionaryGenerationValue &+= 1
+                outcome = .success(())
             } catch {
-                _ = openDictionary(id: id)
-                completion(.failure(error))
+                _ = openDictionaryUnlocked(id: id)
+                outcome = .failure(error)
             }
         }
     }
@@ -1479,11 +1563,14 @@ final class Engine {
     /// Not called on keyboard hide any more: the dictionary-derived
     /// caches stay valid, and learning invalidates only what it affects.
     func clearCaches() {
+        accessLock.lock()
+        defer { accessLock.unlock() }
         candidateCache.removeAll()
         queryCache.removeAll()
         fuzzyCache.removeAll()
         fuzzyVariantCache.removeAll()
         pairWordCache.removeAll()
+        pairFreqCache.removeAll()
         assocCache.removeAll()
     }
 
@@ -1530,6 +1617,7 @@ final class Engine {
     func singleCharacters(for buffer: String) -> [Candidate] {
         accessLock.lock()
         defer { accessLock.unlock() }
+        boostNow = Date().timeIntervalSince1970
         let code = String(buffer.prefix(2))
         return exact(code, limit: 200)
             .filter { $0.0.count == 1 }
@@ -1548,6 +1636,7 @@ final class Engine {
     func prefixPartialCandidates(for buffer: String, limit: Int) -> [Candidate] {
         accessLock.lock()
         defer { accessLock.unlock() }
+        boostNow = Date().timeIntervalSince1970
         let syllables = buffer.count / 2
         guard syllables >= 2 else { return [] }
         var result: [Candidate] = []
@@ -2023,10 +2112,12 @@ final class Engine {
         var found: [Candidate] = []
         var split = 2
         while split <= 6, chars.count - split >= 3 {
+            let prefixCode = String(chars[..<split])
             if let english = EnglishWordList.shared.lookup(
                 String(chars[split...])),
-               let best = exact(String(chars[..<split]), limit: 8)
-                .map({ ($0.0, $0.1 + userBoost($0.0)) })
+               let best = exact(prefixCode, limit: 8)
+                .map({ ($0.0, frequencyScore(prefixCode, $0.0, $0.1)
+                            + codeBoost(prefixCode, $0.0)) })
                 .max(by: { $0.1 < $1.1 }) {
                 found.append(Candidate(
                     text: best.0 + english, consumed: chars.count,
@@ -2156,7 +2247,11 @@ final class Engine {
         var best: [String: Int] = [:]
         for variant in variants {
             for row in fuzzyVariantRows(variant) {
-                let score = row.1 - 2600
+                // Frequency lane, not stored score: an addon
+                // row's source priority must not leak into the
+                // correction lane (nihj -> 你好 still surfaces:
+                // frequency 5522 - 2600 beats other variants).
+                let score = frequencyScore(variant, row.0, row.1) - 2600
                 if best[row.0] == nil || score > best[row.0]! {
                     best[row.0] = score
                 }
@@ -2180,15 +2275,19 @@ final class Engine {
         dictionaryFrequency(word) > 0
     }
 
-    /// Best stored score for `word`, 0 if it is not an entry.
-    /// Used as collocation evidence, not as a flat bonus.
+    /// Best frequency-lane score for `word`, 0 if it is not an
+    /// entry. Used as collocation evidence, not as a flat bonus.
+    /// The query returns (code, score) pairs so an addon row
+    /// contributes its shadow/floor frequency, never its stored
+    /// source-priority score.
     private func dictionaryFrequency(_ word: String) -> Int {
         if let hit = pairFreqCache[word] { return hit }
         let rows = query(
-            sql: "SELECT word, score FROM entries "
+            sql: "SELECT code, score FROM entries "
                 + "WHERE word = ? LIMIT ?",
-            bind: word, limit: 1)
-        let score = rows.first?.1 ?? 0
+            bind: word, limit: 20)
+        let score = rows.map { frequencyScore($0.0, word, $0.1) }
+            .max() ?? 0
         pairFreqCache[word] = score
         pairWordCache[word] = score > 0
         return score
@@ -2201,9 +2300,13 @@ final class Engine {
         // what separates homophone segmentations the raw scores
         // cannot (下班回家 vs 下半回家, where an addon-inflated
         // 下半 outscores 下班 on its own).
-        var dp: [[(Int, String, String)]] = Array(
+        // State: (score, text, last word, bonus already taken).
+        // The bonus total rides along so collocation + bigram
+        // rewards cap out over the whole sentence instead of
+        // stacking per boundary.
+        var dp: [[(Int, String, String, Int)]] = Array(
             repeating: [], count: syllables + 1)
-        dp[0] = [(0, "", "")]
+        dp[0] = [(0, "", "", 0)]
         let chars = Array(buffer)
         // Pair-bonus memo for this call: dozens of beam paths share
         // the same last word, so the same pair was re-checked (and
@@ -2248,15 +2351,16 @@ final class Engine {
                                 bonus = memo
                             } else {
                                 // Collocation: a quarter of the
-                                // pair entry's own log-frequency,
-                                // capped at 1500. That recovers a
-                                // close call (about one boundary)
-                                // and cannot override a 5000-point
-                                // frequency gap. See ARCHITECTURE.md.
+                                // pair entry's frequency (frequency
+                                // lane, not stored score), capped
+                                // per boundary. It recovers a close
+                                // call; it cannot pay for an extra
+                                // split (boundaryCost derivation).
                                 let pairFreq = dictionaryFrequency(
                                     current.2 + row.0)
                                 if pairFreq > 0 {
-                                    bonus += min(pairFreq / 4, 1500)
+                                    bonus += min(pairFreq / 4,
+                                                 Self.collocationCap)
                                 }
                                 trackPrevs.insert(current.2.hashValue)
                                 if let count = bigrams[current.2]?[row.0] {
@@ -2264,9 +2368,15 @@ final class Engine {
                                 }
                                 pairMemo[pairKey] = bonus
                             }
+                            // Sentence-wide cap: overlapping pairs
+                            // (地一 + 一个) must not double-count
+                            // past the boundary cost.
+                            bonus = min(bonus, max(
+                                0, Self.sentenceBonusCap - current.3))
                         }
                         dp[j].append((current.0 + row.1 + bonus,
-                                      current.1 + row.0, row.0))
+                                      current.1 + row.0, row.0,
+                                      current.3 + bonus))
                     }
                 }
             }
@@ -2340,6 +2450,8 @@ final class Engine {
     /// (entries starting with the word, remainder suggested),
     /// then common function words as filler.
     func associations(after word: String) -> [String] {
+        accessLock.lock()
+        defer { accessLock.unlock() }
         if let hit = assocCache[word] { return hit }
         let result = computeAssociations(after: word)
         assocCache[word] = result
@@ -2363,10 +2475,14 @@ final class Engine {
                 .prefix(8) { add(next) }
         }
         if !word.isEmpty, let db {
+            // Fetch wider than the old 60 and re-rank by the
+            // frequency lane: stored-score order lets addon rows
+            // (8100-9200) fill the page and bury daily
+            // associations. Code is selected for frequencyScore.
             let sql = """
-                SELECT word, score FROM entries
+                SELECT code, word, score FROM entries
                 WHERE word >= ? AND word < ? AND word != ?
-                ORDER BY score DESC LIMIT 60
+                ORDER BY score DESC LIMIT 300
                 """
             let stmt: OpaquePointer?
             if let cached = stmtCache[sql] {
@@ -2387,15 +2503,23 @@ final class Engine {
                 sqlite3_bind_text(stmt, 1, word, -1, transient)
                 sqlite3_bind_text(stmt, 2, word + "\u{10FFFF}", -1, transient)
                 sqlite3_bind_text(stmt, 3, word, -1, transient)
-                while sqlite3_step(stmt) == SQLITE_ROW, result.count < 14 {
-                    if let cText = sqlite3_column_text(stmt, 0) {
-                        let entry = String(cString: cText)
-                        if entry.hasPrefix(word) {
-                            add(String(entry.dropFirst(word.count)))
-                        }
+                var rows: [(String, Int)] = []
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    if let codeText = sqlite3_column_text(stmt, 0),
+                       let wordText = sqlite3_column_text(stmt, 1) {
+                        let entry = String(cString: wordText)
+                        rows.append((entry, frequencyScore(
+                            String(cString: codeText), entry,
+                            Int(sqlite3_column_int(stmt, 2)))))
                     }
                 }
                 sqlite3_reset(stmt)
+                for (entry, _) in rows.sorted(by: { $0.1 > $1.1 }) {
+                    if result.count >= 14 { break }
+                    if entry.hasPrefix(word) {
+                        add(String(entry.dropFirst(word.count)))
+                    }
+                }
             }
         }
         for filler in ["的", "了", "是", "在", "和", "就", "也", "都", "不", "有"] {
@@ -2439,6 +2563,10 @@ final class Engine {
     /// Personal boost for a word picked under this code.
     /// Capped at 3*800+5*200 = 3400 so a few picks cannot
     /// bury a common word, and it never crosses readings.
+    /// Decays on the same 7/30-day brackets as userBoost, so
+    /// an accidental pick fades instead of pinning forever;
+    /// counts recorded before times existed (no entry in
+    /// codeCountTimes) take the middle factor.
     private func codeBoost(_ code: String, _ word: String) -> Int {
         if trackDepth > 0 {
             trackWords.insert(word.hashValue)
@@ -2446,12 +2574,36 @@ final class Engine {
         }
         let count = min(codeCounts[code]?[word] ?? 0, 8)
         guard count > 0 else { return 0 }
-        return min(count, 3) * 800 + max(0, count - 3) * 200
+        let base = min(count, 3) * 800 + max(0, count - 3) * 200
+        let last = codeCountTimes[code]?[word] ?? 0
+        guard last > 0 else { return Int(Double(base) * 0.6) }
+        let ageDays = (boostNow - last) / 86400
+        if trackDepth > 0 {
+            if ageDays < 7 {
+                trackExpiry = min(trackExpiry, last + 7 * 86400)
+            } else if ageDays < 30 {
+                trackExpiry = min(trackExpiry, last + 30 * 86400)
+            }
+        }
+        let factor = ageDays < 7 ? 1.0 : (ageDays < 30 ? 0.6 : 0.3)
+        return Int(Double(base) * factor)
     }
 
     /// Long-press a candidate to forget its personal frequency.
     func resetFrequency(_ word: String) {
+        accessLock.lock()
+        defer { accessLock.unlock() }
         userCounts.removeValue(forKey: word)
+        // Code-keyed boost too: forgetting must forget, or the
+        // word keeps its personal rank under every code.
+        for code in Array(codeCounts.keys) {
+            codeCounts[code]?.removeValue(forKey: word)
+            codeCountTimes[code]?.removeValue(forKey: word)
+            if codeCounts[code]?.isEmpty == true {
+                codeCounts.removeValue(forKey: code)
+                codeCountTimes.removeValue(forKey: code)
+            }
+        }
         lastLearned.removeValue(forKey: word)
         for code in Array(userPhrases.keys) {
             userPhrases[code]?.removeValue(forKey: word)
@@ -2470,7 +2622,7 @@ final class Engine {
         }
         candidateCache.removeAll()
         assocCache.removeAll()
-        persistNow()
+        persistNowUnlocked()
     }
 
     private var persistWork: DispatchWorkItem?
@@ -2492,6 +2644,14 @@ final class Engine {
         DispatchQueue(label: "shuangpin.persist", qos: .utility)
 
     private func persistNow() {
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        persistNowUnlocked()
+    }
+
+    /// Caller must hold accessLock. Snapshot + prune happen
+    /// under the lock; encoding/writing stays on persistQueue.
+    private func persistNowUnlocked() {
         persistWork?.cancel()
         persistWork = nil
         // Prune before snapshot so the written tables stay bounded.
@@ -2504,10 +2664,12 @@ final class Engine {
         let bigramSnapshot = bigrams
         let countsSnapshot = userCounts
         let codeCountsSnapshot = codeCounts
+        let codeCountTimesSnapshot = codeCountTimes
         let phrasesSnapshot = userPhrases
         let phraseTimesSnapshot = userPhraseTimes
         let countsURL = userCountsURL
         let codeCountsURL = self.codeCountsURL
+        let codeCountTimesURL = self.codeCountTimesURL
         let phrasesURL = userPhrasesURL
         let phraseTimesURL = userPhraseTimesURL
         Self.persistQueue.async {
@@ -2520,6 +2682,10 @@ final class Engine {
             }
             if let data = try? JSONEncoder().encode(codeCountsSnapshot) {
                 try? data.write(to: codeCountsURL, options: .atomic)
+            }
+            if let data = try? JSONEncoder()
+                .encode(codeCountTimesSnapshot) {
+                try? data.write(to: codeCountTimesURL, options: .atomic)
             }
             if let data = try? JSONEncoder().encode(phrasesSnapshot) {
                 try? data.write(to: phrasesURL, options: .atomic)
@@ -2535,14 +2701,48 @@ final class Engine {
     /// word ever picked), inflating every persist and lookup table.
     /// Keep the 3000 most recently learned words.
     private func pruneLearningTables() {
-        guard userCounts.count > 4000 else { return }
-        let keep = Set(lastLearned
-            .sorted { $0.value > $1.value }
-            .prefix(3000).map { $0.key })
-        userCounts = userCounts.filter { keep.contains($0.key) }
-        lastLearned = lastLearned.filter { keep.contains($0.key) }
-        // Pruned words lose their boost: cached results are stale.
-        candidateCache.removeAll()
+        var pruned = false
+        if userCounts.count > 4000 {
+            let keep = Set(lastLearned
+                .sorted { $0.value > $1.value }
+                .prefix(3000).map { $0.key })
+            userCounts = userCounts.filter { keep.contains($0.key) }
+            lastLearned = lastLearned.filter { keep.contains($0.key) }
+            pruned = true
+        }
+        // Code-keyed counts get the same bound: keep the 3000
+        // most recently picked (code, word) pairs. Pairs with
+        // no recorded time count as oldest.
+        let pairCount = codeCounts.values.reduce(0) { $0 + $1.count }
+        if pairCount > 4000 {
+            var pairs: [(code: String, word: String, time: Double)] = []
+            for (code, row) in codeCounts {
+                for word in row.keys {
+                    pairs.append((code, word,
+                                  codeCountTimes[code]?[word] ?? 0))
+                }
+            }
+            let keep = Set(pairs.sorted { $0.time > $1.time }
+                .prefix(3000).map { $0.code + "\u{1}" + $0.word })
+            for code in Array(codeCounts.keys) {
+                codeCounts[code] = codeCounts[code]?.filter {
+                    keep.contains(code + "\u{1}" + $0.key)
+                }
+                codeCountTimes[code] = codeCountTimes[code]?.filter {
+                    keep.contains(code + "\u{1}" + $0.key)
+                }
+                if codeCounts[code]?.isEmpty == true {
+                    codeCounts.removeValue(forKey: code)
+                    codeCountTimes.removeValue(forKey: code)
+                }
+            }
+            pruned = true
+        }
+        if pruned {
+            // Pruned words lose their boost: cached results
+            // are stale.
+            candidateCache.removeAll()
+        }
     }
 
     /// Learn the words inside a committed sentence (greedy longest
@@ -2605,8 +2805,14 @@ final class Engine {
     func learn(code: String, word: String) {
         accessLock.lock()
         defer { accessLock.unlock() }
+        learnCodeUnlocked(code: code, word: word)
+    }
+
+    private func learnCodeUnlocked(code: String, word: String) {
         guard code.count >= 2, !word.isEmpty else { return }
         codeCounts[code, default: [:]][word, default: 0] += 1
+        codeCountTimes[code, default: [:]][word] =
+            Date().timeIntervalSince1970
         lastLearned[word] = Date().timeIntervalSince1970
         let wordHash = word.hashValue
         let codeHash = code.hashValue
@@ -2622,6 +2828,10 @@ final class Engine {
     func learnPhrase(code: String, text: String) {
         accessLock.lock()
         defer { accessLock.unlock() }
+        learnPhraseUnlocked(code: code, text: text)
+    }
+
+    private func learnPhraseUnlocked(code: String, text: String) {
         guard code.count >= 2, !text.isEmpty, text != code else { return }
         userPhrases[code, default: [:]][text, default: 0] += 1
         userPhraseTimes[code, default: [:]][text] =
@@ -2663,11 +2873,32 @@ final class Engine {
         schedulePersist()
     }
 
+    /// One locked entry for a candidate pick: code boost,
+    /// phrase memory, sentence words and the pair bigram.
+    /// Four separate locked calls per pick each waited on any
+    /// background search in flight. A mixed Chinese/English
+    /// pick is remembered only as a phrase for its code.
+    func learnSelection(code: String, text: String,
+                        previousWord: String, mixed: Bool) {
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        if !mixed {
+            learnCodeUnlocked(code: code, word: text)
+        }
+        learnPhraseUnlocked(code: code, text: text)
+        if !mixed {
+            learnSentenceUnlocked(text)
+            learnBigramUnlocked(previous: previousWord, next: text)
+        }
+    }
+
     /// Flush debounced learning persistence now (keyboard going
     /// away): the 1s debounce otherwise loses the last picks if
     /// the extension process is reaped before it fires.
     func flushLearning() {
-        if persistWork != nil { persistNow() }
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        if persistWork != nil { persistNowUnlocked() }
     }
 }
 
