@@ -2238,7 +2238,19 @@ final class Engine {
             alternate = Self.patternKey(forNaturalCode: key)
         }
         if let alternate, let phrases = userPhrases[alternate] {
+            // The pattern key is lossy: n?b? holds every word
+            // picked by abbreviation nb （牛逼/你别/你把）, and
+            // reading it back for the exact code nabm put those
+            // ahead of the exact 那边. A dictionary phrase only
+            // crosses over when its own code is the typed code;
+            // a learned sentence with no dictionary entry
+            // crosses when its length matches the syllable
+            // count, so wuanan still resurfaces 午安安.
             for (text, count) in phrases {
+                let codes = naturalCodes(forWord: text)
+                guard codes.contains(key)
+                    || (codes.isEmpty && text.count == key.count / 2)
+                else { continue }
                 merged[text] = max(merged[text] ?? 0, count)
             }
         }
