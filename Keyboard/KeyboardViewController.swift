@@ -207,6 +207,13 @@ final class KeyboardViewController: UIInputViewController {
     private var resetPopupWord: String?
     private var pendingTouchDownCount = 0
     private var candidateRefreshScheduled = false
+    /// Candidate search runs here. The main thread only updates
+    /// the buffer and the preview. Generation drops a result that
+    /// a newer keystroke has already superseded.
+    private let candidateQueue = DispatchQueue(
+        label: "shuangpin.candidates", qos: .userInteractive)
+    private let candidateStateLock = NSLock()
+    private var candidateGeneration = 0
     private var heightConstraint: NSLayoutConstraint?
     private var maxHeightConstraint: NSLayoutConstraint?
     private var contentTopConstraint: NSLayoutConstraint?
@@ -3016,25 +3023,55 @@ final class KeyboardViewController: UIInputViewController {
     /// coalesces to the next runloop turn, before the next touch
     /// event is dispatched. Space/return/commit flush first.
     private func scheduleCandidateRefresh() {
-        guard !candidateRefreshScheduled else { return }
+        candidateStateLock.lock()
+        candidateGeneration &+= 1
+        let generation = candidateGeneration
+        candidateStateLock.unlock()
+        let snapshot = buffer
         candidateRefreshScheduled = true
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.candidateRefreshScheduled else { return }
-            self.candidateRefreshScheduled = false
-            self.refreshCandidates()
+        // Preview follows the buffer immediately. Candidates
+        // catch up when this generation's search finishes.
+        updateComposingPreview()
+        candidateQueue.async { [weak self] in
+            guard let self else { return }
+            self.candidateStateLock.lock()
+            let current = self.candidateGeneration
+            self.candidateStateLock.unlock()
+            guard current == generation else { return }
+            let result = Engine.shared.candidates(for: snapshot)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.candidateStateLock.lock()
+                let still = self.candidateGeneration
+                self.candidateStateLock.unlock()
+                guard still == generation, self.buffer == snapshot else { return }
+                self.candidateRefreshScheduled = false
+                self.dismissResetPopup()
+                self.candidates = result
+                self.updateComposingPreview()
+                self.refreshTopBar()
+                self.requestLLMSentence()
+            }
         }
     }
 
+    /// Space and return need the candidates for the buffer as it
+    /// is right now. Compute on this thread and invalidate any
+    /// search already queued, so a late result cannot overwrite
+    /// the list this commit just used.
     private func flushCandidateRefresh() {
-        if candidateRefreshScheduled { refreshCandidates() }
-    }
-
-    private func refreshCandidates() {
-        dismissResetPopup()
+        candidateStateLock.lock()
+        candidateGeneration &+= 1
+        candidateStateLock.unlock()
         candidateRefreshScheduled = false
+        dismissResetPopup()
         candidates = Engine.shared.candidates(for: buffer)
         updateComposingPreview()
         refreshTopBar()
+    }
+
+    private func refreshCandidates() {
+        flushCandidateRefresh()
         requestLLMSentence()
     }
 
@@ -3204,9 +3241,9 @@ final class KeyboardViewController: UIInputViewController {
         // for its code; it must not feed Chinese word, sentence or
         // pair frequencies.
         let mixed = Self.isMixedChineseEnglish(candidate.text)
-        if !mixed { Engine.shared.learn(candidate.text) }
         let pickedCode = String(buffer.prefix(
             min(candidate.consumed, buffer.count)))
+        if !mixed { Engine.shared.learn(code: pickedCode, word: candidate.text) }
         Engine.shared.learnPhrase(code: pickedCode, text: candidate.text)
         if !mixed {
             Engine.shared.learnSentence(candidate.text)
