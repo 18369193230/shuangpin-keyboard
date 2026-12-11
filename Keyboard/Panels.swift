@@ -1315,6 +1315,14 @@ final class SettingsPanelView: UIView {
             button.layer.cornerRadius = 14
             button.contentEdgeInsets = UIEdgeInsets(
                 top: 6, left: 14, bottom: 6, right: 14)
+            // Equal width for every row state （一键导入/云更新/
+            // 已最新/使用/导入中…), so the column lines up.
+            button.widthAnchor.constraint(
+                equalToConstant: 96).isActive = true
+            button.setContentHuggingPriority(
+                .required, for: .horizontal)
+            button.setContentCompressionResistancePriority(
+                .required, for: .horizontal)
             button.addAction(UIAction { [weak self] _ in
                 self?.importDictionary(dictionary, button: button)
             }, for: .touchUpInside)
