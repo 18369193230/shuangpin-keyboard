@@ -310,7 +310,21 @@ enum FullPinyin {
                 for: parse.engineCode) {
                 add(row.0, bufferCount, row.1, parse.engineCode)
             }
-            for row in Engine.shared.exactPinyin(parse.engineCode, limit: 1_000_000) {
+            // Exact rows compete with last-syllable prefix
+            // completions by score: the last syllable may be
+            // unfinished (niha is usually ni hao, not ni ha),
+            // so a high-frequency completion must be able to
+            // outrank a forced exact reading. A real exact
+            // word keeps first place on its own score.
+            var competing = Engine.shared.exactPinyin(
+                parse.engineCode, limit: 1_000_000)
+            if let last = parse.syllables.last {
+                let prefix = parse.syllables.dropLast()
+                    .joined(separator: " ")
+                competing += Engine.shared.completePinyin(
+                    prefix: prefix, tail: last, limit: 200)
+            }
+            for row in competing.sorted(by: { $0.1 > $1.1 }) {
                 add(row.0, bufferCount, row.1, parse.engineCode)
             }
             if parse.syllables.count >= 2 {
@@ -451,7 +465,8 @@ enum FullPinyin {
                 }
                 merge(candidates,
                       primary: !hasComplete,
-                      earlyInsert: false)
+                      earlyInsert: hasComplete,
+                      earlyLimit: 3)
             }
         }
         // Abbreviation: initials only, zh/ch/sh kept or folded.
@@ -471,8 +486,11 @@ enum FullPinyin {
                 Candidate(text: $0.0, consumed: buffer.count,
                           score: $0.1, engineCode: tokens.joined(separator: " "))
             }
+            // Initials are the primary mode: with a complete
+            // parse the abbreviation top joins the front area
+            // instead of behind every full-pinyin candidate.
             merge(candidates, primary: !hasComplete,
-                  earlyInsert: false)
+                  earlyInsert: hasComplete, earlyLimit: 3)
             // No whole-phrase entry (spoken sentences rarely
             // have one): fall back to the longest initials
             // prefix that matches, so the user can commit it
