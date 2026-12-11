@@ -394,6 +394,7 @@ final class Engine {
         pairWordCache.removeAll()
         shortPrefixCache.removeAll()
         assocCache.removeAll()
+        naturalCodeCache.removeAll()
         if let db { sqlite3_close(db) }
         db = nil
         let path = dictionaryURL(id: id).path
@@ -979,6 +980,7 @@ final class Engine {
             pairWordCache.removeAll()
             shortPrefixCache.removeAll()
             assocCache.removeAll()
+            naturalCodeCache.removeAll()
             if let db { sqlite3_close(db) }
             db = nil
             do {
@@ -1057,6 +1059,7 @@ final class Engine {
         fuzzyCache.removeAll()
         pairWordCache.removeAll()
         assocCache.removeAll()
+        naturalCodeCache.removeAll()
     }
 
     private var stmtCache: [String: OpaquePointer] = [:]
@@ -1064,6 +1067,10 @@ final class Engine {
     /// search and fuzzy correction re-ask for the same codes many times
     /// per keystroke, and prefix scans sort thousands of rows.
     private var queryCache = HalfEvictingCache<[(String, Int)]>(limit: 800)
+    /// word -> dictionary codes, for the read-time phrase filter.
+    /// Dictionary-derived: dropped with the other caches on swap
+    /// and memory warning. Only touched under access.
+    private var naturalCodeCache: [String: [String]] = [:]
 
     private func cachedRows(_ key: String,
                             _ fetch: () -> [(String, Int)]) -> [(String, Int)] {
@@ -2347,10 +2354,21 @@ final class Engine {
 
     /// Every natural code the dictionary has for this word, highest
     /// score first. Polyphonic entries dual-write all of them.
+    /// Every natural code the dictionary has for this word, highest
+    /// score first. Polyphonic entries need all of them: the
+    /// read-time filter keeps a phrase when any of its codes is
+    /// the typed key. 16 covers the widest single character in
+    /// the bundled dictionary (8 dropped the 9th reading).
     private func naturalCodes(forWord word: String) -> [String] {
-        query(sql: "SELECT code, score FROM entries WHERE word = ? "
+        if let hit = naturalCodeCache[word] { return hit }
+        let codes = query(sql: "SELECT code, score FROM entries WHERE word = ? "
               + "ORDER BY score DESC LIMIT ?",
-              bind: word, limit: 8).map { $0.0 }
+              bind: word, limit: 16).map { $0.0 }
+        if naturalCodeCache.count >= 256 {
+            naturalCodeCache.removeAll()
+        }
+        naturalCodeCache[word] = codes
+        return codes
     }
 
     /// Flush debounced learning persistence now (keyboard going

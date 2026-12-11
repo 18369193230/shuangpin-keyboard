@@ -70,4 +70,4 @@
 
 - 简拼学过的词不得污染全拼精确码：学过 nb=牛逼后打 nabian 首选须是「那边」，牛逼/你别/你把不得排在精确词前（pattern key 回读须校验词的自然码；无词库条目的整句只跟当时选中的码走）。
 
-- wuanan 分词须 wu+an+an，不得 wu+a+nan 首选「物啊难」、不得 wa+nan 压过有词库证据的 wu+an+an；wanan 首选「晚安」。有精确词库命中的拆法优先于无命中；两边都有命中时形状惩罚仍生效（xian 仍先于 xi'an）；同音节数用精确词分数（jinan 济南、fangan 方案）。
+- wuanan 分词须 wu+an+an，不得 wu+a+nan 首选「物啊难」、不得 wa+nan 压过 wu+an+an；wanan 首选「晚安」。完整拆法按平均分段证据排序：整串 exact + 各音节 exact + 相邻音节对 exact，除以音节数再减 penalty；两边都完整且证据不等时用证据，否则用 penalty（未完成拆法不因「有一行」被压掉，nih/niha 仍预测你好）。xian 仍先于 xi'an；jinan/fangan 跟词库分。
