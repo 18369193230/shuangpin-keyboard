@@ -5,9 +5,9 @@ import XCTest
 /// they skip when it is not seeded in the test host.
 final class FullPinyinRegressionTests: XCTestCase {
 
-    private func requireDictionary() throws {
-        try XCTSkipUnless(Engine.shared.hasDictionary,
-                          "bundled dictionary not seeded")
+    private func requireDictionary() {
+        XCTAssertTrue(Engine.shared.hasDictionary,
+                      "bundled dictionary must be seeded in tests")
     }
 
     private func firstText(_ buffer: String) -> String? {
@@ -78,7 +78,7 @@ final class FullPinyinRegressionTests: XCTestCase {
     // MARK: Candidates (dictionary required)
 
     func testFullPinyinFirstCandidates() throws {
-        try requireDictionary()
+        requireDictionary()
         XCTAssertEqual(firstText("nihao"), "你好")
         XCTAssertEqual(firstText("zhongguo"), "中国")
         XCTAssertEqual(firstText("women"), "我们")
@@ -86,7 +86,7 @@ final class FullPinyinRegressionTests: XCTestCase {
     }
 
     func testUnfinishedTailStillPredicts() throws {
-        try requireDictionary()
+        requireDictionary()
         XCTAssertFalse(FullPinyin.candidates(for: "nih").isEmpty)
         XCTAssertFalse(FullPinyin.candidates(for: "niha").isEmpty)
         // Retroflex tail must not lose chang/cheng/zhong class.
@@ -95,7 +95,7 @@ final class FullPinyinRegressionTests: XCTestCase {
     }
 
     func testAbbreviationFirstCandidates() throws {
-        try requireDictionary()
+        requireDictionary()
         XCTAssertEqual(firstText("nh"), "你好")
         XCTAssertEqual(firstText("wm"), "我们")
         XCTAssertEqual(firstText("bj"), "北京")
@@ -109,7 +109,7 @@ final class FullPinyinRegressionTests: XCTestCase {
     }
 
     func testMixedAndRetroflexCandidates() throws {
-        try requireDictionary()
+        requireDictionary()
         XCTAssertTrue(FullPinyin.candidates(for: "nihaom")
             .contains { $0.text == "你好吗" })
         XCTAssertTrue(FullPinyin.candidates(for: "nhma")
@@ -123,7 +123,7 @@ final class FullPinyinRegressionTests: XCTestCase {
     }
 
     func testConsumedLetterCounts() throws {
-        try requireDictionary()
+        requireDictionary()
         let nihao = FullPinyin.candidates(for: "nihaoma")
             .first { $0.text == "你好" }
         XCTAssertEqual(nihao?.consumed, 5)
@@ -133,7 +133,7 @@ final class FullPinyinRegressionTests: XCTestCase {
     }
 
     func testAbbreviationNotBuriedByEnglish() throws {
-        try requireDictionary()
+        requireDictionary()
         let texts = FullPinyin.candidates(for: "nh").map(\.text)
         XCTAssertEqual(texts.first, "你好")
         if let english = texts.firstIndex(of: "nh") {
@@ -142,7 +142,7 @@ final class FullPinyinRegressionTests: XCTestCase {
     }
 
     func testEnglishWordVisibleInMixedInput() throws {
-        try requireDictionary()
+        requireDictionary()
         let texts = FullPinyin.candidates(for: "hello").map(\.text)
         XCTAssertTrue(texts.prefix(6).contains("hello"))
     }
@@ -150,13 +150,13 @@ final class FullPinyinRegressionTests: XCTestCase {
     // MARK: Learning
 
     func testLearnedPhraseComesFirst() throws {
-        try requireDictionary()
+        requireDictionary()
         Engine.shared.learnPhrase(code: "wuanan", text: "午安安")
         XCTAssertEqual(firstText("wuanan"), "午安安")
     }
 
     func testLearnedAbbreviationPhrase() throws {
-        try requireDictionary()
+        requireDictionary()
         let pattern = FullPinyin.patternParses(for: "nh")
             .first?.pattern ?? "n?h?"
         Engine.shared.learnPhrase(code: pattern, text: "你好")

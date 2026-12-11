@@ -198,6 +198,9 @@ final class KeyboardViewController: UIInputViewController {
     private var resetPopupWord: String?
     private var pendingTouchDownCount = 0
     private var candidateRefreshScheduled = false
+    private let candidateQueue = DispatchQueue(
+        label: "shuangpin.candidates", qos: .userInitiated)
+    private var candidateGeneration = 0
     private var heightConstraint: NSLayoutConstraint?
     private var maxHeightConstraint: NSLayoutConstraint?
     private var contentTopConstraint: NSLayoutConstraint?
@@ -2628,7 +2631,18 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func flushCandidateRefresh() {
-        if candidateRefreshScheduled { refreshCandidates() }
+        // Space/return/commit need the current candidates now:
+        // compute synchronously on the candidate queue.
+        candidateGeneration += 1
+        let snapshot = buffer
+        if Engine.shared.isPreparingDictionary {
+            candidates = []
+            return
+        }
+        candidates = candidateQueue.sync {
+            FullPinyin.candidates(for: snapshot)
+        }
+        candidateRefreshScheduled = false
     }
 
     private func refreshCandidates() {
@@ -2640,10 +2654,25 @@ final class KeyboardViewController: UIInputViewController {
             refreshTopBar()
             return
         }
-        candidates = FullPinyin.candidates(for: buffer)
+        // Compute off the main thread; only the latest
+        // generation is adopted, previous candidates stay as
+        // the placeholder meanwhile.
+        candidateGeneration += 1
+        let generation = candidateGeneration
+        let snapshot = buffer
         updateComposingPreview()
         refreshTopBar()
-        requestLLMSentence()
+        candidateQueue.async { [weak self] in
+            let result = FullPinyin.candidates(for: snapshot)
+            DispatchQueue.main.async {
+                guard let self,
+                      generation == self.candidateGeneration,
+                      self.buffer == snapshot else { return }
+                self.candidates = result
+                self.refreshTopBar()
+                self.requestLLMSentence()
+            }
+        }
     }
 
     /// Long buffers: ask the model for the most likely sentence and

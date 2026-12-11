@@ -90,6 +90,8 @@ targets:
       - path: Keyboard/Engine.swift
       - path: Keyboard/FullPinyin.swift
       - path: Keyboard/EnglishWords.swift
+      - path: Keyboard/bundled.db
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.bianyuan.shuangpin.tests

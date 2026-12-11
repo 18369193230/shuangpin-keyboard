@@ -109,6 +109,12 @@ enum FullPinyin {
     // Single-entry memos: candidates, preview and the LLM request
     // all parse the same buffer within one keystroke.
     private static var parseMemo: [String: [Parse]] = [:]
+    static func clearMemos() {
+        parseMemo.removeAll()
+        patternMemo.removeAll()
+        candidateMemo = nil
+    }
+
     private static var candidateMemo:
         (buffer: String, generation: Int, result: [Candidate])?
 
