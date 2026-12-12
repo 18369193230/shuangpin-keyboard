@@ -224,6 +224,15 @@ final class KeyboardViewController: UIInputViewController {
     private var resetPopupWord: String?
     private var pendingTouchDownCount = 0
     private var candidateRefreshScheduled = false
+    /// Last letter or delete. A landing within the window, or
+    /// while a finger is still down, stores candidates but does
+    /// not rebuild the strip. Estimate of key spacing, not a
+    /// measurement: double-pinyin is two keys a character, and
+    /// ~200 characters a minute is about 150ms between keys.
+    /// 140ms is that order of magnitude.
+    private static let stripDeferWindow: TimeInterval = 0.14
+    private var lastKeyAt = Date.distantPast
+    private var stripRefreshTimer: Timer?
     /// Candidate search runs here. The main thread only updates
     /// the buffer and the preview. Generation drops a result that
     /// a newer keystroke has already superseded.
@@ -1751,11 +1760,18 @@ final class KeyboardViewController: UIInputViewController {
             guard let self else { return }
             self.pendingTouchDownCount = max(0, self.pendingTouchDownCount - 1)
             self.updateComposingPreview()
-            // Finger is up: a deferred LLM sentence can now land
-            // without rebuilding the strip under a touch.
             if self.pendingTouchDownCount == 0 {
-                self.surfacePendingLLMSentence()
-                self.mergeCloudCandidates()
+                // Gap between two fast keys has count 0. Cloud
+                // and LLM must not rebuild the strip here either:
+                // they go through the same window as local
+                // landings. Outside the window, surface now.
+                if self.shouldDeferStripRefresh {
+                    self.mergeCloudCandidates(refresh: false)
+                    self.scheduleDeferredStripRefresh()
+                } else {
+                    self.surfacePendingLLMSentence()
+                    self.mergeCloudCandidates()
+                }
             }
         }
         key.firesOnTouchDown = true
@@ -2903,6 +2919,7 @@ final class KeyboardViewController: UIInputViewController {
             if buffer.isEmpty { resetComposingPicks() }
             if buffer.count < 36 {
                 buffer += letter.lowercased()
+                lastKeyAt = Date()
                 scheduleCandidateRefresh()
             } else {
                 // Silent truncate felt like a dropped key. Tell the user.
@@ -3102,6 +3119,37 @@ final class KeyboardViewController: UIInputViewController {
     /// latest generation's result is applied. Space/return/
     /// commit flush first; a tap on a stale list flushes too
     /// (selectCandidateTapped).
+    /// True while a finger is down, or within the window of the
+    /// last letter or delete. The window covers the gap between
+    /// keys where the count is briefly zero. Never while the
+    /// expanded grid is open: the grid must track the buffer.
+    private var shouldDeferStripRefresh: Bool {
+        if candidateExpanded { return false }
+        if pendingTouchDownCount > 0 { return true }
+        return Date().timeIntervalSince(lastKeyAt) < Self.stripDeferWindow
+    }
+
+    /// One refresh after the window. Rescheduled by every
+    /// deferred landing, so a burst collapses to a single
+    /// rebuild. Surfaces a cached LLM sentence and merges cloud
+    /// words first: those were stored without a strip rebuild,
+    /// and refreshing alone would show the unmerged list.
+    private func scheduleDeferredStripRefresh() {
+        stripRefreshTimer?.invalidate()
+        stripRefreshTimer = Timer.scheduledTimer(
+            withTimeInterval: Self.stripDeferWindow, repeats: false
+        ) { [weak self] _ in
+            guard let self else { return }
+            if self.shouldDeferStripRefresh {
+                self.scheduleDeferredStripRefresh()
+                return
+            }
+            _ = self.insertPendingLLMSentence()
+            self.mergeCloudCandidates(refresh: false)
+            self.refreshTopBar()
+        }
+    }
+
     private func scheduleCandidateRefresh() {
         requestCloudCandidates()
         candidateStateLock.lock()
@@ -3138,7 +3186,17 @@ final class KeyboardViewController: UIInputViewController {
                 self.candidatesDictGeneration = dictGeneration
                 self.mergeCloudCandidates(refresh: false)
                 self.updateComposingPreview()
-                self.refreshTopBar()
+                // Store always; rebuild the strip only when the
+                // user has paused. Space and tap flush see
+                // candidatesBuffer == buffer and commit this
+                // list, so a deferred strip cannot submit a
+                // stale first candidate. Expanded grid is not
+                // deferred: it must track the buffer.
+                if self.shouldDeferStripRefresh {
+                    self.scheduleDeferredStripRefresh()
+                } else {
+                    self.refreshTopBar()
+                }
                 self.requestLLMSentence()
             }
         }
@@ -3147,7 +3205,8 @@ final class KeyboardViewController: UIInputViewController {
     /// Space and return need the candidates for the buffer as it
     /// is right now. Compute on this thread and invalidate any
     /// search already queued, so a late result cannot overwrite
-    /// the list this commit just used.
+    /// the list this commit just used. Always rebuilds the strip:
+    /// the caller is committing or tapping, not mid-burst.
     private func flushCandidateRefresh() {
         candidateStateLock.lock()
         candidateGeneration &+= 1
@@ -3157,7 +3216,7 @@ final class KeyboardViewController: UIInputViewController {
         // Already showing this buffer's result against the
         // current dictionary: recomputing on the main thread
         // (and waiting on the engine lock) is pure hitch, and
-        // delete/select paths flush constantly.
+        // select paths flush constantly.
         if candidatesBuffer == buffer,
            candidatesDictGeneration
                == Engine.shared.dictionaryGeneration {
@@ -3309,12 +3368,11 @@ final class KeyboardViewController: UIInputViewController {
     private func mergeCloudCandidates(refresh: Bool = true) {
         guard cloudBuffer == buffer,
               candidatesBuffer == buffer,
-              !cloudCandidates.isEmpty,
-              // Same rule as the LLM sentence: do not rebuild
-              // the strip under a finger still down on a letter
-              // key; key touch-up surfaces the merge instead.
-              pendingTouchDownCount == 0
+              !cloudCandidates.isEmpty
         else { return }
+        // Merge even inside the fast-type window: the data has
+        // to be in the list the timer will show. Only the strip
+        // rebuild waits. Cloud words still never take index 0.
         var seen = Set(candidates.map(\.text))
         var changed = false
         for cloud in cloudCandidates.sorted(
@@ -3326,7 +3384,15 @@ final class KeyboardViewController: UIInputViewController {
             candidates.insert(cloud, at: index)
             changed = true
         }
-        if changed, refresh { refreshTopBar() }
+        guard changed else { return }
+        // refresh:false callers rebuild or schedule themselves
+        // (local landing, flush, the timer); scheduling here too
+        // left a stray timer that rebuilt the strip after commit.
+        if shouldDeferStripRefresh {
+            if refresh { scheduleDeferredStripRefresh() }
+        } else if refresh {
+            refreshTopBar()
+        }
     }
 
     /// Long buffers: ask the model for the most likely sentence and
@@ -3344,19 +3410,27 @@ final class KeyboardViewController: UIInputViewController {
         return config
     }
 
-    /// If a sentence was cached while a finger was down, insert it
-    /// now that the strip is idle. No-op if the buffer changed or
-    /// the sentence is already showing.
-    private func surfacePendingLLMSentence() {
+    /// Insert a cached LLM sentence at index 0 without touching
+    /// the strip. Returns whether it inserted. The fast-type
+    /// timer calls this, then merges cloud, then rebuilds once:
+    /// refreshing alone would show the unmerged list.
+    private func insertPendingLLMSentence() -> Bool {
         let snapshot = buffer
         guard snapshot.count >= 8, snapshot.count % 2 == 0,
               let cached = llmSentenceCache[snapshot],
               !candidates.contains(where: { $0.text == cached })
-        else { return }
+        else { return false }
         candidates.insert(
             Candidate(text: cached, consumed: snapshot.count,
                       score: Int.max / 2), at: 0)
-        refreshTopBar()
+        return true
+    }
+
+    /// If a sentence was cached while a finger was down, insert it
+    /// now that the strip is idle. No-op if the buffer changed or
+    /// the sentence is already showing.
+    private func surfacePendingLLMSentence() {
+        if insertPendingLLMSentence() { refreshTopBar() }
     }
 
     private func requestLLMSentence() {
@@ -3365,9 +3439,13 @@ final class KeyboardViewController: UIInputViewController {
         guard snapshot.count >= 8, snapshot.count % 2 == 0 else { return }
         if let cached = llmSentenceCache[snapshot],
            !candidates.contains(where: { $0.text == cached }) {
-            // Same rule as the async path: never rebuild the strip
-            // while a finger is still down on a candidate.
-            if pendingTouchDownCount > 0 { return }
+            // Window: leave it cached. The shared timer inserts
+            // it (option b) so a space mid-burst still commits
+            // the local first candidate, not this sentence.
+            if shouldDeferStripRefresh {
+                scheduleDeferredStripRefresh()
+                return
+            }
             candidates.insert(
                 Candidate(text: cached, consumed: snapshot.count,
                           score: Int.max / 2), at: 0)
@@ -3393,12 +3471,12 @@ final class KeyboardViewController: UIInputViewController {
                     self.llmSentenceCache.removeAll()
                 }
                 self.llmSentenceCache[snapshot] = sentence
-                // A finger still down means the strip is about to be
-                // tapped. Rebuilding it under the finger can select
-                // the wrong word or swallow the tap. The sentence is
-                // already cached; the next keystroke or idle refresh
-                // will surface it.
-                if self.pendingTouchDownCount > 0 {
+                // Already cached. Inside the fast-type window leave
+                // it there: the shared timer inserts and rebuilds
+                // once the user pauses. Inserting now would make a
+                // space mid-burst commit this sentence.
+                if self.shouldDeferStripRefresh {
+                    self.scheduleDeferredStripRefresh()
                     return
                 }
                 self.candidates.insert(
@@ -3784,6 +3862,7 @@ final class KeyboardViewController: UIInputViewController {
 
     /// Commit any composing buffer (best candidate, or raw letters).
     private func commitBuffer(clearCalc: Bool = true) {
+        stripRefreshTimer?.invalidate()
         flushCandidateRefresh()
         if clearCalc { calcBuffer = "" }
         while !buffer.isEmpty {
@@ -3806,7 +3885,13 @@ final class KeyboardViewController: UIInputViewController {
         if !buffer.isEmpty {
             let letter = buffer.removeLast()
             deleteRestoreStack.append(.bufferLetter(letter))
-            refreshCandidates()
+            // Same path as a letter key: buffer and preview
+            // update now, the search runs on the background
+            // queue, and a newer delete drops the in-flight
+            // one by generation. The synchronous flush was the
+            // half that still blocked rapid delete.
+            lastKeyAt = Date()
+            scheduleCandidateRefresh()
             return String(letter)
         }
         if let selected = textDocumentProxy.selectedText, !selected.isEmpty {
