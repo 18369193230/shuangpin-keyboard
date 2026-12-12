@@ -2365,12 +2365,15 @@ final class Engine {
         // Insert it near the front instead: second for a common
         // English word (hello/ok/app...), fifth otherwise. Space
         // still picks the Chinese first candidate.
-        if buffer.count >= 3 || Self.commonEnglish.contains(buffer),
+        // Only for a real English word or when nothing Chinese
+        // matched at all: inserting the raw letters into every
+        // phrase (gudslp among 股东论/股东伦) is pure noise.
+        if Self.commonEnglish.contains(buffer) || result.isEmpty,
            !result.contains(where: {
                $0.text == buffer && $0.consumed == buffer.count
            }) {
             let index = Self.commonEnglish.contains(buffer)
-                ? min(1, result.count) : min(4, result.count)
+                ? min(1, result.count) : result.count
             result.insert(
                 Candidate(text: buffer, consumed: buffer.count, score: 0),
                 at: index)
