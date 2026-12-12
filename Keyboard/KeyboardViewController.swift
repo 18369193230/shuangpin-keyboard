@@ -3506,8 +3506,20 @@ final class KeyboardViewController: UIInputViewController {
                 let slots = scoredSlots.filter {
                     head[$0].consumed == consumed
                 }
+                // Blend, do not replace: the engine score
+                // carries frequency, learning and the typo
+                // correction penalty. Pure model order put
+                // corrected words (也改 for ye'tai) first
+                // because the model likes the phrase and
+                // never sees that a letter had to change.
+                // 500 per log unit lets context reorder
+                // near-ties without overturning a large
+                // engine gap such as the correction penalty.
                 let ranked = slots.sorted {
-                    (scores[$0] ?? 0) > (scores[$1] ?? 0)
+                    (scores[$0] ?? 0) * 500
+                        + Double(head[$0].score)
+                        > (scores[$1] ?? 0) * 500
+                        + Double(head[$1].score)
                 }
                 for (slot, source) in zip(slots, ranked) {
                     order[slot] = head[source].text
