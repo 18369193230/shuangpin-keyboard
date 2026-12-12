@@ -1385,7 +1385,7 @@ final class KeyboardViewController: UIInputViewController {
             }
             return
         }
-        setStrip(count: min(candidates.count, 20)) { button, index in
+        setStrip(count: min(candidates.count, 12)) { button, index in
             let candidate = candidates[index]
             styleStripButton(button, title: candidate.text,
                              green: index == 0, semibold: index == 0)
@@ -1486,7 +1486,8 @@ final class KeyboardViewController: UIInputViewController {
                 } else {
                     width = min(width, 500)
                 }
-                button.frame = CGRect(x: x, y: 0, width: width, height: 54)
+                let frame = CGRect(x: x, y: 0, width: width, height: 54)
+                if button.frame != frame { button.frame = frame }
                 x += width + 2
             } else {
                 if !button.isHidden { button.isHidden = true }
