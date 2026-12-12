@@ -66,3 +66,5 @@
 - 分段纠错：与干净路径同一遍 beam（状态带 corrected 标记，剪枝干净 32+纠错 8，expansions 约干净版 1.6 倍不得回两遍 2.6 倍）；单字和二字段可邻键纠一次，罚分 2600（评测器 --inject 真跑，129 条 syl3-6 注入+4 条 exact≥5 定向：恢复 78/129、exact≥5 1/4，干净 top1/top5 171/215 不变，corr_in_top5 10/234）；纠错句不得领先干净整句占 beam 车道首位；合并门控：干净最佳与纠错最佳差 >2600（=罚分，免罚也赢不了）时纠错句不进 beam 合并；第 5 位保底改分数门（参照 min(干净最佳, exact 第5名等效分) 差 ≤2600，无 exact 条数硬门，exact≥5 错码也可进前 5；优先可弃位，无可弃位可替换 exact 第 5 名，不动首选/学习短语/干净整句，成人词全码排 exact 第 5 在门通过时可被挤——离线干净样本被挤 0/234）；真无条件保底实测干净 top5 215→210、corr_in_top5 218/234 已废。nihj→你好、dmha 整词纠错不退化
 
 - 键盘扩展不得易退出（jetsam）：overlay 索引走二进制落盘（overlay-index.bin 约1MB、稳定FNV哈希），启动只读二进制+指纹校验（stat，不解码state JSON）；指纹不符/索引损坏自愈解码一次重建；swap 只 reload 一次；init 不在主线程同步解码，索引后台就绪后清缓存重算；SQLite cache_size 钉在默认值 -2000（2000KiB，非低于默认）；clearCaches 清 shortPrefixCache。已知限制：首次升级无索引时后台解码一次建索引、该次有解码内存峰，之后走二进制；init 后台就绪清全部 overlay 相关缓存（candidate/query/shortPrefix/fuzzy/fuzzyVariant/pairWord/pairFreq/assoc）并通知 controller 重算当前 buffer
+
+- 快打延迟刷条：手指按着或距上一字母 <80ms 时，本地结果只存不刷条；抬手后 80ms 或空格/点选 flush 刷。展开区不延迟。预览每键更新

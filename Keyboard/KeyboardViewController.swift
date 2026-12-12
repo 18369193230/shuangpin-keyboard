@@ -224,6 +224,13 @@ final class KeyboardViewController: UIInputViewController {
     private var resetPopupWord: String?
     private var pendingTouchDownCount = 0
     private var candidateRefreshScheduled = false
+    /// Last letter key time. A local result landing within 80ms,
+    /// or while a finger is still down, stores candidates but
+    /// does not rebuild the strip: setStrip on every landing was
+    /// blocking the next letterTapped, so fast typing dropped
+    /// letters. Preview still updates every key.
+    private var lastLetterAt = Date.distantPast
+    private var stripRefreshTimer: Timer?
     /// Candidate search runs here. The main thread only updates
     /// the buffer and the preview. Generation drops a result that
     /// a newer keystroke has already superseded.
@@ -1754,6 +1761,10 @@ final class KeyboardViewController: UIInputViewController {
             // Finger is up: a deferred LLM sentence can now land
             // without rebuilding the strip under a touch.
             if self.pendingTouchDownCount == 0 {
+                // Do not rebuild here: the gap between two fast
+                // keys has count 0, and rebuilding in that gap is
+                // the hitch. Schedule one refresh past the window.
+                self.scheduleDeferredStripRefresh()
                 self.surfacePendingLLMSentence()
                 self.mergeCloudCandidates()
             }
@@ -2903,6 +2914,7 @@ final class KeyboardViewController: UIInputViewController {
             if buffer.isEmpty { resetComposingPicks() }
             if buffer.count < 36 {
                 buffer += letter.lowercased()
+                lastLetterAt = Date()
                 scheduleCandidateRefresh()
             } else {
                 // Silent truncate felt like a dropped key. Tell the user.
@@ -3102,6 +3114,35 @@ final class KeyboardViewController: UIInputViewController {
     /// latest generation's result is applied. Space/return/
     /// commit flush first; a tap on a stale list flushes too
     /// (selectCandidateTapped).
+    /// True while a letter finger is down, or within 80ms of the
+    /// last letter. The 80ms covers the gap between keys where
+    /// the count is briefly zero and a landing would otherwise
+    /// rebuild the strip under the next key. Never while the
+    /// expanded grid is open.
+    private var shouldDeferStripRefresh: Bool {
+        if candidateExpanded { return false }
+        if pendingTouchDownCount > 0 { return true }
+        return Date().timeIntervalSince(lastLetterAt) < 0.08
+    }
+
+    /// One refresh after the fast-type window, in case touch-up
+    /// was missed. Rescheduled by every deferred landing, so a
+    /// burst collapses to a single rebuild.
+    private func scheduleDeferredStripRefresh() {
+        stripRefreshTimer?.invalidate()
+        stripRefreshTimer = Timer.scheduledTimer(
+            withTimeInterval: 0.08, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            // Still in a burst: try again. Otherwise the missed
+            // touch-up case would leave the strip on the old buffer.
+            if self.shouldDeferStripRefresh {
+                self.scheduleDeferredStripRefresh()
+                return
+            }
+            self.refreshTopBar()
+        }
+    }
+
     private func scheduleCandidateRefresh() {
         requestCloudCandidates()
         candidateStateLock.lock()
@@ -3138,7 +3179,17 @@ final class KeyboardViewController: UIInputViewController {
                 self.candidatesDictGeneration = dictGeneration
                 self.mergeCloudCandidates(refresh: false)
                 self.updateComposingPreview()
-                self.refreshTopBar()
+                // Store always; rebuild the strip only when the
+                // user has paused. Space and tap flush see
+                // candidatesBuffer == buffer and commit this
+                // list, so a deferred strip cannot submit a
+                // stale first candidate. Expanded grid is not
+                // deferred: it must track the buffer.
+                if self.shouldDeferStripRefresh {
+                    self.scheduleDeferredStripRefresh()
+                } else {
+                    self.refreshTopBar()
+                }
                 self.requestLLMSentence()
             }
         }
@@ -3784,6 +3835,7 @@ final class KeyboardViewController: UIInputViewController {
 
     /// Commit any composing buffer (best candidate, or raw letters).
     private func commitBuffer(clearCalc: Bool = true) {
+        stripRefreshTimer?.invalidate()
         flushCandidateRefresh()
         if clearCalc { calcBuffer = "" }
         while !buffer.isEmpty {
