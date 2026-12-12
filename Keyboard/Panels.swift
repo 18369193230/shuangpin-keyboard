@@ -1081,13 +1081,6 @@ final class SettingsPanelView: UIView {
             VimeMLReranker.shared.downloadModel()
         }, for: .touchUpInside)
 
-        let perfButton = UIButton(type: .system)
-        perfButton.setTitle("复制性能日志", for: .normal)
-        perfButton.titleLabel?.font = .systemFont(ofSize: 14)
-        perfButton.contentHorizontalAlignment = .left
-        perfButton.addAction(UIAction { _ in
-            UIPasteboard.general.string = PerfLog.summary()
-        }, for: .touchUpInside)
 
         let heightTitle = UILabel()
         heightTitle.text = "键盘高度"
@@ -1194,8 +1187,7 @@ final class SettingsPanelView: UIView {
             group("大模型", [llmRow, importButton,
                              cloudRow, cloudHint,
                              rerankRow, rerankHint, modelButton]),
-            group("剪贴板", [bulkButton]),
-            group("性能", [perfButton])
+            group("剪贴板", [bulkButton])
         ])
         stack.axis = .vertical
         stack.spacing = 20
