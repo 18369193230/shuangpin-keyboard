@@ -87,7 +87,7 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
     private var loading = false
     private var loadFailedUntil = Date.distantPast
 
-    private init() {}
+    private override init() { super.init() }
 
     /// Score candidates against the left context. Completion runs
     /// on the main queue with per-candidate log-probability sums
