@@ -2157,8 +2157,16 @@ final class Engine {
         // word boost stays here only, so old learning is kept
         // but cannot cross a reading into beam or prefix.
         func boostedExact(_ rows: [(String, Int)]) -> [(String, Int)] {
+            // Frequency lane, not stored score: addon rows carry
+            // inflated stored scores (adult 飕飕 8270 vs base
+            // 搜搜 4084) and exact ordering by stored score put
+            // cold addon words ahead of common base words for
+            // the same code. Addon-only words keep the neutral
+            // frequency floor, so they still surface near the
+            // front when typed in full.
             rows.map {
-                ($0.0, $0.1 + userBoost($0.0) + codeBoost(buffer, $0.0))
+                ($0.0, frequencyScore(buffer, $0.0, $0.1)
+                    + userBoost($0.0) + codeBoost(buffer, $0.0))
             }.sorted { $0.1 > $1.1 }
         }
         func boostedSegment(_ code: String, _ rows: [(String, Int)]) -> [(String, Int)] {
