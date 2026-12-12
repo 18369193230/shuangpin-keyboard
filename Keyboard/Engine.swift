@@ -19,7 +19,7 @@ struct Candidate {
     let score: Int
 }
 
-/// One cloud dictionary in the catalog hosted at jtcdm.xyz/shuangpin/.
+/// One cloud dictionary in the catalog hosted at jtcdm.xyz/fullpinyin/.
 /// The app package ships without any dictionary; dictionaries are imported
 /// on demand and can be maintained server-side without an app update.
 struct CloudDictionary: Codable {
@@ -252,7 +252,7 @@ final class Engine {
     /// into beam.
     private var codeCounts: [String: [String: Int]] = [:]
     /// Last pick time per code-counted word (code -> word -> epoch),
-    /// in its own file so user_code_counts.json keeps its shape:
+    /// in its own file so fp_user_code_counts.json keeps its shape:
     /// counts recorded before this existed have no time and decay
     /// at the middle factor, like legacy phrases.
     private var codeCountTimes: [String: [String: Double]] = [:]
@@ -270,7 +270,7 @@ final class Engine {
     /// injecting it for that code is what makes it stick.
     private var userPhrases: [String: [String: Int]] = [:]
     /// Last pick time per learned phrase (code -> text -> epoch),
-    /// kept in its own file so user_phrases.json keeps its original
+    /// kept in its own file so fp_user_phrases.json keeps its original
     /// [String: [String: Int]] shape: installs from before this
     /// existed simply have no times file, their phrases decode
     /// exactly as before and rank as oldest (time 0) at the
@@ -286,7 +286,7 @@ final class Engine {
     private let userPhraseTimesURL: URL
     private let dictsURL: URL
 
-    static let catalogURL = URL(string: "https://jtcdm.xyz/shuangpin/manifest.json")!
+    static let catalogURL = URL(string: "https://jtcdm.xyz/fullpinyin/manifest.json")!
 
     var hasDictionary: Bool {
         accessLock.lock()
@@ -305,18 +305,18 @@ final class Engine {
     }
 
     var activeDictionaryID: String? {
-        UserDefaults.standard.string(forKey: "active_dict_id")
+        UserDefaults.standard.string(forKey: "active_dict_id_fullpinyin")
     }
 
     private init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        userCountsURL = docs.appendingPathComponent("user_counts.json")
-        codeCountsURL = docs.appendingPathComponent("user_code_counts.json")
+        userCountsURL = docs.appendingPathComponent("fp_user_counts.json")
+        codeCountsURL = docs.appendingPathComponent("fp_user_code_counts.json")
         codeCountTimesURL = docs.appendingPathComponent(
-            "user_code_count_times.json")
-        userPhrasesURL = docs.appendingPathComponent("user_phrases.json")
+            "fp_user_code_count_times.json")
+        userPhrasesURL = docs.appendingPathComponent("fp_user_phrases.json")
         userPhraseTimesURL = docs.appendingPathComponent(
-            "user_phrase_times.json")
+            "fp_user_phrase_times.json")
         dictsURL = docs.appendingPathComponent("dicts", isDirectory: true)
         if let data = try? Data(contentsOf: userCountsURL),
            let decoded = try? JSONDecoder().decode([String: Int].self, from: data) {
@@ -653,7 +653,7 @@ final class Engine {
         // change is a deliberate memory/latency trade, given
         // the extension memory ceiling.
         sqlite3_exec(handle, "PRAGMA cache_size = -2000", nil, nil, nil)
-        UserDefaults.standard.set(id, forKey: "active_dict_id")
+        UserDefaults.standard.set(id, forKey: "active_dict_id_fullpinyin")
         if reloadOverlay { reloadAddonKeys() }
         dictionaryGenerationValue &+= 1
         return true
@@ -1343,11 +1343,32 @@ final class Engine {
                 return
             }
             guard let data,
-                  Self.sha256(of: data) == dictionary.sha256.lowercased(),
-                  let payload = try? JSONDecoder()
-                      .decode(PatchPayload.self, from: data),
-                  payload.to == dictionary.version,
-                  var newRows = Self.rowDict(payload.upserts),
+                  Self.sha256(of: data) == dictionary.sha256.lowercased()
+            else {
+                finish(.failure(EngineError.badDictionary))
+                return
+            }
+            // Full-pinyin addon packs ship as a SQLite DB of
+            // entries; convert to the same upsert rows the JSON
+            // patch format carries.
+            let payload: PatchPayload
+            if dictionary.url.hasSuffix(".db") {
+                guard let rows = Self.rowsFromAddonDB(data) else {
+                    finish(.failure(EngineError.badDictionary))
+                    return
+                }
+                payload = PatchPayload(
+                    from: "", to: dictionary.version,
+                    upserts: rows, deletes: [])
+            } else if let decoded = try? JSONDecoder()
+                        .decode(PatchPayload.self, from: data),
+                      decoded.to == dictionary.version {
+                payload = decoded
+            } else {
+                finish(.failure(EngineError.badDictionary))
+                return
+            }
+            guard var newRows = Self.rowDict(payload.upserts),
                   payload.deletes.allSatisfy({ $0.count == 2 })
             else {
                 finish(.failure(EngineError.badDictionary))
@@ -1578,6 +1599,33 @@ final class Engine {
         step(0)
     }
 
+    private static func rowsFromAddonDB(_ data: Data) -> [[String]]? {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fp-addon-\(UUID().uuidString).db")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        guard (try? data.write(to: tmp)) != nil else { return nil }
+        var handle: OpaquePointer?
+        guard sqlite3_open_v2(tmp.path, &handle,
+                              SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
+              let handle else { return nil }
+        defer { sqlite3_close(handle) }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(
+                handle, "SELECT code, word, score FROM entries",
+                -1, &stmt, nil) == SQLITE_OK, let stmt
+        else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        var rows: [[String]] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let c = sqlite3_column_text(stmt, 0),
+                  let w = sqlite3_column_text(stmt, 1)
+            else { continue }
+            rows.append([String(cString: c), String(cString: w),
+                         String(sqlite3_column_int(stmt, 2))])
+        }
+        return rows.isEmpty ? nil : rows
+    }
+
     private static func apply(_ payload: PatchPayload, to dbURL: URL) -> Bool {
         var handle: OpaquePointer?
         guard sqlite3_open_v2(dbURL.path, &handle, SQLITE_OPEN_READWRITE, nil)
@@ -1591,7 +1639,7 @@ final class Engine {
             "DELETE FROM entries WHERE code=? AND word=?", -1, &deleteStmt, nil)
             == SQLITE_OK
             && sqlite3_prepare_v2(handle,
-            "INSERT INTO entries (code, word, score) VALUES (?,?,?)",
+            "INSERT INTO entries (code, word, score, initials, flat) VALUES (?,?,?,?,?)",
             -1, &insertStmt, nil) == SQLITE_OK
         guard prepared, deleteStmt != nil, insertStmt != nil else {
             sqlite3_finalize(deleteStmt)
@@ -1622,6 +1670,13 @@ final class Engine {
                 sqlite3_bind_text(insertStmt, 1, row[0], -1, transient)
                 sqlite3_bind_text(insertStmt, 2, row[1], -1, transient)
                 sqlite3_bind_int(insertStmt, 3, score)
+                // initials/flat are tokenwise first letters of
+                // the space-separated code ("ni hao" -> "n h").
+                let initials = row[0].split(separator: " ")
+                    .compactMap { $0.first }.map(String.init)
+                    .joined(separator: " ")
+                sqlite3_bind_text(insertStmt, 4, initials, -1, transient)
+                sqlite3_bind_text(insertStmt, 5, initials, -1, transient)
                 guard sqlite3_step(insertStmt) == SQLITE_DONE else {
                     ok = false; break
                 }
@@ -1836,174 +1891,306 @@ final class Engine {
     }
 
     /// All single characters for the first syllable, for 单字 tab.
-    func singleCharacters(for buffer: String) -> [Candidate] {
-        accessLock.lock()
-        defer { accessLock.unlock() }
-        boostNow = Date().timeIntervalSince1970
-        let code = String(buffer.prefix(2))
-        return exact(code, limit: 200)
-            .filter { $0.0.count == 1 }
-            .map { ($0.0, $0.1 + codeBoost(code, $0.0)) }
-            .sorted { $0.1 > $1.1 }
-            .map { Candidate(text: $0.0, consumed: 2, score: $0.1) }
-    }
-
-    /// Read-only: words for the buffer's leading 1-4 syllables (never
-    /// the whole buffer), up to limit per prefix length, longest
-    /// prefix first, personal boost applied like the strip's partial
-    /// words. The strip's candidates(for:) keeps only 8 per length;
-    /// the expanded panel's 全部 tab appends these so every single
-    /// character of the first syllable shows. Does not change
-    /// candidates(for:) or any cache it uses.
-    func prefixPartialCandidates(for buffer: String, limit: Int) -> [Candidate] {
-        accessLock.lock()
-        defer { accessLock.unlock() }
-        boostNow = Date().timeIntervalSince1970
-        let syllables = buffer.count / 2
-        guard syllables >= 2 else { return [] }
-        var result: [Candidate] = []
-        for length in stride(from: min(4, syllables - 1), through: 1, by: -1) {
-            let code = String(buffer.prefix(length * 2))
-            let rows = exact(code, limit: limit)
-                .map { ($0.0, frequencyScore(code, $0.0, $0.1) + codeBoost(code, $0.0)) }
-                .sorted { $0.1 > $1.1 }
-            for row in rows {
-                result.append(Candidate(
-                    text: row.0, consumed: length * 2, score: row.1))
-            }
-        }
-        return result
-    }
-
-    private func exact(_ code: String, limit: Int) -> [(String, Int)] {
-        cachedRows("e|\(code)|\(limit)") {
-            query(sql: "SELECT word, score FROM entries WHERE code = ? ORDER BY score DESC LIMIT ?",
-                  bind: code, limit: limit)
-        }
-    }
-
-    /// Prefix scans for 1-2 letter codes touch the largest slices of the
-    /// dictionary (every code starting with 'n', 'ni', ...) and are the
-    /// most expensive queries, hit by the first letters of every new
-    /// composition. There are at most a few hundred distinct keys and the
-    /// rows are raw dictionary rows (no personal boost), so they are kept
-    /// outside the bounded caches. clearCaches() (memory warning) and
-    /// dictionary changes drop them; nothing else does.
-    private var shortPrefixCache: [String: [(String, Int)]] = [:]
-
-    private func prefix(_ code: String, limit: Int,
-                        singleCharacterOnly: Bool = false) -> [(String, Int)] {
-        if code.count <= 2 {
-            let key = "\(code)|\(limit)|\(singleCharacterOnly)"
-            if let hit = shortPrefixCache[key] { return hit }
-            let rows = prefixUncached(code, limit: limit,
-                                      singleCharacterOnly: singleCharacterOnly)
-            shortPrefixCache[key] = rows
-            return rows
-        }
-        return cachedRows("p|\(code)|\(limit)|\(singleCharacterOnly)") {
-            prefixUncached(code, limit: limit,
-                           singleCharacterOnly: singleCharacterOnly)
-        }
-    }
-
-    private func prefixUncached(_ code: String, limit: Int,
-                                singleCharacterOnly: Bool = false) -> [(String, Int)] {
-        // Range scan on the code index: [code, code + "{") covers all completions.
-        guard let db else { return [] }
-        // The single-character variant filters in SQL, not after LIMIT:
-        // high-scored multi-character addon words (aiye 爱液) would
-        // otherwise fill the whole page and leave nothing to show.
-        // code is selected so an addon overlay can be capped without
-        // a second lookup. Two fetches: the raw top (addon packs
-        // score 8100–9200 and would fill a single LIMIT) and the
-        // daily band (score <= 7000), merged after capping.
-        let sql = singleCharacterOnly ? """
-            SELECT code, word, score FROM entries
-            WHERE code >= ? AND code < ? AND code != ?
-              AND length(code) = 2 AND length(word) = 1
-            ORDER BY score DESC LIMIT ?
-            """ : """
-            SELECT code, word, score FROM entries
-            WHERE code >= ? AND code < ? AND code != ?
-            ORDER BY score DESC LIMIT ?
-            """
-        let dailySQL = singleCharacterOnly ? """
-            SELECT code, word, score FROM entries
-            WHERE code >= ? AND code < ? AND code != ?
-              AND length(code) = 2 AND length(word) = 1
-              AND score <= \(Self.dailyScoreCeiling)
-            ORDER BY score DESC LIMIT ?
-            """ : """
-            SELECT code, word, score FROM entries
-            WHERE code >= ? AND code < ? AND code != ?
-              AND score <= \(Self.dailyScoreCeiling)
-            ORDER BY score DESC LIMIT ?
-            """
-        // Cached statement: prefix runs every keystroke, re-preparing
-        // the SQL each time was wasted main-thread work.
-        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-        func fetch(_ sql: String) -> [(String, String, Int)] {
-            let stmt: OpaquePointer?
-            if let cached = stmtCache[sql] {
-                stmt = cached
-                sqlite3_reset(stmt)
-                sqlite3_clear_bindings(stmt)
-            } else {
-                var prepared: OpaquePointer?
-                guard sqlite3_prepare_v2(db, sql, -1, &prepared, nil) == SQLITE_OK
-                else { return [] }
-                stmt = prepared
-                stmtCache[sql] = prepared
-            }
-            sqlite3_bind_text(stmt, 1, code, -1, transient)
-            sqlite3_bind_text(stmt, 2, code + "{", -1, transient)
-            sqlite3_bind_text(stmt, 3, code, -1, transient)
-            sqlite3_bind_int(stmt, 4, Int32(limit))
-            var rows: [(String, String, Int)] = []
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                if let codeText = sqlite3_column_text(stmt, 0),
-                   let wordText = sqlite3_column_text(stmt, 1) {
-                    rows.append((
-                        String(cString: codeText),
-                        String(cString: wordText),
-                        Int(sqlite3_column_int(stmt, 2))))
-                }
-            }
-            return rows
-        }
-        var merged: [String: Int] = [:]
-        let sources = addonHashes.isEmpty
-            ? [fetch(sql)]
-            : [fetch(sql), fetch(dailySQL)]
-        for rows in sources {
-            for (rowCode, word, score) in rows {
-                let layered = frequencyScore(rowCode, word, score)
-                if merged[word] == nil || layered > merged[word]! {
-                    merged[word] = layered
-                }
-            }
-        }
-        return merged
-            .map { ($0.key, $0.value) }
-            .sorted { $0.1 > $1.1 }
-            .prefix(limit)
-            .map { $0 }
-    }
-
-    // MARK: - Candidates
-
     private var candidateCache = HalfEvictingCache<CachedCandidates>(limit: 250)
     private var fuzzyCache = HalfEvictingCache<[(String, Int)]>(limit: 250)
-
-    // What the computation in flight has read from the learning state
-    // (see CachedCandidates). Nested candidates(for:) calls (odd
-    // buffers reuse the even prefix) fold their reads into the outer one.
+    private var fuzzyVariantCache = HalfEvictingCache<[(String, Int)]>(limit: 250)
+    private var pairWordCache = HalfEvictingCache<Bool>(limit: 4000)
+    private var pairFreqCache = HalfEvictingCache<Int>(limit: 4000)
+    private var shortPrefixCache: [String: [(String, Int)]] = [:]
     private var trackDepth = 0
     private var trackWords = Set<Int>()
     private var trackPrevs = Set<Int>()
     private var trackCodes = Set<Int>()
     private var trackExpiry = TimeInterval.infinity
+
+    private static let commonEnglish: Set<String> = [
+        "ok", "hi", "ai", "id", "ip", "tv", "pc", "app", "web",
+        "wifi", "hello", "world", "iphone", "android", "google",
+        "apple", "yes", "no", "thanks", "thank", "please", "sorry",
+        "good", "great", "love", "happy", "time", "today",
+        "tomorrow", "name", "user", "data", "code", "test",
+        "work", "home", "life", "day", "night", "morning",
+        "email", "phone", "video", "music", "photo", "file",
+        "link", "text", "word", "book", "food", "coffee",
+        "money", "price", "free", "new", "hot", "cool", "fun",
+        "play", "game", "team", "city", "china", "english",
+        "chinese", "online", "update", "download", "upload",
+        "login", "password", "account", "message", "chat",
+        "group", "friend", "family", "school", "company",
+        "project", "system", "design", "market", "health",
+    ]
+
+    /// QWERTY neighbours of each letter key, for typo correction.
+    private static let neighbours: [Character: [Character]] = {
+        let rows: [(String, Double)] = [("qwertyuiop", 0), ("asdfghjkl", 0.5), ("zxcvbnm", 1.0)]
+        var positions: [Character: (Double, Double)] = [:]
+        for (rowIndex, row) in rows.enumerated() {
+            for (column, letter) in row.0.enumerated() {
+                positions[letter] = (Double(column) + row.1, Double(rowIndex))
+            }
+        }
+        var map: [Character: [Character]] = [:]
+        for (letter, pos) in positions {
+            map[letter] = positions.compactMap { other, otherPos in
+                guard other != letter else { return nil }
+                let dx = abs(pos.0 - otherPos.0)
+                let dy = abs(pos.1 - otherPos.1)
+                return (dy == 0 && dx <= 1.01) || (dy == 1 && dx <= 0.76) ? other : nil
+            }
+        }
+        return map
+    }()
+
+    /// Whole-buffer candidates from replacing one letter with a neighbouring
+
+    // MARK: - Full-pinyin candidate engine
+    //
+    // Written for full pinyin from scratch: the buffer is segmented
+    // into syllables of variable length (a/an/ang/zhuang), and a
+    // beam over syllable positions composes words. Dictionary codes
+    // are space-separated syllables ("ni hao") with tokenwise
+    // initials ("n h") in the initials column, both from the
+    // fullpinyin cloud dictionary (雾凇拼音 8105 + base).
+    // Abbreviation (nh = 你好) and mixed input (nhao / niha) query
+    // by token pattern; no long-word completion is offered: a word
+    // covering more syllables than typed never appears.
+
+    private static let syllableList = """
+    a ai an ang ao ba bai ban bang bao bei ben beng bi bian biao bie bin bing bo bu ca cai can cang cao ce cen ceng cha chai chan chang chao che chen cheng chi chong chou chu chua chuai chuan chuang chui chun chuo ci cong cou cu cuan cui cun cuo da dai dan dang dao de dei den deng di dia dian diao die ding diu dong dou du duan dui dun duo e ei en eng er fa fan fang fei fen feng fo fou fu ga gai gan gang gao ge gei gen geng gong gou gu gua guai guan guang gui gun guo ha hai han hang hao he hei hen heng hong hou hu hua huai huan huang hui hun huo ji jia jian jiang jiao jie jin jing jiong jiu ju juan jue jun ka kai kan kang kao ke kei ken keng kong kou ku kua kuai kuan kuang kui kun kuo la lai lan lang lao le lei leng li lia lian liang liao lie lin ling liu lo long lou lu luan lun luo lv lve ma mai man mang mao me mei men meng mi mian miao mie min ming miu mo mou mu na nai nan nang nao ne nei nen neng ni nian niang niao nie nin ning niu nong nou nu nuan nuo nv nve o ou pa pai pan pang pao pei pen peng pi pian piao pie pin ping po pou pu qi qia qian qiang qiao qie qin qing qiong qiu qu quan que qun ran rang rao re ren reng ri rong rou ru rua ruan rui run ruo sa sai san sang sao se sen seng sha shai shan shang shao she shei shen sheng shi shou shu shua shuai shuan shuang shui shun shuo si song sou su suan sui sun suo ta tai tan tang tao te tei teng ti tian tiao tie ting tong tou tu tuan tui tun tuo wa wai wan wang wei wen weng wo wu xi xia xian xiang xiao xie xin xing xiong xiu xu xuan xue xun ya yan yang yao ye yi yin ying yo yong you yu yuan yue yun za zai zan zang zao ze zei zen zeng zha zhai zhan zhang zhao zhe zhei zhen zheng zhi zhong zhou zhu zhua zhuai zhuan zhuang zhui zhun zhuo zi zong zou zu zuan zui zun zuo
+    """
+    private static let syllables: Set<String> = Set(
+        syllableList.split(separator: " ").map(String.init))
+    private static let aliases: [String: String] = [
+        "jv": "ju", "qv": "qu", "xv": "xu", "yv": "yu",
+        "lue": "lve", "nue": "nve",
+        "jvan": "juan", "qvan": "quan", "xvan": "xuan", "yvan": "yuan",
+        "jve": "jue", "qve": "que", "xve": "xue", "yve": "yue",
+        "jvn": "jun", "qvn": "qun", "xvn": "xun", "yvn": "yun",
+    ]
+    private static let initials: Set<String> = [
+        "b", "p", "m", "f", "d", "t", "n", "l", "g", "k", "h",
+        "j", "q", "x", "zh", "ch", "sh", "r", "z", "c", "s", "y", "w",
+    ]
+
+    private static func canonicalSyllable(_ typed: String) -> String? {
+        if syllables.contains(typed) { return typed }
+        return aliases[typed]
+    }
+
+    /// One token of a parse: a full syllable, an initial-only
+    /// abbreviation token, or an unfinished tail (prefix of a
+    /// syllable, only allowed last).
+    private enum TokenKind { case syllable, initial, tail }
+    private struct Token {
+        let text: String        // canonical syllable or initial
+        let letters: Int        // typed letters consumed
+        let kind: TokenKind
+    }
+
+    /// All parses of the buffer into tokens, best first (fewer
+    /// abbreviation/tail tokens, fewer tokens). Capped: ambiguity
+    /// explodes on long buffers and the beam only needs the
+    /// plausible segmentations.
+    private static func parses(of buffer: String) -> [[Token]] {
+        let chars = Array(buffer)
+        var found: [[Token]] = []
+        func walk(_ pos: Int, _ tokens: [Token]) {
+            guard found.count < 40 else { return }
+            if pos == chars.count {
+                if !tokens.isEmpty { found.append(tokens) }
+                return
+            }
+            // Full syllables, longest first.
+            for len in stride(from: min(6, chars.count - pos),
+                              through: 1, by: -1) {
+                let typed = String(chars[pos..<(pos + len)])
+                if let canon = canonicalSyllable(typed) {
+                    walk(pos + len, tokens + [Token(
+                        text: canon, letters: len, kind: .syllable)])
+                }
+            }
+            // Initial-only token (abbreviation / mixed input).
+            for len in [2, 1] where pos + len <= chars.count {
+                let typed = String(chars[pos..<(pos + len)])
+                if initials.contains(typed),
+                   pos + len < chars.count {
+                    walk(pos + len, tokens + [Token(
+                        text: typed, letters: len, kind: .initial)])
+                }
+            }
+            // Unfinished tail: the rest is a syllable prefix.
+            let rest = String(chars[pos...])
+            if rest.count <= 5,
+               syllables.contains(where: { $0.hasPrefix(rest) }) {
+                found.append(tokens + [Token(
+                    text: rest, letters: rest.count, kind: .tail)])
+            }
+        }
+        walk(0, [])
+        func rank(_ tokens: [Token]) -> Int {
+            let abbrev = tokens.filter { $0.kind == .initial }.count
+            let tail = tokens.contains { $0.kind == .tail } ? 1 : 0
+            let singleVowel = tokens.filter {
+                $0.kind == .syllable && $0.text.count == 1
+            }.count
+            return abbrev * 1000 + tail * 100 + tokens.count * 10
+                + (tokens.count > 1 ? singleVowel * 50 : 0)
+        }
+        return found.sorted { rank($0) < rank($1) }
+    }
+
+    /// Display segmentation for the preview label: best parse
+    /// joined by spaces (abbreviation tokens stay as typed).
+    static func displaySegmentation(_ buffer: String) -> [String] {
+        parses(of: buffer).first?.map(\.text) ?? [buffer]
+    }
+
+    private func exactRows(code: String, limit: Int) -> [(String, Int)] {
+        cachedRows("e|\(code)|\(limit)") {
+            query(sql: "SELECT word, score FROM entries "
+                      + "WHERE code = ? ORDER BY score DESC LIMIT ?",
+                  bind: code, limit: limit)
+        }
+    }
+
+    /// Token-pattern query for abbreviation / mixed / tail input.
+    /// GLOB pattern plus a token-count constraint, so a word
+    /// never covers more syllables than the user typed (no
+    /// long-word completion).
+    private func patternRows(tokens: [Token],
+                             limit: Int) -> [(String, Int)] {
+        let pattern = tokens.map { token -> String in
+            switch token.kind {
+            case .syllable: return token.text
+            case .initial, .tail: return token.text + "*"
+            }
+        }.joined(separator: " ")
+        // Token-count constraint: GLOB * crosses spaces, so
+        // without it "n* h*" also matches nin hai mei you.
+        let spaces = tokens.count - 1
+        return cachedRows("g|\(pattern)|\(limit)") {
+            query(sql: "SELECT word, score FROM entries "
+                      + "WHERE code GLOB ? AND length(code) "
+                      + "- length(replace(code, ' ', '')) = \(spaces) "
+                      + "ORDER BY score DESC LIMIT ?",
+                  bind: pattern, limit: limit)
+        }
+    }
+
+    private func rankedRows(_ rows: [(String, Int)], code: String,
+                            typedCode: String) -> [(String, Int)] {
+        rowsWithLearnedPhrases(rows, code: typedCode)
+            .map { ($0.0, frequencyScore(code, $0.0, $0.1)
+                       + codeBoost(typedCode, $0.0)) }
+            .sorted { $0.1 > $1.1 }
+    }
+
+    /// Beam composition over one full-syllable parse: words cover
+    /// 1-4 syllables, score is frequency minus a per-word boundary
+    /// cost plus collocation/bigram bonus, same scale as the
+    /// double-pinyin engine. Returns best sentences and the best
+    /// first-word partials.
+    private func beamSentences(
+        syllables: [String], typedCode: String
+    ) -> (sentences: [(String, Int)], partials: [(String, Int, Int)]) {
+        let n = syllables.count
+        var dp: [[(Int, String, String, Int)]] = Array(
+            repeating: [], count: n + 1)
+        dp[0] = [(0, "", "", 0)]
+        var pairMemo: [String: Int] = [:]
+        for i in 0..<n {
+            var rowsByLength: [Int: [(String, Int)]] = [:]
+            for length in 1...4 where i + length <= n {
+                let code = syllables[i..<(i + length)]
+                    .joined(separator: " ")
+                let ranked = rankedRows(
+                    exactRows(code: code, limit: 40), code: code,
+                    typedCode: typedCode)
+                    .map { ($0.0, $0.1 - Self.boundaryCost) }
+                rowsByLength[length] = Array(ranked.prefix(8))
+            }
+            for current in dp[i] {
+                for length in 1...4 where i + length <= n {
+                    for row in rowsByLength[length] ?? [] {
+                        var bonus = 0
+                        if !current.2.isEmpty {
+                            let key = current.2 + "\u{1}" + row.0
+                            if let memo = pairMemo[key] {
+                                bonus = memo
+                            } else {
+                                let pairFreq = dictionaryFrequency(
+                                    current.2 + row.0)
+                                if pairFreq > 0 {
+                                    bonus += min(pairFreq / 4,
+                                                 Self.collocationCap)
+                                }
+                                if let count = bigrams[current.2]?[row.0] {
+                                    bonus += min(count, 4) * 400
+                                }
+                                pairMemo[key] = bonus
+                            }
+                            bonus = min(bonus, max(
+                                0, Self.sentenceBonusCap - current.3))
+                        }
+                        dp[i + length].append((
+                            current.0 + row.1 + bonus,
+                            current.1 + row.0, row.0,
+                            current.3 + bonus))
+                    }
+                }
+            }
+            if i + 1 <= n, !dp[i + 1].isEmpty {
+                dp[i + 1] = Array(dp[i + 1]
+                    .sorted { $0.0 > $1.0 }.prefix(40))
+            }
+        }
+        var seen = Set<String>()
+        let sentences = dp[n]
+            .map { ($0.0 + codeBoost(typedCode, $0.1), $0.1) }
+            .sorted { $0.0 > $1.0 }
+            .filter { !$0.1.isEmpty && seen.insert($0.1).inserted }
+            .prefix(5).map { ($0.1, $0.0) }
+        // Partials: best words covering a prefix of the parse.
+        var partials: [(String, Int, Int)] = []
+        for length in 1..<n {
+            let code = syllables[0..<length].joined(separator: " ")
+            for row in rankedRows(exactRows(code: code, limit: 40),
+                                  code: code, typedCode: typedCode)
+                .prefix(8) {
+                partials.append((row.0, length, row.1))
+            }
+        }
+        return (sentences, partials)
+    }
+
+    /// Fuzzy-syllable variants (平翘舌/前后鼻音/n-l), only when the
+    /// user enabled 模糊音 (default off).
+    private static func fuzzyVariants(_ syllable: String) -> [String] {
+        var out: [String] = []
+        let pairs = [("zh", "z"), ("ch", "c"), ("sh", "s"),
+                     ("ang", "an"), ("eng", "en"), ("ing", "in"),
+                     ("n", "l")]
+        for (a, b) in pairs {
+            if syllable.hasPrefix(a) {
+                out.append(b + syllable.dropFirst(a.count))
+            } else if syllable.hasPrefix(b), a.count > b.count
+                        || syllable.count > 1 {
+                let v = a + syllable.dropFirst(b.count)
+                if syllables.contains(v) { out.append(v) }
+            }
+            if syllable.hasSuffix(a) {
+                out.append(String(syllable.dropLast(a.count)) + b)
+            } else if syllable.hasSuffix(b) {
+                let v = String(syllable.dropLast(b.count)) + a
+                if syllables.contains(v) { out.append(v) }
+            }
+        }
+        return Array(Set(out.filter { syllables.contains($0) }))
+    }
+
+    private var fuzzyEnabled: Bool {
+        UserDefaults.standard.bool(forKey: "fuzzy_pinyin")
+    }
 
     func candidates(for buffer: String) -> [Candidate] {
         accessLock.lock()
@@ -2013,49 +2200,263 @@ final class Engine {
 
     private func candidatesLocked(for buffer: String) -> [Candidate] {
         let now = Date().timeIntervalSince1970
-        if let cached = candidateCache[buffer] {
-            // Still valid unless a consulted word's age bracket
-            // (7d / 30d recency factor) has rolled over since.
-            if now < cached.expiry {
-                if trackDepth > 0 {
-                    trackWords.formUnion(cached.words)
-                    trackPrevs.formUnion(cached.prevs)
-                    trackCodes.formUnion(cached.codes)
-                    trackExpiry = min(trackExpiry, cached.expiry)
-                }
-                return cached.result
-            }
-            candidateCache[buffer] = nil
+        if let cached = candidateCache[buffer], now < cached.expiry {
+            return cached.result
         }
         boostNow = now
-        let outerWords = trackWords
-        let outerPrevs = trackPrevs
-        let outerCodes = trackCodes
-        let outerExpiry = trackExpiry
-        trackWords = []
-        trackPrevs = []
-        trackCodes = []
+        trackWords = []; trackPrevs = []; trackCodes = []
         trackExpiry = .infinity
         trackDepth += 1
         let result = computeCandidates(for: buffer)
         trackDepth -= 1
-        let entry = CachedCandidates(
+        candidateCache[buffer] = CachedCandidates(
             result: result, words: trackWords, prevs: trackPrevs,
             codes: trackCodes, expiry: trackExpiry)
-        candidateCache[buffer] = entry
-        if trackDepth > 0 {
-            trackWords = outerWords.union(entry.words)
-            trackPrevs = outerPrevs.union(entry.prevs)
-            trackCodes = outerCodes.union(entry.codes)
-            trackExpiry = min(outerExpiry, entry.expiry)
-        } else {
-            trackWords = []
-            trackPrevs = []
-            trackCodes = []
-            trackExpiry = .infinity
-        }
+        trackWords = []; trackPrevs = []; trackCodes = []
+        trackExpiry = .infinity
         return result
     }
+
+    private func computeCandidates(for buffer: String) -> [Candidate] {
+        guard !buffer.isEmpty else { return [] }
+        migrateLegacyCountsIfNeeded()
+        trackCodes.insert(buffer.hashValue)
+        var result: [Candidate] = []
+        var seen = Set<String>()
+        func add(_ text: String, _ consumed: Int, _ score: Int) {
+            let key = "\(text)|\(consumed)"
+            guard !seen.contains(key), !text.isEmpty else { return }
+            seen.insert(key)
+            result.append(Candidate(text: text, consumed: consumed,
+                                    score: score))
+        }
+        // Learned phrases for this exact typed code first.
+        for phrase in rankedPhrases(for: buffer).prefix(3) {
+            add(phrase.text, buffer.count,
+                100_000 + Int(phrase.effective * 100))
+        }
+
+        let allParses = Self.parses(of: buffer)
+        let fullParses = allParses.filter {
+            $0.allSatisfy { $0.kind == .syllable }
+        }
+        // Exact whole words for every full parse, frequency order.
+        var exactAll: [(String, Int)] = []
+        for parse in fullParses.prefix(6) {
+            let code = parse.map(\.text).joined(separator: " ")
+            exactAll += rankedRows(exactRows(code: code, limit: 90),
+                                   code: code, typedCode: buffer)
+        }
+        exactAll.sort { $0.1 > $1.1 }
+        for row in exactAll.prefix(5) {
+            add(row.0, buffer.count, row.1)
+        }
+        // Beam sentences from the best full parses.
+        var sentences: [(String, Int)] = []
+        var partials: [(String, Int, Int, Int)] = []  // text, syllables, score, letters
+        for parse in fullParses.prefix(3) where parse.count >= 2 {
+            let beam = beamSentences(
+                syllables: parse.map(\.text), typedCode: buffer)
+            sentences += beam.sentences
+            for p in beam.partials {
+                let letters = parse[0..<p.1]
+                    .reduce(0) { $0 + $1.letters }
+                partials.append((p.0, p.1, p.2, letters))
+            }
+        }
+        sentences.sort { $0.1 > $1.1 }
+        for row in sentences.prefix(5) {
+            add(row.0, buffer.count, row.1)
+        }
+        // Abbreviation / mixed / tail lanes before the exact
+        // tail: for niha the pattern lane is the point of the
+        // input, exact ni ha words are not.
+        for parse in allParses
+        where parse.contains(where: { $0.kind != .syllable }) {
+            let code = parse.map(\.text).joined(separator: " ")
+            for row in rankedRows(patternRows(tokens: parse, limit: 60),
+                                  code: code, typedCode: buffer)
+                .prefix(20) {
+                add(row.0, buffer.count, row.1)
+            }
+        }
+        for row in exactAll.dropFirst(5).prefix(25) {
+            add(row.0, buffer.count, row.1)
+        }
+        // Abbreviation sentence composition: a long initial
+        // string (jttqbc) has no whole-phrase entry, so beam
+        // over token segments like the syllable beam.
+        if let parse = allParses.first(where: {
+            $0.count >= 3 && $0.contains { $0.kind == .initial }
+        }) {
+            let n = parse.count
+            var dp: [[(Int, String)]] = Array(repeating: [], count: n + 1)
+            dp[0] = [(0, "")]
+            for i in 0..<n {
+                var rowsByLength: [Int: [(String, Int)]] = [:]
+                for length in 1...4 where i + length <= n {
+                    let segment = Array(parse[i..<(i + length)])
+                    let code = segment.map(\.text)
+                        .joined(separator: " ")
+                    rowsByLength[length] = Array(rankedRows(
+                        patternRows(tokens: segment, limit: 40),
+                        code: code, typedCode: buffer)
+                        .prefix(8)
+                        .map { ($0.0, $0.1 - Self.boundaryCost) })
+                }
+                for current in dp[i] {
+                    for length in 1...4 where i + length <= n {
+                        for row in rowsByLength[length] ?? [] {
+                            dp[i + length].append(
+                                (current.0 + row.1, current.1 + row.0))
+                        }
+                    }
+                }
+                if i + 1 <= n, !dp[i + 1].isEmpty {
+                    dp[i + 1] = Array(dp[i + 1]
+                        .sorted { $0.0 > $1.0 }.prefix(40))
+                }
+            }
+            for row in dp[n].sorted(by: { $0.0 > $1.0 }).prefix(5) {
+                add(row.1, buffer.count, row.0)
+            }
+        }
+        // Single letter: common characters for that initial.
+        if buffer.count == 1 {
+            let rows = cachedRows("i|\(buffer)") {
+                query(sql: "SELECT word, score FROM entries "
+                          + "WHERE initials = ? AND length(word) = 1 "
+                          + "ORDER BY score DESC LIMIT ?",
+                      bind: buffer, limit: 60)
+            }
+            for row in rankedRows(rows, code: buffer,
+                                  typedCode: buffer) {
+                add(row.0, 1, row.1)
+            }
+        }
+        // Fuzzy variants, gated by the 模糊音 switch (default off).
+        if fuzzyEnabled, let parse = fullParses.first {
+            for i in parse.indices {
+                for variant in Self.fuzzyVariants(parse[i].text) {
+                    var syllables = parse.map(\.text)
+                    syllables[i] = variant
+                    let code = syllables.joined(separator: " ")
+                    for row in rankedRows(
+                        exactRows(code: code, limit: 20),
+                        code: code, typedCode: buffer).prefix(5) {
+                        add(row.0, buffer.count, row.1 - 1500)
+                    }
+                }
+            }
+        }
+        // Adjacent-key typo correction: one letter swapped for a
+        // neighbour, exact words only, penalised and gated behind
+        // clean candidates so it never leads clean input.
+        if result.count < 5 || fullParses.isEmpty {
+            let chars = Array(buffer)
+            var corrected: [(String, Int)] = []
+            for i in chars.indices {
+                for neighbour in Self.neighbours[chars[i]] ?? [] {
+                    var variant = chars
+                    variant[i] = neighbour
+                    let vBuffer = String(variant)
+                    for parse in Self.parses(of: vBuffer).prefix(2)
+                    where parse.allSatisfy({ $0.kind == .syllable }) {
+                        let code = parse.map(\.text)
+                            .joined(separator: " ")
+                        corrected += rankedRows(
+                            exactRows(code: code, limit: 20),
+                            code: code, typedCode: buffer)
+                            .prefix(5)
+                            .map { ($0.0, $0.1 - Self.correctionPenalty) }
+                    }
+                }
+            }
+            corrected.sort { $0.1 > $1.1 }
+            for row in corrected.prefix(5) {
+                add(row.0, buffer.count, row.1)
+            }
+        }
+        // Partial picks: first word, rest stays composing.
+        partials.sort { $0.2 > $1.2 }
+        for p in partials.prefix(24) {
+            add(p.0, p.3, p.2)
+        }
+        // Mixed Chinese/English: raw letters only for a real
+        // English word or when nothing Chinese matched.
+        if Self.commonEnglish.contains(buffer) || result.isEmpty {
+            let index = Self.commonEnglish.contains(buffer)
+                ? min(1, result.count) : result.count
+            if !result.contains(where: { $0.text == buffer }) {
+                result.insert(Candidate(text: buffer,
+                                        consumed: buffer.count,
+                                        score: 0), at: index)
+            }
+        }
+        return Array(result.prefix(60))
+    }
+
+    /// Single characters for the first token, for the 单字 tab.
+    func singleCharacters(for buffer: String) -> [Candidate] {
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        boostNow = Date().timeIntervalSince1970
+        guard let parse = Self.parses(of: buffer).first,
+              let first = parse.first else { return [] }
+        let rows: [(String, Int)]
+        if first.kind == .syllable {
+            rows = exactRows(code: first.text, limit: 200)
+        } else {
+            rows = patternRows(tokens: [first], limit: 200)
+        }
+        return rankedRows(rows, code: first.text, typedCode: buffer)
+            .filter { $0.0.count == 1 }
+            .map { Candidate(text: $0.0, consumed: first.letters,
+                             score: $0.1) }
+    }
+
+    /// Partial words for the expanded grid: words covering a
+    /// prefix of the best parse, deduped by the caller.
+    func prefixPartialCandidates(for buffer: String,
+                                 limit: Int) -> [Candidate] {
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        boostNow = Date().timeIntervalSince1970
+        guard let parse = Self.parses(of: buffer).first,
+              parse.count >= 2 else { return [] }
+        var out: [Candidate] = []
+        for length in 1..<parse.count {
+            let tokens = Array(parse[0..<length])
+            let letters = tokens.reduce(0) { $0 + $1.letters }
+            let code = tokens.map(\.text).joined(separator: " ")
+            let rows = tokens.allSatisfy { $0.kind == .syllable }
+                ? exactRows(code: code, limit: limit)
+                : patternRows(tokens: tokens, limit: limit)
+            for row in rankedRows(rows, code: code,
+                                  typedCode: buffer) {
+                out.append(Candidate(text: row.0, consumed: letters,
+                                     score: row.1))
+            }
+        }
+        return out
+    }
+
+    private func isDictionaryWord(_ word: String) -> Bool {
+        !query(sql: "SELECT word, score FROM entries "
+                   + "WHERE word = ? LIMIT ?",
+               bind: word, limit: 1).isEmpty
+    }
+
+    private func dictionaryFrequency(_ word: String) -> Int {
+        if let hit = pairFreqCache[word] { return hit }
+        let rows = query(sql: "SELECT word, score FROM entries "
+                             + "WHERE word = ? ORDER BY score DESC LIMIT ?",
+                         bind: word, limit: 1)
+        let value = rows.first?.1 ?? 0
+        pairFreqCache[word] = value
+        return value
+    }
+
 
     /// Learned phrases for `code`, best first. Ranking is decayed
     /// count (same 7d / 30d age brackets as userBoost), then most
@@ -2169,749 +2570,6 @@ final class Engine {
         schedulePersist()
     }
 
-    private func computeCandidates(for buffer: String) -> [Candidate] {
-        guard !buffer.isEmpty else { return [] }
-        migrateLegacyCountsIfNeeded()
-        var result: [Candidate] = []
-        var seen = Set<String>()
-        func add(_ text: String, _ consumed: Int, _ score: Int) {
-            let key = "\(text)|\(consumed)"
-            guard !seen.contains(key) else { return }
-            seen.insert(key)
-            result.append(Candidate(text: text, consumed: consumed, score: score))
-        }
-        // Exact lane: stored score is source priority. Legacy
-        // word boost stays here only, so old learning is kept
-        // but cannot cross a reading into beam or prefix.
-        func boostedExact(_ rows: [(String, Int)]) -> [(String, Int)] {
-            // Frequency lane, not stored score: addon rows carry
-            // inflated stored scores (adult 飕飕 8270 vs base
-            // 搜搜 4084) and exact ordering by stored score put
-            // cold addon words ahead of common base words for
-            // the same code. Addon-only words keep the neutral
-            // frequency floor, so they still surface near the
-            // front when typed in full.
-            rows.map {
-                ($0.0, frequencyScore(buffer, $0.0, $0.1)
-                    + userBoost($0.0) + codeBoost(buffer, $0.0))
-            }.sorted { $0.1 > $1.1 }
-        }
-        func boostedSegment(_ code: String, _ rows: [(String, Int)]) -> [(String, Int)] {
-            rows.map { ($0.0, $0.1 + codeBoost(code, $0.0)) }
-                .sorted { $0.1 > $1.1 }
-        }
-
-        // What the user picked for this exact code before comes
-        // first: it is the strongest signal there is, and for a
-        // picked sentence that is not a dictionary entry it is the
-        // only path by which the pick can ever resurface.
-        trackCodes.insert(buffer.hashValue)
-        // Texts the correction reserve must never displace:
-        // learned phrases for this code and exact whole words
-        // (an adult-package word typed in full included).
-        var protectedTexts = Set<String>()
-        for phrase in rankedPhrases(for: buffer).prefix(3) {
-            protectedTexts.insert(phrase.text)
-            add(phrase.text, buffer.count,
-                100_000 + Int(phrase.effective * 100))
-        }
-
-        let syllables = buffer.count / 2
-        var correctedSentences: [(String, Int)] = []
-        var cleanSentenceBest: Int?
-        var exactFifth: (String, Int)?
-        if buffer.count % 2 == 0 {
-            // Fetch wider than the 30 kept: the personal boost can
-            // only re-rank fetched rows, so a learned word ranked
-            // below the fetch limit by raw score never resurfaces.
-            // 90 rows sorted per keystroke is noise next to beam.
-            let exactRows = Array(boostedExact(exact(buffer, limit: 90)).prefix(30))
-            // Adjacent-key typo correction (nihj / nihl -> 你好). Fuzzy
-            // rows get NO personal-frequency boost and are capped below
-            // the best exact match: a frequently picked 和 (he) must
-            // never outrank the exact 呢 for ne.
-            var fuzzyRows = fuzzy(buffer)
-            if let bestExact = exactRows.first?.1 {
-                fuzzyRows = fuzzyRows.map { ($0.0, min($0.1, bestExact - 1)) }
-            }
-            if exactRows.count >= 5 { exactFifth = exactRows[4] }
-            protectedTexts.formUnion(exactRows.map { $0.0 })
-            // One beam pass: clean and corrected paths share the
-            // dp (state carries a corrected flag). The previous
-            // two passes re-ran the clean dp inside the correcting
-            // beam, ~2.6x the clean expansions per keystroke; the
-            // unified beam measures 1.60x (eval_rank.py --inject).
-            let beamResult: (clean: [(String, Int)],
-                             corrected: [(String, Int)]) =
-                syllables >= 3
-                ? beamSentences(buffer, allowCorrection: true)
-                : (clean: syllables >= 2 ? bestSentences(buffer) : [],
-                   corrected: [])
-            let sentences = beamResult.clean
-            correctedSentences = beamResult.corrected
-            cleanSentenceBest = sentences.first?.1
-            let corrected = correctedSentences
-            if syllables >= 3 {
-                // Exact whole words first, then beam sentences, then
-                // typo corrections. 5 and 5, not 10 and 3: on the
-                // eval set exact10+beam3 put the expected text in
-                // the first 5 for 203/234, exact5+beam5 for 215/234,
-                // top-1 unchanged at 171 and jibuvu still 记不住.
-                // A segmentation guess still cannot lead: exact
-                // occupies the front.
-                for row in exactRows.prefix(5) {
-                    add(row.0, buffer.count, row.1)
-                }
-                // Clean and corrected sentences merged by score,
-                // with one constraint: a corrected sentence never
-                // leads the beam lane while a clean sentence
-                // exists. Exact rows already lead the list, but
-                // with no exact row a corrected sentence could
-                // otherwise become the space-commit candidate on
-                // clean input. The best clean sentence is placed
-                // first; the rest merge by score (the corrected
-                // path already carries the penalty).
-                var placed = Set<String>()
-                if let bestClean = sentences.first {
-                    placed.insert(bestClean.0)
-                    add(bestClean.0, buffer.count, bestClean.1)
-                }
-                // Merge gate (see correctionMergeGap): when the
-                // clean beam is clearly stronger, corrected
-                // sentences stay out of the lane -- that is the
-                // clean-input pollution source. They remain
-                // reserve candidates below.
-                var mergeCorrected = corrected
-                if let bestClean = sentences.first,
-                   let bestCorrected = corrected.first,
-                   bestClean.1 - bestCorrected.1
-                       > Self.correctionMergeGap {
-                    mergeCorrected = []
-                }
-                let merged = (sentences + mergeCorrected)
-                    .sorted { $0.1 > $1.1 }
-                for sentence in merged where placed.count < 5 {
-                    if placed.insert(sentence.0).inserted {
-                        add(sentence.0, buffer.count, sentence.1)
-                    }
-                }
-                for row in exactRows.dropFirst(5) {
-                    add(row.0, buffer.count, row.1)
-                }
-                for row in fuzzyRows { add(row.0, buffer.count, row.1) }
-            } else {
-                // Two syllables: exact whole words first, then the
-                // exact sentence, then typo corrections. Merging
-                // fuzzy rows into the whole-word list put them ahead
-                // of the sentence: dmha has no exact whole word, so
-                // the correction dmhw 电话 topped the list and the
-                // exact 点哈 sat behind every correction. A guessed
-                // typo must never outrank what was actually typed.
-                for row in exactRows { add(row.0, buffer.count, row.1) }
-                if let sentence = sentences.first {
-                    add(sentence.0, buffer.count, sentence.1)
-                }
-                for row in fuzzyRows { add(row.0, buffer.count, row.1) }
-            }
-            // Partial words: choose the first word, keep the rest composing.
-            if syllables >= 2 {
-                for length in stride(from: min(4, syllables - 1), through: 1, by: -1) {
-                    let code = String(buffer.prefix(length * 2))
-                    // Fetch 40, keep 8 after boosting, and merge
-                    // phrases learned for this segment code: a
-                    // rare character picked from the expanded
-                    // panel ranks below any sane fetch limit by
-                    // raw score, so widening alone cannot save it.
-                    let rows = rowsWithLearnedPhrases(
-                        exact(code, limit: 40), code: code)
-                        .map { ($0.0, frequencyScore(code, $0.0, $0.1)) }
-                    let ranked = boostedSegment(code, rows)
-                    var kept = Array(ranked.prefix(8))
-                    // One slot for a learned word the score sort
-                    // pushed out. Common words keep the other seven.
-                    if let learned = rankedPhrases(for: code).first,
-                       !kept.contains(where: { $0.0 == learned.text }),
-                       let row = ranked.first(where: { $0.0 == learned.text }) {
-                        if kept.count >= 8 { kept.removeLast() }
-                        kept.append(row)
-                    }
-                    for row in kept {
-                        add(row.0, length * 2, row.1)
-                    }
-                }
-            }
-        }
-        // Odd length: one letter into the next syllable. Candidates for
-        // the completed part must still show (long sentences went blank
-        // here), plus corrected whole words.
-        if buffer.count % 2 == 1, buffer.count >= 3 {
-            let evenPart = String(buffer.dropLast())
-            // Predictive sentence completions: best sentence so far plus
-            // the likely next single character starting with the letter
-            // just typed (nihk + a -> 你好啊). Only single characters:
-            // a lone letter has not committed to a syllable, and the
-            // generic prefix scan lets high-scored multi-character
-            // addon words in (a -> 爱液 from aiye, nihka -> 你好爱液).
-            if evenPart.count >= 2, let sentence = bestSentence(evenPart),
-               let initial = buffer.last {
-                var added = 0
-                for row in boostedSegment(String(initial), prefix(String(initial), limit: 60,
-                                          singleCharacterOnly: true)) {
-                    guard row.0.count == 1, added < 8 else { continue }
-                    add(sentence.0 + row.0, buffer.count + 1,
-                        sentence.1 + row.1)
-                    added += 1
-                }
-            }
-            for candidate in candidatesLocked(for: evenPart) {
-                add(candidate.text, candidate.consumed, candidate.score)
-            }
-            for row in fuzzy(buffer) {
-                add(row.0, buffer.count, row.1)
-            }
-        }
-        // No long-word prefix completions: typing tc'ma must not
-        // offer 条码标签 -- there is no use case for guessing
-        // syllables the user has not typed, and they crowd out
-        // the real candidates and disturb segmentation. Only a
-        // single letter still completes, to the single characters
-        // of its two-code syllables (a -> 啊/按/爱), never
-        // multi-character words (a -> 爱液 from aiye).
-        if buffer.count == 1 {
-            for row in boostedSegment(buffer, prefix(buffer, limit: 60,
-                                      singleCharacterOnly: true))
-                .prefix(30) {
-                add(row.0, buffer.count, row.1)
-            }
-        }
-        // Mixed Chinese/English: offer the raw letters as a visible
-        // candidate, so English is one tap away without switching
-        // mode. It used to be appended after exact+fuzzy+partial+
-        // prefix rows (60+ of them) and then cut by prefix(60) /
-        // the strip's 20 buttons, so it effectively never appeared.
-        // Insert it near the front instead: second for a common
-        // English word (hello/ok/app...), fifth otherwise. Space
-        // still picks the Chinese first candidate.
-        // Only for a real English word or when nothing Chinese
-        // matched at all: inserting the raw letters into every
-        // phrase (gudslp among 股东论/股东伦) is pure noise.
-        if Self.commonEnglish.contains(buffer) || result.isEmpty,
-           !result.contains(where: {
-               $0.text == buffer && $0.consumed == buffer.count
-           }) {
-            let index = Self.commonEnglish.contains(buffer)
-                ? min(1, result.count) : result.count
-            result.insert(
-                Candidate(text: buffer, consumed: buffer.count, score: 0),
-                at: index)
-        }
-        // Chinese prefix + English word at the end (hfnice -> 很nice).
-        // Only added, never replacing anything: it ranks second, so
-        // space still commits the usual first candidate. Once picked,
-        // learnPhrase puts it first for this exact code.
-        let mixed = mixedCandidates(buffer).filter {
-            !seen.contains("\($0.text)|\($0.consumed)")
-        }
-        if !mixed.isEmpty {
-            result.insert(contentsOf: mixed, at: min(1, result.count))
-        }
-        // Gated position-5 reserve for the best corrected
-        // sentence (see correctionReserveGap). Score gate
-        // only; no exact-count hard gate, so a typo whose code
-        // has 5+ exact rows can still surface. Without the
-        // gate this overwrote position 5 on nearly every clean
-        // 3+ syllable input (eval control: clean top5
-        // 215 -> 210, corrected-in-top5 218/234).
-        let full: (Candidate) -> Bool = { $0.consumed == buffer.count }
-        if let bestCorrected = correctedSentences.first,
-           !result.prefix(5).contains(where: { $0.text == bestCorrected.0 }) {
-            var references: [Int] = []
-            if let cleanSentenceBest {
-                references.append(cleanSentenceBest)
-            }
-            if let exactFifth {
-                references.append(exactFifth.1 - Self.boundaryCost)
-            }
-            let gapOK = references.min().map {
-                $0 - bestCorrected.1 <= Self.correctionReserveGap
-            } ?? true
-            if gapOK {
-                let row = Candidate(
-                    text: bestCorrected.0, consumed: buffer.count,
-                    score: bestCorrected.1)
-                if result.count < 5 {
-                    result.append(row)
-                } else if let slot = (1..<5).last(where: {
-                    // Prefer a disposable slot: never an exact
-                    // whole word, a learned phrase, or any
-                    // full-coverage row. Insert there, shifting
-                    // the rest down.
-                    !full(result[$0])
-                        && !protectedTexts.contains(result[$0].text)
-                }) {
-                    result.insert(row, at: slot)
-                } else if let exactFifth,
-                          let slot = (1..<5).last(where: {
-                              result[$0].text == exactFifth.0
-                                  && result[$0].score == exactFifth.1
-                                  && full(result[$0])
-                          }) {
-                    // No disposable slot: replace exact #5
-                    // itself. Index 0, learned phrases and
-                    // clean beam sentences are never displaced
-                    // (the slot holds the exact row by text;
-                    // last match so a learned phrase with the
-                    // same text earlier in the list survives).
-                    result[slot] = row
-                }
-            }
-        }
-        // Dedupe before the guarantee, so the guarantee counts
-        // the list the user actually sees.
-        var covered = Set<String>()
-        var deduped: [Candidate] = []
-        for row in result {
-            let key = "\(row.text)|\(row.consumed)"
-            if covered.insert(key).inserted { deduped.append(row) }
-        }
-        result = deduped
-        // Full-coverage guarantee. A candidate covers the buffer
-        // when it consumes every letter typed. If any such
-        // candidate exists, at least min(2, fullCount) of the
-        // first five are full-coverage -- including when only one
-        // exists. Rows are moved, not copied over a blind slot:
-        // the previous slot arithmetic could replace an existing
-        // full-coverage row and report the guarantee met while
-        // the count never rose. Index 0 is never displaced.
-        let fullCount = result.filter(full).count
-        if fullCount > 0 {
-            var need = min(2, fullCount)
-                - result.prefix(5).filter(full).count
-            while need > 0 {
-                guard let from = result.indices.first(where: {
-                    $0 >= 5 && full(result[$0])
-                }) else { break }
-                let row = result.remove(at: from)
-                if result.count < 5 {
-                    result.append(row)
-                } else if let slot = (1..<5).last(where: {
-                    !full(result[$0])
-                }) {
-                    result.insert(row, at: slot)
-                } else {
-                    // First five already all full-coverage except
-                    // possibly index 0; put the row back at 5.
-                    result.insert(row, at: 5)
-                }
-                need -= 1
-            }
-        }
-        // Cut to 60, rescuing full-coverage rows over
-        // partial/prefix rows. If full-coverage rows alone exceed
-        // 60 they keep their original order and the tail is cut;
-        // the guarantee is priority over partial/prefix, not
-        // unlimited retention.
-        var kept = Array(result.prefix(60))
-        for row in result.dropFirst(60) where full(row) {
-            if kept.contains(where: {
-                $0.text == row.text && $0.consumed == row.consumed
-            }) { continue }
-            if let idx = kept.lastIndex(where: { !full($0) }) {
-                kept[idx] = row
-            }
-        }
-        return kept
-    }
-
-    /// hfnice -> 很nice. The buffer splits at an even point into a
-    /// 1-3 syllable prefix that is a real dictionary word and a tail
-    /// of at least 3 letters that is exactly an English word-list
-    /// entry (no completion: hfnic gives nothing). Consumes the whole
-    /// buffer. At most 2, best prefix score first. The word list is
-    /// checked first, so a split costs a SQL query only on a hit.
-    private func mixedCandidates(_ buffer: String) -> [Candidate] {
-        let chars = Array(buffer)
-        guard chars.count >= 5 else { return [] }
-        var found: [Candidate] = []
-        var split = 2
-        while split <= 6, chars.count - split >= 3 {
-            let prefixCode = String(chars[..<split])
-            if let english = EnglishWordList.shared.lookup(
-                String(chars[split...])),
-               let best = exact(prefixCode, limit: 8)
-                .map({ ($0.0, frequencyScore(prefixCode, $0.0, $0.1)
-                            + codeBoost(prefixCode, $0.0)) })
-                .max(by: { $0.1 < $1.1 }) {
-                found.append(Candidate(
-                    text: best.0 + english, consumed: chars.count,
-                    score: best.1))
-            }
-            split += 2
-        }
-        return Array(found.sorted { $0.score > $1.score }.prefix(2))
-    }
-
-    /// Common English words for mixed input: when the buffer is
-    /// one of these, the raw letters rank second (visible, one
-    /// tap) instead of fifth. Space still commits Chinese first,
-    /// so a buffer that is also a valid double-pinyin code keeps
-    /// its Chinese behaviour.
-    private static let commonEnglish: Set<String> = [
-        "ok", "hi", "ai", "id", "ip", "tv", "pc", "app", "web",
-        "wifi", "hello", "world", "iphone", "android", "google",
-        "apple", "yes", "no", "thanks", "thank", "please", "sorry",
-        "good", "great", "love", "happy", "time", "today",
-        "tomorrow", "name", "user", "data", "code", "test",
-        "work", "home", "life", "day", "night", "morning",
-        "email", "phone", "video", "music", "photo", "file",
-        "link", "text", "word", "book", "food", "coffee",
-        "money", "price", "free", "new", "hot", "cool", "fun",
-        "play", "game", "team", "city", "china", "english",
-        "chinese", "online", "update", "download", "upload",
-        "login", "password", "account", "message", "chat",
-        "group", "friend", "family", "school", "company",
-        "project", "system", "design", "market", "health",
-    ]
-
-    /// QWERTY neighbours of each letter key, for typo correction.
-    private static let neighbours: [Character: [Character]] = {
-        let rows: [(String, Double)] = [("qwertyuiop", 0), ("asdfghjkl", 0.5), ("zxcvbnm", 1.0)]
-        var positions: [Character: (Double, Double)] = [:]
-        for (rowIndex, row) in rows.enumerated() {
-            for (column, letter) in row.0.enumerated() {
-                positions[letter] = (Double(column) + row.1, Double(rowIndex))
-            }
-        }
-        var map: [Character: [Character]] = [:]
-        for (letter, pos) in positions {
-            map[letter] = positions.compactMap { other, otherPos in
-                guard other != letter else { return nil }
-                let dx = abs(pos.0 - otherPos.0)
-                let dy = abs(pos.1 - otherPos.1)
-                return (dy == 0 && dx <= 1.01) || (dy == 1 && dx <= 0.76) ? other : nil
-            }
-        }
-        return map
-    }()
-
-    /// Whole-buffer candidates from replacing one letter with a neighbouring
-    /// key (one typo), score penalised so exact matches normally win.
-    private func fuzzy(_ buffer: String) -> [(String, Int)] {
-        if let hit = fuzzyCache[buffer] { return hit }
-        let result = fuzzyUncached(buffer)
-        fuzzyCache[buffer] = result
-        return result
-    }
-
-    /// Rows for one fuzzy variant code. Must NOT go through
-    /// queryCache (via exact): a long buffer generates hundreds
-    /// of variant codes, most with no dictionary entry, and
-    /// caching those misses in the shared 800-entry cache evicted
-    /// the exact-code rows beam and partial candidates need --
-    /// the same flooding pairWordCache was split out for.
-    /// Empty results ARE cached here: segment correction re-asks
-    /// the same length-1/2 variant codes on every keystroke
-    /// (~24 variant lookups per syllable), and most variants of
-    /// a mistyped segment are misses, so not caching empties
-    /// meant re-running those SQL lookups per key. Sharing this
-    /// cache with whole-buffer fuzzy is acceptable: segment
-    /// variant keys are 2/4 letters, whole-buffer variant keys
-    /// are buffer-length, so they rarely collide, and the
-    /// half-evicting bound caps the cost either way. Limit
-    /// raised 1500 -> 3000 for the empty entries.
-    private var fuzzyVariantCache =
-        HalfEvictingCache<[(String, Int)]>(limit: 3000)
-
-    private func fuzzyVariantRows(_ code: String) -> [(String, Int)] {
-        if let hit = fuzzyVariantCache[code] { return hit }
-        let rows = query(
-            sql: "SELECT word, score FROM entries WHERE code = ? "
-                + "ORDER BY score DESC LIMIT ?",
-            bind: code, limit: 3)
-        fuzzyVariantCache[code] = rows
-        return rows
-    }
-
-    private func fuzzyUncached(_ buffer: String) -> [(String, Int)] {
-        let chars = Array(buffer)
-        var variants = Set<String>()
-        // Adjacent-key substitution (nihj / nihl for nihk). Short
-        // buffers check every position; past 10 letters the
-        // variant count (and SQL) grows linearly while a
-        // whole-buffer dictionary entry that long gets rare, so
-        // substitutions only cover the last 8 letters -- the part
-        // just typed, where an unnoticed typo is most likely and
-        // correction still has a word to find. Transpositions and
-        // deletions below stay whole-buffer: they cost at most
-        // one variant per position. This also bounds the odd-
-        // length path, which runs fuzzy for the odd buffer on top
-        // of the nested even-prefix computation.
-        let substitutionStart = max(0, chars.count - 8)
-        let substitutionRange = chars.count <= 10
-            ? chars.indices
-            : substitutionStart..<chars.count
-        for index in substitutionRange {
-            for neighbour in Self.neighbours[chars[index]] ?? [] {
-                var variant = chars
-                variant[index] = neighbour
-                variants.insert(String(variant))
-            }
-        }
-        // Transposed letters (nhik for nihk).
-        if chars.count >= 2 {
-            for index in 0..<(chars.count - 1) {
-                var variant = chars
-                variant.swapAt(index, index + 1)
-                variants.insert(String(variant))
-            }
-        }
-        // One extra letter typed (nihkk / niuhk): delete one.
-        if chars.count >= 3, (chars.count - 1) % 2 == 0 {
-            for index in chars.indices {
-                var variant = chars
-                variant.remove(at: index)
-                variants.insert(String(variant))
-            }
-        }
-        variants.remove(buffer)
-        var best: [String: Int] = [:]
-        for variant in variants {
-            for row in fuzzyVariantRows(variant) {
-                // Frequency lane, not stored score: an addon
-                // row's source priority must not leak into the
-                // correction lane (nihj -> 你好 still surfaces:
-                // frequency 5522 - 2600 beats other variants).
-                let score = frequencyScore(variant, row.0, row.1) - 2600
-                if best[row.0] == nil || score > best[row.0]! {
-                    best[row.0] = score
-                }
-            }
-        }
-        return best.map { ($0.key, $0.value) }.sorted { $0.1 > $1.1 }.prefix(20).map { $0 }
-    }
-
-    /// Beam-search segmentation: keep several paths per position so
-    /// a slightly lower-frequency word can still win in context
-    /// (白日依山尽 beats 百日一闪进 only as a whole).
-    /// Is `word` a dictionary entry? Beam context bonus asks this
-    /// for adjacent word pairs -- up to ~1000 pair checks per
-    /// keystroke across beam paths. It must NOT go through
-    /// queryCache: pair entries flooded that 800-entry cache,
-    /// evicting the exact-code rows the beam itself needs, so
-    /// every keystroke re-ran SQL for both (typing lag since the
-    /// pair bonus landed). Separate bounded cache instead.
-    private var pairWordCache = HalfEvictingCache<Bool>(limit: 4000)
-    private func isDictionaryWord(_ word: String) -> Bool {
-        dictionaryFrequency(word) > 0
-    }
-
-    /// Best frequency-lane score for `word`, 0 if it is not an
-    /// entry. Used as collocation evidence, not as a flat bonus.
-    /// The query returns (code, score) pairs so an addon row
-    /// contributes its shadow/floor frequency, never its stored
-    /// source-priority score.
-    private func dictionaryFrequency(_ word: String) -> Int {
-        if let hit = pairFreqCache[word] { return hit }
-        let rows = query(
-            sql: "SELECT code, score FROM entries "
-                + "WHERE word = ? LIMIT ?",
-            bind: word, limit: 20)
-        let score = rows.map { frequencyScore($0.0, word, $0.1) }
-            .max() ?? 0
-        pairFreqCache[word] = score
-        pairWordCache[word] = score > 0
-        return score
-    }
-    private var pairFreqCache = HalfEvictingCache<Int>(limit: 4000)
-
-
-    private func bestSentences(_ buffer: String) -> [(String, Int)] {
-        beamSentences(buffer, allowCorrection: false).clean
-    }
-
-    /// Unified beam-search segmentation. State carries the last
-    /// word (adjacent-word context separates homophone
-    /// segmentations raw scores cannot), the bonus already taken
-    /// (collocation + bigram cap over the whole sentence), and a
-    /// corrected flag. With allowCorrection, length 1-2 segments
-    /// may also take one adjacent-key variant row (penalty
-    /// correctionPenalty); a path may correct once. Clean and
-    /// corrected paths share one dp -- the previous two-pass
-    /// version re-ran the clean dp inside the correcting beam,
-    /// ~2.6x the clean expansions per keystroke. Unified measures
-    /// 2463 vs 1540 expansions/sentence (1.60x, eval_rank.py
-    /// --inject; 2603 vs 1629 on 3+ syllables, same ratio).
-    /// Pruning: correction on keeps 32 clean + 8 corrected per
-    /// landing position so an early correction is not pruned
-    /// away; correction off keeps the original 40 clean.
-    /// Clean rows carry codeBoost and learned phrases; corrected
-    /// rows carry neither (the word was learned, if at all, under
-    /// its correct code, not the mistyped segment code).
-    private func beamSentences(
-        _ buffer: String, allowCorrection: Bool
-    ) -> (clean: [(String, Int)], corrected: [(String, Int)]) {
-        let syllables = buffer.count / 2
-        // (score, text, last word, bonus used, corrected)
-        var dp: [[(Int, String, String, Int, Bool)]] = Array(
-            repeating: [], count: syllables + 1)
-        dp[0] = [(0, "", "", 0, false)]
-        let chars = Array(buffer)
-        // Pair-bonus memo for this call: dozens of beam paths share
-        // the same last word, so the same pair was re-checked (and
-        // re-concatenated) for every path. Clean and corrected
-        // paths share it.
-        var pairMemo: [String: Int] = [:]
-        for i in 0..<syllables {
-            // Rows per word length are path-independent: fetch once,
-            // not once per beam path (was up to 40x redundant queries).
-            var rowsByLength: [Int: [(String, Int)]] = [:]
-            var corrByLength: [Int: [(String, Int)]] = [:]
-            for length in 1...4 where i + length <= syllables {
-                let code = String(chars[(i * 2)..<((i + length) * 2)])
-                // Boost once per row, not once per beam path per row.
-                // Fetch 40 and merge phrases learned for this
-                // segment code, then keep the same 8 rows per
-                // length: beam path count (the expensive part) is
-                // unchanged, only the per-length sort grows.
-                let ranked = rowsWithLearnedPhrases(
-                    exact(code, limit: 40), code: code)
-                    .map { ($0.0,
-                            frequencyScore(code, $0.0, $0.1)
-                                + codeBoost(code, $0.0)
-                                - Self.boundaryCost) }
-                    .sorted { $0.1 > $1.1 }
-                var kept = Array(ranked.prefix(8))
-                if let learned = rankedPhrases(for: code).first,
-                   !kept.contains(where: { $0.0 == learned.text }),
-                   let row = ranked.first(where: { $0.0 == learned.text }) {
-                    if kept.count >= 8 { kept.removeLast() }
-                    kept.append(row)
-                }
-                rowsByLength[length] = kept
-                if allowCorrection, length <= 2 {
-                    corrByLength[length] = correctedSegmentRows(
-                        code, penalty: Self.correctionPenalty)
-                }
-            }
-            for current in dp[i] {
-                for length in 1...4 {
-                    let j = i + length
-                    if j > syllables { break }
-                    let cleanRows = rowsByLength[length] ?? []
-                    var pool: [(String, Int, Bool)] = cleanRows.map {
-                        ($0.0, $0.1, false) }
-                    if allowCorrection, !current.4 {
-                        let cleanWords = Set(cleanRows.map { $0.0 })
-                        for row in corrByLength[length] ?? []
-                            where !cleanWords.contains(row.0) {
-                            pool.append((row.0, row.1, true))
-                        }
-                    }
-                    for row in pool {
-                        var bonus = 0
-                        if !current.2.isEmpty {
-                            let pairKey = current.2 + "\u{1}" + row.0
-                            if let memo = pairMemo[pairKey] {
-                                bonus = memo
-                            } else {
-                                // Collocation: a quarter of the
-                                // pair entry's frequency (frequency
-                                // lane, not stored score), capped
-                                // per boundary. It recovers a close
-                                // call; it cannot pay for an extra
-                                // split (boundaryCost derivation).
-                                let pairFreq = dictionaryFrequency(
-                                    current.2 + row.0)
-                                if pairFreq > 0 {
-                                    bonus += min(pairFreq / 4,
-                                                 Self.collocationCap)
-                                }
-                                trackPrevs.insert(current.2.hashValue)
-                                if let count = bigrams[current.2]?[row.0] {
-                                    bonus += min(count, 4) * 400
-                                }
-                                pairMemo[pairKey] = bonus
-                            }
-                            // Sentence-wide cap: overlapping pairs
-                            // (地一 + 一个) must not double-count
-                            // past the boundary cost.
-                            bonus = min(bonus, max(
-                                0, Self.sentenceBonusCap - current.3))
-                        }
-                        dp[j].append((current.0 + row.1 + bonus,
-                                      current.1 + row.0, row.0,
-                                      current.3 + bonus,
-                                      current.4 || row.2))
-                    }
-                }
-            }
-            if i + 1 <= syllables, !dp[i + 1].isEmpty {
-                if allowCorrection {
-                    let clean = dp[i + 1].filter { !$0.4 }
-                        .sorted { $0.0 > $1.0 }
-                    let corr = dp[i + 1].filter { $0.4 }
-                        .sorted { $0.0 > $1.0 }
-                    dp[i + 1] = Array(clean.prefix(32))
-                        + Array(corr.prefix(8))
-                } else {
-                    dp[i + 1] = Array(dp[i + 1]
-                        .sorted { $0.0 > $1.0 }.prefix(40))
-                }
-            }
-        }
-        // The whole sentence text also carries its own learned
-        // count (learn() records the picked candidate verbatim);
-        // without this term that count was recorded but never
-        // read. Corrected sentences get no such term: the buffer
-        // is the mistyped code.
-        var seenClean = Set<String>()
-        let clean = dp[syllables].filter { !$0.4 }
-            .map { ($0.0 + codeBoost(buffer, $0.1), $0.1) }
-            .sorted { $0.0 > $1.0 }.filter {
-                !$0.1.isEmpty && seenClean.insert($0.1).inserted
-            }.prefix(5).map { ($0.1, $0.0) }
-        var seenCorr = Set<String>()
-        let corrected = dp[syllables].filter { $0.4 }
-            .sorted { $0.0 > $1.0 }
-            .filter { !$0.1.isEmpty && seenCorr.insert($0.1).inserted }
-            .prefix(5).map { ($0.1, $0.0) }
-        return (clean: clean, corrected: corrected)
-    }
-
-    private func bestSentence(_ buffer: String) -> (String, Int)? {
-        bestSentences(buffer).first
-    }
-
-    /// Adjacent-key rows for one segment, penalised. Does not use
-    /// queryCache: variant codes are mostly misses and would evict
-    /// the exact rows the clean beam needs. Top 4, same width the
-    /// eval recovered with; 8 did not recover more.
-    private func correctedSegmentRows(
-        _ code: String, penalty: Int
-    ) -> [(String, Int)] {
-        let chars = Array(code)
-        var best: [String: Int] = [:]
-        for index in chars.indices {
-            for neighbour in Self.neighbours[chars[index]] ?? [] {
-                var variant = chars
-                variant[index] = neighbour
-                let variantCode = String(variant)
-                for row in fuzzyVariantRows(variantCode) {
-                    let score = frequencyScore(variantCode, row.0, row.1)
-                        - Self.boundaryCost - penalty
-                    if best[row.0] == nil || score > best[row.0]! {
-                        best[row.0] = score
-                    }
-                }
-            }
-        }
-        return best.map { ($0.key, $0.value) }
-            .sorted { $0.1 > $1.1 }.prefix(4).map { $0 }
-    }
-
-
-    // MARK: - Learning
-
 
     // MARK: - Local association (primary; LLM only supplements)
 
@@ -2919,7 +2577,7 @@ final class Engine {
     /// bigram dictionary in UserDefaults on every commit was a
     /// per-word hitch. Persistence is debounced (see schedulePersist).
     private lazy var bigrams: [String: [String: Int]] =
-        (UserDefaults.standard.dictionary(forKey: "bigram_counts")
+        (UserDefaults.standard.dictionary(forKey: "fp_bigram_counts")
             as? [String: [String: Int]]) ?? [:]
 
     func learnBigram(previous: String, next: String) {
@@ -3195,7 +2853,7 @@ final class Engine {
             UserDefaults.standard.set(
                 learnedSnapshot, forKey: "user_last_learned")
             UserDefaults.standard.set(
-                bigramSnapshot, forKey: "bigram_counts")
+                bigramSnapshot, forKey: "fp_bigram_counts")
             if let data = try? JSONEncoder().encode(countsSnapshot) {
                 try? data.write(to: countsURL, options: .atomic)
             }
@@ -3426,117 +3084,25 @@ final class Engine {
     }
 }
 
-/// Decodes natural-code double pinyin codes back to full pinyin for display
-/// in the host text field (marked text), e.g. "nihk" -> "nihao".
+/// Full-pinyin display: the buffer already is pinyin; show the
+/// best segmentation joined by spaces.
 enum PinyinDisplay {
-    // Zero-initial syllables, classic and final-key spellings.
-    private static let zeroInitial: [String: String] = [
-        "aa": "a", "ai": "ai", "al": "ai", "an": "an", "aj": "an",
-        "ah": "ang", "ao": "ao", "ak": "ao",
-        "ee": "e", "ei": "ei", "ez": "ei", "en": "en", "ef": "en",
-        "eg": "eng", "er": "er",
-        "oo": "o", "ou": "ou", "ob": "ou"
-    ]
-
     static func fullPinyin(for buffer: String) -> String {
-        let chars = Array(buffer)
-        var result = ""
-        var index = 0
-        while index + 1 < chars.count {
-            result += decodePair(chars[index], chars[index + 1])
-            index += 2
-        }
-        if index < chars.count {
-            result += initialName(chars[index])
-        }
-        return result
+        Engine.displaySegmentation(buffer).joined()
     }
 
-    /// Marked-text preview of a double-pinyin buffer: complete
-    /// syllables in full pinyin, a dangling initial as its pinyin
-    /// letters (v -> zh, i -> ch, u -> sh), separated by spaces
-    /// ("nihk" -> "ni hao", "erq" -> "er q"). If englishTailLetters
-    /// is given, that many letters at the end are an English word and
-    /// are shown as given in englishTail after a space
-    /// ("hfnice" -> "hen nice"). Display only: fullPinyin is unchanged.
     static func preview(for buffer: String,
                         englishTailLetters: Int = 0,
                         englishTail: String = "") -> String {
-        let chars = Array(buffer)
-        let chineseCount = max(0, chars.count - englishTailLetters)
-        var parts: [String] = []
-        var index = 0
-        while index + 1 < chineseCount {
-            parts.append(decodePair(chars[index], chars[index + 1]))
-            index += 2
-        }
-        if index < chineseCount {
-            parts.append(initialName(chars[index]))
-        }
-        var result = parts.joined(separator: " ")
+        let chineseCount = max(0, buffer.count - englishTailLetters)
+        let chinese = String(buffer.prefix(chineseCount))
+        var result = chinese.isEmpty ? ""
+            : Engine.displaySegmentation(chinese)
+                .joined(separator: " ")
         if englishTailLetters > 0, !englishTail.isEmpty {
-            result = result.isEmpty ? englishTail : result + " " + englishTail
+            result = result.isEmpty ? englishTail
+                : result + " " + englishTail
         }
         return result
-    }
-
-    private static func initialName(_ key: Character) -> String {
-        switch key {
-        case "v": return "zh"
-        case "i": return "ch"
-        case "u": return "sh"
-        default: return String(key)
-        }
-    }
-
-    private static func decodePair(_ first: Character, _ second: Character) -> String {
-        let pair = String([first, second])
-        if let syllable = zeroInitial[pair] { return syllable }
-        if "aeo".contains(first) { return pair }
-
-        let initial = initialName(first)
-        let final: String
-        switch second {
-        case "q": final = "iu"
-        case "w":
-            if initial == "y" { final = "a" }
-            else if "jqx".contains(first) { final = "ia" }
-            else { final = "ua" }
-        case "e": final = "e"
-        case "r": final = "uan"
-        case "t": final = (first == "n" || first == "l") ? "üe" : "ue"
-        case "y":
-            final = ["g", "k", "h", "zh", "ch", "sh"].contains(initial) ? "uai" : "ing"
-        case "u": final = "u"
-        case "i": final = "i"
-        case "o":
-            if initial == "w" { final = "o" }
-            else if "bpmf".contains(first) { final = "o" }
-            else { final = "uo" }
-        case "p": final = "un"
-        case "a": final = "a"
-        case "s": final = "jqx".contains(first) ? "iong" : "ong"
-        case "d":
-            final = "jqxnl".contains(first) ? "iang"
-                : (initial == "y" ? "ang" : "uang")
-        case "f": final = "en"
-        case "g": final = "eng"
-        case "h": final = "ang"
-        case "j": final = "an"
-        case "k": final = "ao"
-        case "l": final = "ai"
-        case "z": final = "ei"
-        case "x": final = initial == "y" ? "e" : "ie"
-        case "c": final = initial == "y" ? "ao" : "iao"
-        case "v":
-            if "jqxy".contains(first) { final = "u" }
-            else if first == "n" || first == "l" { final = "ü" }
-            else { final = "ui" }
-        case "b": final = "ou"
-        case "n": final = "in"
-        case "m": final = "ian"
-        default: final = String(second)
-        }
-        return initial + final
     }
 }
