@@ -985,6 +985,14 @@ final class SettingsPanelView: UIView {
         cloudHint.textColor = .secondaryLabel
         cloudHint.numberOfLines = 0
 
+        let perfButton = UIButton(type: .system)
+        perfButton.setTitle("复制性能日志", for: .normal)
+        perfButton.titleLabel?.font = .systemFont(ofSize: 14)
+        perfButton.contentHorizontalAlignment = .left
+        perfButton.addAction(UIAction { _ in
+            UIPasteboard.general.string = PerfLog.summary()
+        }, for: .touchUpInside)
+
         let heightTitle = UILabel()
         heightTitle.text = "键盘高度"
         heightTitle.font = .systemFont(ofSize: 16, weight: .medium)
@@ -1089,7 +1097,8 @@ final class SettingsPanelView: UIView {
             group("词库", [dictionaryRow, dictionaryStack]),
             group("大模型", [llmRow, importButton,
                              cloudRow, cloudHint]),
-            group("剪贴板", [bulkButton])
+            group("剪贴板", [bulkButton]),
+            group("性能", [perfButton])
         ])
         stack.axis = .vertical
         stack.spacing = 20

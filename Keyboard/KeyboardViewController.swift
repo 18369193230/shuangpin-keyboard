@@ -144,6 +144,34 @@ private final class TouchDownGestureRecognizer: UIGestureRecognizer {
     }
 }
 
+
+/// Temporary perf instrumentation for the fast-typing hitch:
+/// per-stage timings, copied out from the gear panel. Remove
+/// once the bottleneck is identified.
+enum PerfLog {
+    static var key: [Double] = []
+    static var compute: [Double] = []
+    static var strip: [Double] = []
+    static var flush: [Double] = []
+    static func record(_ list: inout [Double], _ t0: CFAbsoluteTime) {
+        list.append((CFAbsoluteTimeGetCurrent() - t0) * 1000)
+        if list.count > 600 { list.removeFirst(list.count - 600) }
+    }
+    static func summary() -> String {
+        func line(_ name: String, _ v: [Double]) -> String {
+            guard !v.isEmpty else { return "\(name): none" }
+            let sorted = v.sorted()
+            let avg = v.reduce(0, +) / Double(v.count)
+            let p95 = sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.95))]
+            return String(format: "%@: n=%d avg=%.2f p95=%.2f max=%.2f ms",
+                          name, v.count, avg, p95, sorted.last ?? 0)
+        }
+        return [line("key", key), line("compute", compute),
+                line("strip", strip), line("flush", flush)]
+            .joined(separator: "\n")
+    }
+}
+
 final class KeyboardViewController: UIInputViewController {
     private enum Panel { case letters, numbers, symbols, emoji, clipboard, settings }
     private enum DeletedUnit {
@@ -1263,6 +1291,8 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func refreshTopBar() {
+        let perfT0 = CFAbsoluteTimeGetCurrent()
+        defer { PerfLog.record(&PerfLog.strip, perfT0) }
         if buffer.isEmpty {
             candidateExpanded = false
             if !previewLabel.isHidden { previewLabel.isHidden = true }
@@ -2910,6 +2940,8 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func letterTapped(_ letter: String) {
+        let perfT0 = CFAbsoluteTimeGetCurrent()
+        defer { PerfLog.record(&PerfLog.key, perfT0) }
         pendingPaste = nil
         feedback()
         calcBuffer = ""
@@ -3174,7 +3206,9 @@ final class KeyboardViewController: UIInputViewController {
             // as current if a swap happened in between, and the
             // flush guard would then skip recomputing.
             let dictGeneration = Engine.shared.dictionaryGeneration
+            let perfT0 = CFAbsoluteTimeGetCurrent()
             let result = Engine.shared.candidates(for: snapshot)
+            PerfLog.record(&PerfLog.compute, perfT0)
             DispatchQueue.main.async {
                 self.candidateStateLock.lock()
                 let still = self.candidateGeneration
@@ -3203,6 +3237,8 @@ final class KeyboardViewController: UIInputViewController {
     /// the list this commit just used. Always rebuilds the strip:
     /// the caller is committing or tapping, not mid-burst.
     private func flushCandidateRefresh() {
+        let perfT0 = CFAbsoluteTimeGetCurrent()
+        defer { PerfLog.record(&PerfLog.flush, perfT0) }
         candidateStateLock.lock()
         candidateGeneration &+= 1
         candidateStateLock.unlock()
