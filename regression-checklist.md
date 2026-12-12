@@ -67,4 +67,4 @@
 
 - 键盘扩展不得易退出（jetsam）：overlay 索引走二进制落盘（overlay-index.bin 约1MB、稳定FNV哈希），启动只读二进制+指纹校验（stat，不解码state JSON）；指纹不符/索引损坏自愈解码一次重建；swap 只 reload 一次；init 不在主线程同步解码，索引后台就绪后清缓存重算；SQLite cache_size 钉在默认值 -2000（2000KiB，非低于默认）；clearCaches 清 shortPrefixCache。已知限制：首次升级无索引时后台解码一次建索引、该次有解码内存峰，之后走二进制；init 后台就绪清全部 overlay 相关缓存（candidate/query/shortPrefix/fuzzy/fuzzyVariant/pairWord/pairFreq/assoc）并通知 controller 重算当前 buffer
 
-- 快打延迟刷条：手指按着或距上一字母 <80ms 时，本地结果只存不刷条；抬手后 80ms 或空格/点选 flush 刷。展开区不延迟。预览每键更新
+- 快打延迟刷条：手指按着或距上一字母/删除 <140ms（键间隔估算，非实测）时，本地、抬手、云、LLM、删除都不刷条，只存；停手后同一 140ms 定时器先合 LLM/云再刷一次。空格/点选 flush 强制刷。展开区不延迟。预览每键更新。点选旧词不在新列表则吞点击、不提交旧首选
