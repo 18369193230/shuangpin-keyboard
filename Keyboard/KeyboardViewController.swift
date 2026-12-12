@@ -3968,7 +3968,7 @@ final class KeyboardViewController: UIInputViewController {
         guard panel == .letters, chineseMode, buffer.isEmpty,
               !lastCommittedWord.isEmpty else { return }
         llmMarkedWords = []
-        assocSuggestions = Engine.shared.associations(after: lastCommittedWord)
+        assocSuggestions = Array(Engine.shared.associations(after: lastCommittedWord).prefix(8))
         refreshTopBar()
     }
 
