@@ -1493,15 +1493,24 @@ final class KeyboardViewController: UIInputViewController {
                 // Intrinsic-width measurement for up to 20 buttons on
                 // every keystroke is main-thread work in the touch
                 // path; candidate titles repeat, so cache by title.
-                let widthKey = (button.currentAttributedTitle?.string
-                    ?? button.currentTitle ?? "")
-                    + (button.titleLabel?.font == Self.stripFontSemibold
-                        ? "\u{2}b" : "\u{2}r")
+                // Measure the title text directly, not
+                // intrinsicContentSize: the latter runs the
+                // button's full layout on every new title, and
+                // strip refresh spikes measured 22ms p95.
+                // Width is text + 12pt insets each side.
+                let title = button.currentAttributedTitle?.string
+                    ?? button.currentTitle ?? ""
+                let semibold = button.titleLabel?.font
+                    == Self.stripFontSemibold
+                let widthKey = title + (semibold ? "\u{2}b" : "\u{2}r")
                 var width: CGFloat
                 if let cached = stripWidthCache[widthKey] {
                     width = cached
                 } else {
-                    width = ceil(button.intrinsicContentSize.width)
+                    let font = semibold ? Self.stripFontSemibold
+                        : Self.stripFont
+                    width = ceil((title as NSString).size(
+                        withAttributes: [.font: font]).width) + 24
                     if stripWidthCache.count > 600 {
                         stripWidthCache.removeAll()
                     }
