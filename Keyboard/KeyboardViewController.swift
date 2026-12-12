@@ -3205,33 +3205,24 @@ final class KeyboardViewController: UIInputViewController {
     /// Space and return need the candidates for the buffer as it
     /// is right now. Compute on this thread and invalidate any
     /// search already queued, so a late result cannot overwrite
-    /// the list this commit just used.
-    /// `refreshStrip` false is the delete path only: the list is
-    /// still computed, but a fast-delete burst stores it and
-    /// lets the shared timer rebuild the strip once. Default
-    /// true, and space/tap rely on that: they must show and
-    /// commit the list for the buffer as it is right now.
-    private func flushCandidateRefresh(refreshStrip: Bool = true) {
+    /// the list this commit just used. Always rebuilds the strip:
+    /// the caller is committing or tapping, not mid-burst.
+    private func flushCandidateRefresh() {
         candidateStateLock.lock()
         candidateGeneration &+= 1
         candidateStateLock.unlock()
         candidateRefreshScheduled = false
         dismissResetPopup()
-        let showStrip = refreshStrip || !shouldDeferStripRefresh
         // Already showing this buffer's result against the
         // current dictionary: recomputing on the main thread
         // (and waiting on the engine lock) is pure hitch, and
-        // delete/select paths flush constantly.
+        // select paths flush constantly.
         if candidatesBuffer == buffer,
            candidatesDictGeneration
                == Engine.shared.dictionaryGeneration {
             mergeCloudCandidates(refresh: false)
             updateComposingPreview()
-            if showStrip {
-                refreshTopBar()
-            } else {
-                scheduleDeferredStripRefresh()
-            }
+            refreshTopBar()
             return
         }
         candidates = Engine.shared.candidates(for: buffer)
@@ -3239,11 +3230,7 @@ final class KeyboardViewController: UIInputViewController {
         candidatesDictGeneration = Engine.shared.dictionaryGeneration
         mergeCloudCandidates(refresh: false)
         updateComposingPreview()
-        if showStrip {
-            refreshTopBar()
-        } else {
-            scheduleDeferredStripRefresh()
-        }
+        refreshTopBar()
     }
 
     /// Tap on the strip / unfiltered grid. If the list still
@@ -3891,14 +3878,13 @@ final class KeyboardViewController: UIInputViewController {
         if !buffer.isEmpty {
             let letter = buffer.removeLast()
             deleteRestoreStack.append(.bufferLetter(letter))
-            // Same window as letter keys. Flush still computes
-            // the list on this thread; only the strip rebuild
-            // waits. Rapid delete stays half-blocked by that
-            // synchronous compute.
+            // Same path as a letter key: buffer and preview
+            // update now, the search runs on the background
+            // queue, and a newer delete drops the in-flight
+            // one by generation. The synchronous flush was the
+            // half that still blocked rapid delete.
             lastKeyAt = Date()
-            flushCandidateRefresh(refreshStrip: false)
-            requestLLMSentence()
-            requestCloudCandidates()
+            scheduleCandidateRefresh()
             return String(letter)
         }
         if let selected = textDocumentProxy.selectedText, !selected.isEmpty {
