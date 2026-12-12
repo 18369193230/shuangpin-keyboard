@@ -3474,17 +3474,31 @@ final class KeyboardViewController: UIInputViewController {
                   self.buffer == snapshot,
                   self.candidatesBuffer == snapshot,
                   let scores else { return }
-            // Reorder only the scored slots among themselves;
-            // unscored candidates keep their positions.
+            // Reorder only within the same consumed length.
+            // The model score is a sum of per-token log probs,
+            // so a single character (fewer terms, all closer
+            // to zero) systematically beats a word covering
+            // more of the code: comparing across consumed
+            // lengths pushed words down and single characters
+            // up. The engine already decides how much of the
+            // code a pick should cover; the model only ranks
+            // candidates covering the same amount.
             var order = self.candidates.map(\.text)
             let scoredSlots = head.indices.filter {
                 scores[$0] != nil
             }
-            let ranked = scoredSlots.sorted {
-                (scores[$0] ?? 0) > (scores[$1] ?? 0)
-            }
-            for (slot, source) in zip(scoredSlots, ranked) {
-                order[slot] = head[source].text
+            for consumed in Set(scoredSlots.map {
+                head[$0].consumed
+            }) {
+                let slots = scoredSlots.filter {
+                    head[$0].consumed == consumed
+                }
+                let ranked = slots.sorted {
+                    (scores[$0] ?? 0) > (scores[$1] ?? 0)
+                }
+                for (slot, source) in zip(slots, ranked) {
+                    order[slot] = head[source].text
+                }
             }
             // Pin learned words into the top 3, keeping their
             // relative reranked order.
