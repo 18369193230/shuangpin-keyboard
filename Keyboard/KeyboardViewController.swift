@@ -250,6 +250,11 @@ final class KeyboardViewController: UIInputViewController {
     private var expandSingleOnly = false
     private var expandFilterConsumed = 0  // 0 = all
     private var expandSignature = ""
+    /// Set when a candidate pick leaves a remaining buffer:
+    /// the expanded grid then shows a new list for the rest,
+    /// which starts at the top instead of keeping the scroll
+    /// position of the previous list.
+    private var expandResetPending = false
     /// Filter state at the last grid rebuild, to tell a filter/tab
     /// switch (scroll back to top: a different list) apart from a
     /// buffer edit while expanded (keep the scroll position).
@@ -1027,6 +1032,8 @@ final class KeyboardViewController: UIInputViewController {
         let resetExpandScroll = expandSignature.isEmpty
             || expandFilterConsumed != expandLastFilterConsumed
             || expandSingleOnly != expandLastSingleOnly
+            || expandResetPending
+        expandResetPending = false
         let previousExpandOffsetY = expandScroll.contentOffset.y
         expandSignature = signature
         expandLastFilterConsumed = expandFilterConsumed
@@ -3779,6 +3786,7 @@ final class KeyboardViewController: UIInputViewController {
         composingPickText += candidate.text
         composingPickCount += 1
         buffer = String(buffer.dropFirst(candidate.consumed))
+        if !buffer.isEmpty { expandResetPending = true }
         refreshCandidates()
         if buffer.isEmpty {
             // The composition is finished. If it took several
