@@ -2335,15 +2335,19 @@ final class Engine {
                 add(row.0, buffer.count, row.1)
             }
         }
-        // Completions for an unfinished buffer. A single letter has
-        // not committed to a syllable yet, so only offer the single
-        // characters of its two-code syllables (a -> 啊/按/爱), never
-        // multi-character words that merely start with that letter
-        // (a -> 爱液 from aiye).
-        for row in boostedSegment(buffer, prefix(buffer, limit: 60,
-                                  singleCharacterOnly: buffer.count == 1))
-            .prefix(30) {
-            add(row.0, buffer.count, row.1)
+        // No long-word prefix completions: typing tc'ma must not
+        // offer 条码标签 -- there is no use case for guessing
+        // syllables the user has not typed, and they crowd out
+        // the real candidates and disturb segmentation. Only a
+        // single letter still completes, to the single characters
+        // of its two-code syllables (a -> 啊/按/爱), never
+        // multi-character words (a -> 爱液 from aiye).
+        if buffer.count == 1 {
+            for row in boostedSegment(buffer, prefix(buffer, limit: 60,
+                                      singleCharacterOnly: true))
+                .prefix(30) {
+                add(row.0, buffer.count, row.1)
+            }
         }
         // Mixed Chinese/English: offer the raw letters as a visible
         // candidate, so English is one tap away without switching
