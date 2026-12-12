@@ -1024,7 +1024,11 @@ final class SettingsPanelView: UIView {
             leavesStyleSegment.isHidden = !toggle.isOn
             self?.onLeavesChanged?(toggle.isOn)
         }, for: .valueChanged)
-        let leavesRow = UIStackView(arrangedSubviews: [leavesTitle, leavesSwitch])
+        let leavesSpacer = UIView()
+        leavesSpacer.setContentHuggingPriority(.defaultLow,
+                                                for: .horizontal)
+        let leavesRow = UIStackView(
+            arrangedSubviews: [leavesTitle, leavesSpacer, leavesSwitch])
         leavesRow.axis = .horizontal
         leavesRow.alignment = .center
 
