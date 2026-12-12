@@ -1886,4 +1886,21 @@ extension ClipboardPanelView: UIGestureRecognizerDelegate {
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
     ) -> Bool { false }
+
+    /// The card pan is for horizontal swipe-to-reveal only.
+    /// Without a direction gate it competed with the table's
+    /// own vertical scroll pan on every card and won often
+    /// enough to make up/down scrolling stutter and stick:
+    /// the changed handler ignored vertical movement, but
+    /// the gesture had already claimed the touch. Only begin
+    /// when the movement is clearly horizontal; vertical
+    /// drags belong to the table.
+    func gestureRecognizerShouldBegin(
+        _ gestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        guard let pan = gestureRecognizer as? UIPanGestureRecognizer
+        else { return true }
+        let v = pan.velocity(in: pan.view)
+        return abs(v.x) > abs(v.y)
+    }
 }
