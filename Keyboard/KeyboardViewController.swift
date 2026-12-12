@@ -1076,22 +1076,6 @@ final class KeyboardViewController: UIInputViewController {
                 baseCandidates.append(candidate)
             }
         }
-        // Prefix completions (条码标签 for tc'ma) must not crowd
-        // the front of the grid: candidates covering exactly
-        // the typed code first, partial picks next, longer
-        // completions last. Stable within each group.
-        if expandFilterConsumed == 0, !expandSingleOnly {
-            let exact = baseCandidates.filter {
-                $0.consumed == buffer.count
-            }
-            let partial = baseCandidates.filter {
-                $0.consumed < buffer.count
-            }
-            let completion = baseCandidates.filter {
-                $0.consumed > buffer.count
-            }
-            baseCandidates = exact + partial + completion
-        }
         let shown = expandSingleOnly
             ? Engine.shared.singleCharacters(for: buffer).enumerated()
                 .map { ($0.offset, $0.element) }
@@ -3422,13 +3406,18 @@ final class KeyboardViewController: UIInputViewController {
         // rebuild waits. Cloud words still never take index 0.
         var seen = Set(candidates.map(\.text))
         var changed = false
+        // Fixed position after the local head, not by score:
+        // cloud scores (3800-5077) and beam sentence scores
+        // (a few hundred after the boundary cost) are not on
+        // one scale, and score insertion let cold cloud words
+        // jump ahead of local sentences. Cloud fills coverage
+        // gaps; it does not compete for the front.
+        var insertAt = min(8, candidates.count)
         for cloud in cloudCandidates.sorted(
             by: { $0.score > $1.score }) {
             guard seen.insert(cloud.text).inserted else { continue }
-            let index = candidates.indices.dropFirst().first {
-                candidates[$0].score < cloud.score
-            } ?? candidates.count
-            candidates.insert(cloud, at: index)
+            candidates.insert(cloud, at: insertAt)
+            insertAt += 1
             changed = true
         }
         guard changed else { return }
@@ -3613,7 +3602,7 @@ final class KeyboardViewController: UIInputViewController {
         return config
     }
 
-    /// Insert a cached LLM sentence at index 0 without touching
+    /// Insert a cached LLM sentence at index 1 without touching
     /// the strip. Returns whether it inserted. The fast-type
     /// timer calls this, then merges cloud, then rebuilds once:
     /// refreshing alone would show the unmerged list.
@@ -3625,7 +3614,8 @@ final class KeyboardViewController: UIInputViewController {
         else { return false }
         candidates.insert(
             Candidate(text: cached, consumed: snapshot.count,
-                      score: Int.max / 2), at: 0)
+                      score: candidates.first?.score ?? 0),
+            at: min(1, candidates.count))
         return true
     }
 
@@ -3651,7 +3641,8 @@ final class KeyboardViewController: UIInputViewController {
             }
             candidates.insert(
                 Candidate(text: cached, consumed: snapshot.count,
-                          score: Int.max / 2), at: 0)
+                          score: candidates.first?.score ?? 0),
+                at: min(1, candidates.count))
             refreshTopBar()
             return
         }
@@ -3684,7 +3675,8 @@ final class KeyboardViewController: UIInputViewController {
                 }
                 self.candidates.insert(
                     Candidate(text: sentence, consumed: snapshot.count,
-                              score: Int.max / 2), at: 0)
+                              score: self.candidates.first?.score ?? 0),
+                    at: min(1, self.candidates.count))
                 self.refreshTopBar()
             }
         }
@@ -4012,7 +4004,7 @@ final class KeyboardViewController: UIInputViewController {
         let insertAt = assocSuggestions.prefix(
             while: { llmMarkedWords.contains($0) }).count
         assocSuggestions.insert(word, at: insertAt)
-        assocSuggestions = Array(assocSuggestions.prefix(16))
+        assocSuggestions = Array(assocSuggestions.prefix(8))
     }
 
     private func scheduleLLMPrediction() {

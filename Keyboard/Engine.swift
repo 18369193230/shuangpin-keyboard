@@ -2143,8 +2143,35 @@ final class Engine {
         return merged
     }
 
+    /// One-time migration of legacy word-only counts into
+    /// code-keyed counts, under each word's highest-scored
+    /// dictionary code. Word-only boost crossed readings
+    /// (的 learned under de also boosted di); after this,
+    /// userCounts stays empty and only codeCounts learns.
+    private var legacyCountsMigrated = false
+    private func migrateLegacyCountsIfNeeded() {
+        guard !legacyCountsMigrated, db != nil else { return }
+        legacyCountsMigrated = true
+        guard !userCounts.isEmpty else { return }
+        for (word, count) in userCounts {
+            let rows = query(
+                sql: "SELECT code, score FROM entries "
+                    + "WHERE word = ? ORDER BY score DESC LIMIT ?",
+                bind: word, limit: 1)
+            guard let code = rows.first?.0, code.count >= 2
+            else { continue }
+            let existing = codeCounts[code]?[word] ?? 0
+            codeCounts[code, default: [:]][word] =
+                max(existing, min(count, 8))
+        }
+        userCounts = [:]
+        candidateCache.removeAll()
+        schedulePersist()
+    }
+
     private func computeCandidates(for buffer: String) -> [Candidate] {
         guard !buffer.isEmpty else { return [] }
+        migrateLegacyCountsIfNeeded()
         var result: [Candidate] = []
         var seen = Set<String>()
         func add(_ text: String, _ consumed: Int, _ score: Int) {
@@ -3286,11 +3313,16 @@ final class Engine {
     }
 
     private func learnWordUnlocked(_ word: String) {
-        userCounts[word, default: 0] += 1
-        lastLearned[word] = Date().timeIntervalSince1970
-        let wordHash = word.hashValue
-        candidateCache.removeAll { $0.words.contains(wordHash) }
-        schedulePersist()
+        // Code-keyed only: resolve the word's dictionary code
+        // instead of feeding the legacy word-only counts,
+        // whose boost crossed readings.
+        let rows = query(
+            sql: "SELECT code, score FROM entries "
+                + "WHERE word = ? ORDER BY score DESC LIMIT ?",
+            bind: word, limit: 1)
+        if let code = rows.first?.0, code.count >= 2 {
+            learnCodeUnlocked(code: code, word: word)
+        }
     }
 
     /// Remember that this word was picked under this code.
