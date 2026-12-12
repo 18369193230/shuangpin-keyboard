@@ -3186,17 +3186,11 @@ final class KeyboardViewController: UIInputViewController {
                 self.candidatesDictGeneration = dictGeneration
                 self.mergeCloudCandidates(refresh: false)
                 self.updateComposingPreview()
-                // Store always; rebuild the strip only when the
-                // user has paused. Space and tap flush see
-                // candidatesBuffer == buffer and commit this
-                // list, so a deferred strip cannot submit a
-                // stale first candidate. Expanded grid is not
-                // deferred: it must track the buffer.
-                if self.shouldDeferStripRefresh {
-                    self.scheduleDeferredStripRefresh()
-                } else {
-                    self.refreshTopBar()
-                }
+                // Local candidates rebuild the strip on every
+                // landing: deferring them left the strip stale
+                // for the whole burst, which is unusable. Only
+                // cloud/LLM extras defer to the timer.
+                self.refreshTopBar()
                 self.requestLLMSentence()
             }
         }
