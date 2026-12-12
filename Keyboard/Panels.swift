@@ -1028,6 +1028,9 @@ final class SettingsPanelView: UIView {
         modelProgress.progressTintColor =
             UIColor.systemGreen.withAlphaComponent(0.35)
         modelProgress.trackTintColor = .clear
+        // The bar covers the whole button; without this it
+        // swallows every tap and retry looks dead.
+        modelProgress.isUserInteractionEnabled = false
         modelProgress.translatesAutoresizingMaskIntoConstraints = false
         modelButton.addSubview(modelProgress)
         NSLayoutConstraint.activate([
