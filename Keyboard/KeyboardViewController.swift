@@ -313,6 +313,8 @@ final class KeyboardViewController: UIInputViewController {
     private let expandSidebar = UIScrollView()
     private let contentView = UIView()
     private let leavesView = FallingLeavesView()
+    private let wallpaperView = UIImageView()
+    private var wallpaperNeedsReload = false
     private let flashLabel = UILabel()
 
     private weak var shiftButton: KeyButton?
@@ -350,14 +352,24 @@ final class KeyboardViewController: UIInputViewController {
             : UIColor(white: 0.94, alpha: 0.45) }
     }
     private var keyColor: UIColor {
-        UIColor { $0.userInterfaceStyle == .dark
-            ? UIColor(white: 1, alpha: 0.10)
-            : UIColor(white: 1, alpha: 0.96) }
+        // With a background image keys go fully transparent
+        // (1% alpha keeps touches in the extension).
+        let wallpaper = WallpaperStore.hasWallpaper
+        return UIColor { $0.userInterfaceStyle == .dark
+            ? UIColor(white: 1, alpha: wallpaper ? 0.01 : 0.10)
+            : UIColor(white: 1, alpha: wallpaper ? 0.01 : 0.96) }
     }
     private var functionKeyColor: UIColor {
-        UIColor { $0.userInterfaceStyle == .dark
-            ? UIColor(white: 1, alpha: 0.09)
-            : UIColor(white: 0.72, alpha: 0.85) }
+        let wallpaper = WallpaperStore.hasWallpaper
+        return UIColor { $0.userInterfaceStyle == .dark
+            ? UIColor(white: 1, alpha: wallpaper ? 0.01 : 0.09)
+            : UIColor(white: 0.72, alpha: wallpaper ? 0.01 : 0.85) }
+    }
+
+    private func applyWallpaper() {
+        wallpaperView.image = WallpaperStore.image()
+        wallpaperView.alpha = CGFloat(WallpaperStore.opacity)
+        wallpaperView.isHidden = wallpaperView.image == nil
     }
 
     // MARK: - Lifecycle
@@ -379,6 +391,18 @@ final class KeyboardViewController: UIInputViewController {
         cap.priority = .required
         cap.isActive = true
         maxHeightConstraint = cap
+        wallpaperView.contentMode = .scaleAspectFill
+        wallpaperView.clipsToBounds = true
+        wallpaperView.isUserInteractionEnabled = false
+        wallpaperView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(wallpaperView)
+        NSLayoutConstraint.activate([
+            wallpaperView.topAnchor.constraint(equalTo: view.topAnchor),
+            wallpaperView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            wallpaperView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            wallpaperView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
+        applyWallpaper()
         leavesView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(leavesView)
         NSLayoutConstraint.activate([
@@ -419,6 +443,8 @@ final class KeyboardViewController: UIInputViewController {
         // A touch lost across hide/panel switch must not leave the
         // touch-down count stuck > 0.
         pendingTouchDownCount = 0
+        applyWallpaper()
+        wallpaperNeedsReload = false
         applyLeavesSetting()
         hapticGenerator.prepare()
         // History is decoded off the main thread; captures made before
@@ -448,6 +474,18 @@ final class KeyboardViewController: UIInputViewController {
         llmCache.removeAll()
         Engine.shared.clearCaches()
         VimeMLReranker.shared.release()
+        wallpaperView.image = nil
+        WallpaperStore.releaseCachedImage()
+        wallpaperNeedsReload = true
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        if wallpaperNeedsReload, view.window != nil,
+           WallpaperStore.hasWallpaper {
+            applyWallpaper()
+            wallpaperNeedsReload = false
+        }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -624,7 +662,7 @@ final class KeyboardViewController: UIInputViewController {
         // the 20pt candidate text (which starts ~11pt below the top).
         // Never takes touches; hidden when nothing is composing.
         previewLabel.font = .systemFont(ofSize: 13, weight: .medium)
-        previewLabel.textColor = .systemGreen
+        previewLabel.textColor = KeyboardColors.pinyin
         previewLabel.lineBreakMode = .byTruncatingHead
         previewLabel.isUserInteractionEnabled = false
         previewLabel.isHidden = true
@@ -1012,23 +1050,18 @@ final class KeyboardViewController: UIInputViewController {
         expandLastSingleOnly = expandSingleOnly
         view.bringSubviewToFront(expandOverlay)
         // Header like WeChat: code on the left (ni'hk), 词频/单字 tabs.
-        var pairs: [String] = []
-        var rest = buffer
-        while rest.count >= 2 {
-            pairs.append(String(rest.prefix(2)))
-            rest = String(rest.dropFirst(2))
-        }
-        if !rest.isEmpty { pairs.append(rest) }
+        let pairs = Engine.displaySegmentation(buffer)
         expandCodeLabel.text = pairs.joined(separator: "'")
         expandStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         // Left sidebar: 全部 + one entry per syllable; tapping a syllable
         // filters to candidates covering up to that syllable.
         expandSidebar.subviews.forEach { $0.removeFromSuperview() }
-        let syllables = pairs.map { PinyinDisplay.fullPinyin(for: $0) }
+        let syllables = pairs
         let sidebarItems = ["全部"] + syllables
         let sidebarItemHeight: CGFloat = 42
         for (itemIndex, title) in sidebarItems.enumerated() {
-            let consumed = itemIndex * 2
+            let consumed = pairs.prefix(itemIndex)
+                .reduce(0) { $0 + $1.count }
             let button = UIButton(type: .system)
             button.setTitle(title, for: .normal)
             button.titleLabel?.font = .systemFont(ofSize: 16)
@@ -1139,7 +1172,7 @@ final class KeyboardViewController: UIInputViewController {
             button.titleLabel?.adjustsFontSizeToFitWidth =
                 textWidth > gridWidth - 28
             if offset == 0, !expandSingleOnly {
-                button.setTitleColor(UIColor.systemGreen, for: .normal)
+                button.setTitleColor(KeyboardColors.pinyin, for: .normal)
             }
             // Same touch contract as the strip: tap a cell,
             // select exactly that cell's candidate. No
@@ -1358,7 +1391,7 @@ final class KeyboardViewController: UIInputViewController {
                         text.append(NSAttributedString(
                             string: "✦",
                             attributes: [.font: UIFont.systemFont(ofSize: 10),
-                                         .foregroundColor: UIColor.systemGreen,
+                                         .foregroundColor: KeyboardColors.pinyin,
                                          .baselineOffset: 8]))
                         button.setAttributedTitle(text, for: .normal)
                     }
@@ -1589,7 +1622,7 @@ final class KeyboardViewController: UIInputViewController {
         if button.titleLabel?.font != font {
             button.titleLabel?.font = font
         }
-        let color: UIColor = green ? .systemGreen : .label
+        let color: UIColor = green ? KeyboardColors.pinyin : KeyboardColors.candidate
         if button.titleColor(for: .normal) != color {
             button.setTitleColor(color, for: .normal)
         }
@@ -1747,19 +1780,9 @@ final class KeyboardViewController: UIInputViewController {
         return stack
     }
 
-    /// Natural-code final （韵母） shown under each main letter as a hint.
-    private static let finalHints: [String: String] = [
-        "Q": "iu", "W": "ia/ua", "E": "ei", "R": "uan", "T": "üe",
-        "Y": "ing/uai", "U": "sh", "I": "ch", "O": "uo", "P": "un",
-        "A": "a", "S": "ong", "D": "uang", "F": "en", "G": "eng",
-        "H": "ang", "J": "an", "K": "ao", "L": "ai",
-        "Z": "ei", "X": "ie", "C": "iao", "V": "ui", "B": "ou",
-        "N": "in", "M": "ian"
-    ]
-
     private func letterKey(_ letter: String, alternate: String?) -> KeyButton {
         let key = KeyButton(title: letter, alternate: alternate,
-                            hint: Self.finalHints[letter])
+                            hint: nil)
         key.keyBackground = keyColor
         key.setTitleColor(.label)
         key.onTap = { [weak self] in
@@ -2448,9 +2471,9 @@ final class KeyboardViewController: UIInputViewController {
         }
         attachCursorDrag(to: comma)
 
-        let space = makeSpaceKey(title: chineseMode ? "双拼" : "English")
+        let space = makeSpaceKey(title: chineseMode ? "全拼" : "English")
 
-        let toggle = functionKey(chineseMode ? "双" : "英", fontSize: 16) { [weak self] in
+        let toggle = functionKey(chineseMode ? "全" : "英", fontSize: 16) { [weak self] in
             guard let self else { return }
             self.commitBuffer()
             self.chineseMode.toggle()
@@ -2878,6 +2901,15 @@ final class KeyboardViewController: UIInputViewController {
             self?.heightConstraint?.constant = clamped
             self?.maxHeightConstraint?.constant = clamped
         }
+        panelView.onWallpaperChanged = { [weak self] in
+            // No panel rebuild here: the opacity slider fires
+            // continuously. Key faces pick up transparency on
+            // the next panel switch.
+            self?.applyWallpaper()
+        }
+        panelView.onColorsChanged = { [weak self] in
+            self?.refreshTopBar()
+        }
         panelView.onLeavesChanged = { [weak self] _ in
             self?.applyLeavesSetting()
         }
@@ -3303,9 +3335,12 @@ final class KeyboardViewController: UIInputViewController {
     // MARK: - Cloud candidates
 
     private var cloudCandidatesEnabled: Bool {
-        // Default on: only an explicit off in settings disables.
-        UserDefaults.standard.object(forKey: "cloud_candidates")
-            as? Bool ?? true
+        // Default off: no full-pinyin cloud endpoint yet (the
+        // double-pinyin endpoint must not be queried with
+        // full-pinyin buffers). Enabling is a no-op until the
+        // endpoint exists; see requestCloudCandidates.
+        UserDefaults.standard.object(forKey: "cloud_candidates_fp")
+            as? Bool ?? false
     }
 
     /// Debounced cloud lookup for the current buffer. Local
@@ -3342,7 +3377,7 @@ final class KeyboardViewController: UIInputViewController {
             // the response lands.
             guard !Task.isCancelled, let self else { return }
             var components = URLComponents(
-                string: "https://jtcdm.xyz/shuangpin/cloud")!
+                string: "https://jtcdm.xyz/fullpinyin/cloud")!
             components.queryItems = [
                 URLQueryItem(name: "q", value: snapshot),
                 URLQueryItem(name: "limit", value: "20")
@@ -3434,9 +3469,11 @@ final class KeyboardViewController: UIInputViewController {
     // MARK: - Local model rerank
 
     private var localRerankEnabled: Bool {
-        // Default on: only an explicit off in settings disables.
-        UserDefaults.standard.object(forKey: "local_rerank")
-            as? Bool ?? true
+        // Default off on the 13 Pro Max target: the model's
+        // 40-67MB peak is tight in a keyboard extension there.
+        // Users can enable it in settings.
+        UserDefaults.standard.object(forKey: "local_rerank_fp")
+            as? Bool ?? false
     }
 
     /// Rerank the head of the candidate list with the on-device
@@ -4139,9 +4176,9 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func updateToggleTitles() {
-        toggleButton?.setTitle(chineseMode ? "双" : "英")
+        toggleButton?.setTitle(chineseMode ? "全" : "英")
         if panel == .letters || panel == .numbers {
-            spaceButton?.setTitle(chineseMode ? "双拼" : "English")
+            spaceButton?.setTitle(chineseMode ? "全拼" : "English")
         }
     }
 

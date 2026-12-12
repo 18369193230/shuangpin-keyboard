@@ -96,11 +96,15 @@ final class KeyButton: UIControl {
         isExclusiveTouch = false
         isMultipleTouchEnabled = true
         layer.cornerRadius = 11
-        layer.borderWidth = 0.5
+        // With a wallpaper the key face is fully transparent:
+        // no border, no shadow over the image.
+        let wallpaper = WallpaperStore.hasWallpaper
+        layer.borderWidth = wallpaper ? 0 : 0.5
         layer.borderColor = UIColor(white: 1, alpha: 0.22).cgColor
         layer.shadowColor = UIColor.black.cgColor
         layer.shadowOffset = CGSize(width: 0, height: 1.5)
-        layer.shadowOpacity = glassView == nil ? 0.28 : 0.12
+        layer.shadowOpacity = wallpaper ? 0
+            : (glassView == nil ? 0.28 : 0.12)
         layer.shadowRadius = 0.5
         backgroundColor = keyBackground
         if let glassView { addSubview(glassView) }
@@ -108,13 +112,14 @@ final class KeyButton: UIControl {
         mainLabel.text = title
         mainLabel.font = bold ? .systemFont(ofSize: fontSize, weight: .medium)
                               : .systemFont(ofSize: fontSize)
+        mainLabel.textColor = KeyboardColors.letter
         mainLabel.textAlignment = .center
         mainLabel.isUserInteractionEnabled = false
         addSubview(mainLabel)
 
         altLabel.text = alternate
         altLabel.font = .systemFont(ofSize: 11)
-        altLabel.textColor = .secondaryLabel
+        altLabel.textColor = KeyboardColors.letter
         altLabel.textAlignment = .center
         altLabel.isUserInteractionEnabled = false
         if alternate != nil { addSubview(altLabel) }
@@ -550,11 +555,15 @@ final class DeleteKey: UIControl {
         super.init(frame: .zero)
         isExclusiveTouch = false
         layer.cornerRadius = 11
-        layer.borderWidth = 0.5
+        // With a wallpaper the key face is fully transparent:
+        // no border, no shadow over the image.
+        let wallpaper = WallpaperStore.hasWallpaper
+        layer.borderWidth = wallpaper ? 0 : 0.5
         layer.borderColor = UIColor(white: 1, alpha: 0.22).cgColor
         layer.shadowColor = UIColor.black.cgColor
         layer.shadowOffset = CGSize(width: 0, height: 1.5)
-        layer.shadowOpacity = glassView == nil ? 0.28 : 0.12
+        layer.shadowOpacity = wallpaper ? 0
+            : (glassView == nil ? 0.28 : 0.12)
         layer.shadowRadius = 0.5
         backgroundColor = keyBackground
         isMultipleTouchEnabled = true

@@ -858,6 +858,8 @@ final class SettingsPanelView: UIView {
     var onHeightChanged: ((Double) -> Void)?
     var onLeavesChanged: ((Bool) -> Void)?
     var onLeavesStyleChanged: ((FallingLeavesStyle) -> Void)?
+    var onWallpaperChanged: (() -> Void)?
+    var onColorsChanged: (() -> Void)?
     var onCloudCandidatesChanged: ((Bool) -> Void)?
     var onLocalRerankChanged: ((Bool) -> Void)?
 
@@ -964,13 +966,13 @@ final class SettingsPanelView: UIView {
         cloudTitle.text = "云端候选"
         cloudTitle.font = .systemFont(ofSize: 16, weight: .medium)
         let cloudSwitch = UISwitch()
-        // Default on: only an explicit off disables.
+        // Default off: no full-pinyin cloud endpoint yet.
         cloudSwitch.isOn = UserDefaults.standard
-            .object(forKey: "cloud_candidates") as? Bool ?? true
+            .object(forKey: "cloud_candidates_fp") as? Bool ?? false
         cloudSwitch.addAction(UIAction { [weak self] action in
             guard let toggle = action.sender as? UISwitch else { return }
             UserDefaults.standard.set(toggle.isOn,
-                                      forKey: "cloud_candidates")
+                                      forKey: "cloud_candidates_fp")
             self?.onCloudCandidatesChanged?(toggle.isOn)
         }, for: .valueChanged)
         let cloudSpacer = UIView()
@@ -981,7 +983,7 @@ final class SettingsPanelView: UIView {
         cloudRow.axis = .horizontal
         cloudRow.alignment = .center
         let cloudHint = UILabel()
-        cloudHint.text = "本地词库没有的词从服务器补，只发送当前拼音码"
+        cloudHint.text = "全拼云端候选服务尚未上线，开启暂不生效"
         cloudHint.font = .systemFont(ofSize: 12)
         cloudHint.textColor = .secondaryLabel
         cloudHint.numberOfLines = 0
@@ -990,13 +992,13 @@ final class SettingsPanelView: UIView {
         rerankTitle.text = "本地模型重排"
         rerankTitle.font = .systemFont(ofSize: 16, weight: .medium)
         let rerankSwitch = UISwitch()
-        // Default on: only an explicit off disables.
+        // Default off on the 13 Pro Max target (model memory).
         rerankSwitch.isOn = UserDefaults.standard
-            .object(forKey: "local_rerank") as? Bool ?? true
+            .object(forKey: "local_rerank_fp") as? Bool ?? false
         rerankSwitch.addAction(UIAction { [weak self] action in
             guard let toggle = action.sender as? UISwitch else { return }
             UserDefaults.standard.set(toggle.isOn,
-                                      forKey: "local_rerank")
+                                      forKey: "local_rerank_fp")
             self?.onLocalRerankChanged?(toggle.isOn)
         }, for: .valueChanged)
         let rerankSpacer = UIView()
@@ -1158,6 +1160,163 @@ final class SettingsPanelView: UIView {
         leavesRow.axis = .horizontal
         leavesRow.alignment = .center
 
+
+        // Background image via clipboard (App Group unavailable):
+        // pick in host app, import here. Ported from the old
+        // full-pinyin branch.
+        let wallpaperTitle = UILabel()
+        wallpaperTitle.text = "背景图"
+        wallpaperTitle.font = .systemFont(ofSize: 16, weight: .medium)
+        let wallpaperStatus = UILabel()
+        wallpaperStatus.text = WallpaperStore.hasWallpaper ? "已设置" : "未设置"
+        wallpaperStatus.font = .systemFont(ofSize: 14)
+        wallpaperStatus.textColor = .secondaryLabel
+        wallpaperStatus.textAlignment = .right
+        let wallpaperRow = UIStackView(
+            arrangedSubviews: [wallpaperTitle, wallpaperStatus])
+        wallpaperRow.axis = .horizontal
+        let wallpaperImport = UIButton(type: .system)
+        wallpaperImport.setTitle("从剪贴板导入背景图", for: .normal)
+        wallpaperImport.titleLabel?.font = .systemFont(ofSize: 14)
+        wallpaperImport.contentHorizontalAlignment = .left
+        wallpaperImport.addAction(UIAction { [weak self] _ in
+            guard let self, self.hasFullAccess else {
+                wallpaperStatus.text = "请先开启允许完全访问"
+                return
+            }
+            switch WallpaperStore.importFromPasteboard() {
+            case .success:
+                wallpaperStatus.text = "已设置"
+                self.onWallpaperChanged?()
+            case .noImage:
+                wallpaperStatus.text = "剪贴板里没有图片"
+            case .failed:
+                wallpaperStatus.text = "图片导入失败，换一张试试"
+            }
+        }, for: .touchUpInside)
+        let wallpaperRemove = UIButton(type: .system)
+        wallpaperRemove.setTitle("移除背景图", for: .normal)
+        wallpaperRemove.titleLabel?.font = .systemFont(ofSize: 14)
+        wallpaperRemove.contentHorizontalAlignment = .left
+        wallpaperRemove.addAction(UIAction { [weak self] _ in
+            WallpaperStore.remove()
+            wallpaperStatus.text = "未设置"
+            self?.onWallpaperChanged?()
+        }, for: .touchUpInside)
+        let wallpaperOpacityTitle = UILabel()
+        wallpaperOpacityTitle.text = "背景图浓度"
+        wallpaperOpacityTitle.font = .systemFont(ofSize: 14)
+        wallpaperOpacityTitle.textColor = .secondaryLabel
+        let wallpaperOpacity = UISlider()
+        wallpaperOpacity.minimumValue = 0.1
+        wallpaperOpacity.maximumValue = 1
+        wallpaperOpacity.value = Float(WallpaperStore.opacity)
+        wallpaperOpacity.addAction(UIAction { [weak self] action in
+            guard let slider = action.sender as? UISlider else { return }
+            WallpaperStore.opacity = Double(slider.value)
+            self?.onWallpaperChanged?()
+        }, for: .valueChanged)
+
+        // Three color rows sharing one lazily built color wheel.
+        let colorTitle = UILabel()
+        colorTitle.text = "颜色"
+        colorTitle.font = .systemFont(ofSize: 15, weight: .semibold)
+        let colorReset = UIButton(type: .system)
+        var wheel: ColorWheelView?
+        var colorTarget: ((UIColor) -> Void)?
+        var wheelHost: UIStackView?
+        func toggleWheel() {
+            if let wheel {
+                wheel.isHidden.toggle()
+                return
+            }
+            let created = ColorWheelView()
+            created.translatesAutoresizingMaskIntoConstraints = false
+            created.heightAnchor.constraint(
+                equalToConstant: 190).isActive = true
+            created.onPick = { [weak self] color in
+                colorTarget?(color)
+                self?.onColorsChanged?()
+            }
+            wheel = created
+            wheelHost?.addArrangedSubview(created)
+        }
+        func colorRow(
+            _ title: String, current: @escaping () -> UIColor,
+            apply: @escaping (UIColor) -> Void
+        ) -> UIStackView {
+            let label = UILabel()
+            label.text = title
+            label.font = .systemFont(ofSize: 14)
+            let spacer = UIView()
+            spacer.setContentHuggingPriority(.defaultLow,
+                                             for: .horizontal)
+            let swatch = UIButton(type: .custom)
+            swatch.backgroundColor = current()
+            swatch.layer.cornerRadius = 12
+            swatch.layer.borderWidth = 0.5
+            swatch.layer.borderColor = UIColor.separator.cgColor
+            swatch.widthAnchor.constraint(
+                equalToConstant: 44).isActive = true
+            swatch.heightAnchor.constraint(
+                equalToConstant: 24).isActive = true
+            swatch.addAction(UIAction { _ in
+                colorTarget = { color in
+                    apply(color)
+                    swatch.backgroundColor = color
+                }
+                toggleWheel()
+            }, for: .touchUpInside)
+            let row = UIStackView(arrangedSubviews: [label, spacer, swatch])
+            row.axis = .horizontal
+            row.alignment = .center
+            row.spacing = 10
+            return row
+        }
+        let letterColorRow = colorRow(
+            "字母/符号颜色", current: { KeyboardColors.letter },
+            apply: { KeyboardColors.letter = $0 })
+        let pinyinColorRow = colorRow(
+            "拼音/首选候选颜色", current: { KeyboardColors.pinyin },
+            apply: { KeyboardColors.pinyin = $0 })
+        let candidateColorRow = colorRow(
+            "候选字颜色", current: { KeyboardColors.candidate },
+            apply: { KeyboardColors.candidate = $0 })
+        colorReset.setTitle("恢复默认颜色", for: .normal)
+        colorReset.titleLabel?.font = .systemFont(ofSize: 14)
+        colorReset.contentHorizontalAlignment = .left
+        colorReset.addAction(UIAction { [weak self] _ in
+            KeyboardColors.reset()
+            self?.onColorsChanged?()
+        }, for: .touchUpInside)
+        let wheelSlot = UIStackView()
+        wheelSlot.axis = .vertical
+        wheelHost = wheelSlot
+
+        // Fuzzy pinyin switch, default off.
+        let fuzzyTitle = UILabel()
+        fuzzyTitle.text = "模糊音"
+        fuzzyTitle.font = .systemFont(ofSize: 16, weight: .medium)
+        let fuzzySwitch = UISwitch()
+        fuzzySwitch.isOn = UserDefaults.standard
+            .bool(forKey: "fuzzy_pinyin")
+        fuzzySwitch.addAction(UIAction { action in
+            guard let toggle = action.sender as? UISwitch else { return }
+            UserDefaults.standard.set(toggle.isOn,
+                                      forKey: "fuzzy_pinyin")
+        }, for: .valueChanged)
+        let fuzzySpacer = UIView()
+        fuzzySpacer.setContentHuggingPriority(.defaultLow,
+                                              for: .horizontal)
+        let fuzzyRow = UIStackView(
+            arrangedSubviews: [fuzzyTitle, fuzzySpacer, fuzzySwitch])
+        fuzzyRow.axis = .horizontal
+        fuzzyRow.alignment = .center
+        let fuzzyHint = UILabel()
+        fuzzyHint.text = "平翘舌、前后鼻音、n/l 不分"
+        fuzzyHint.font = .systemFont(ofSize: 12)
+        fuzzyHint.textColor = .secondaryLabel
+
         // Grouped layout: small spacing inside a group, large
         // spacing between groups. Order and callbacks unchanged.
         func group(_ name: String, _ views: [UIView]) -> UIStackView {
@@ -1182,7 +1341,13 @@ final class SettingsPanelView: UIView {
         let stack = UIStackView(arrangedSubviews: [
             group("外观与手感", [heightTitle, heightSlider,
                                 titleRow, slider,
-                                leavesRow, leavesStyleSegment]),
+                                leavesRow, leavesStyleSegment,
+                                wallpaperRow, wallpaperImport,
+                                wallpaperRemove, wallpaperOpacityTitle,
+                                wallpaperOpacity, colorTitle,
+                                letterColorRow, pinyinColorRow,
+                                candidateColorRow, colorReset, wheelSlot,
+                                fuzzyRow, fuzzyHint]),
             group("词库", [dictionaryRow, dictionaryStack]),
             group("大模型", [llmRow, importButton,
                              cloudRow, cloudHint,
@@ -1902,5 +2067,138 @@ extension ClipboardPanelView: UIGestureRecognizerDelegate {
         else { return true }
         let v = pan.velocity(in: pan.view)
         return abs(v.x) > abs(v.y)
+    }
+}
+
+// MARK: - Color wheel
+
+/// Hue/saturation disc with a brightness slider; drag on the disc
+/// to pick, continuous like a real color wheel.
+final class ColorWheelView: UIView {
+    var onPick: ((UIColor) -> Void)?
+    private let wheelView = UIImageView()
+    private let marker = UIView()
+    private let brightness = UISlider()
+    private var hue: CGFloat = 0.35
+    private var saturation: CGFloat = 0.8
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        wheelView.image = Self.sharedWheelImage
+        wheelView.contentMode = .scaleAspectFit
+        wheelView.isUserInteractionEnabled = true
+        wheelView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(wheelView)
+        marker.layer.borderWidth = 2
+        marker.layer.borderColor = UIColor.white.cgColor
+        marker.layer.cornerRadius = 9
+        marker.isUserInteractionEnabled = false
+        addSubview(marker)
+        brightness.minimumValue = 0.15
+        brightness.maximumValue = 1
+        brightness.value = 1
+        brightness.translatesAutoresizingMaskIntoConstraints = false
+        brightness.addAction(UIAction { [weak self] _ in
+            self?.emit()
+        }, for: .valueChanged)
+        addSubview(brightness)
+        NSLayoutConstraint.activate([
+            wheelView.topAnchor.constraint(equalTo: topAnchor),
+            wheelView.centerXAnchor.constraint(equalTo: centerXAnchor),
+            wheelView.widthAnchor.constraint(equalToConstant: 150),
+            wheelView.heightAnchor.constraint(equalToConstant: 150),
+            brightness.topAnchor.constraint(
+                equalTo: wheelView.bottomAnchor, constant: 6),
+            brightness.leadingAnchor.constraint(equalTo: leadingAnchor),
+            brightness.trailingAnchor.constraint(
+                equalTo: trailingAnchor),
+        ])
+        let pan = UIPanGestureRecognizer(
+            target: self, action: #selector(handlePan(_:)))
+        wheelView.addGestureRecognizer(pan)
+        let tap = UITapGestureRecognizer(
+            target: self, action: #selector(handlePan(_:)))
+        wheelView.addGestureRecognizer(tap)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @objc private func handlePan(_ gesture: UIGestureRecognizer) {
+        let point = gesture.location(in: wheelView)
+        let center = CGPoint(x: wheelView.bounds.midX,
+                             y: wheelView.bounds.midY)
+        let dx = point.x - center.x
+        let dy = point.y - center.y
+        let radius = min(wheelView.bounds.width,
+                         wheelView.bounds.height) / 2
+        saturation = min(hypot(dx, dy) / radius, 1)
+        var angle = atan2(dy, dx) / (2 * .pi)
+        if angle < 0 { angle += 1 }
+        hue = angle
+        marker.frame = CGRect(
+            x: wheelView.frame.minX + point.x - 9,
+            y: wheelView.frame.minY + point.y - 9,
+            width: 18, height: 18)
+        emit()
+    }
+
+    private func emit() {
+        onPick?(UIColor(hue: hue, saturation: saturation,
+                        brightness: CGFloat(brightness.value),
+                        alpha: 1))
+    }
+
+    /// Generated once per process, straight into a pixel buffer.
+    /// The old version filled ~25k one-point rects through
+    /// UIRectFill on every settings open, which is what made the
+    /// panel lag on older phones.
+    private static let sharedWheelImage = makeWheelImage(size: 360)
+
+    private static func makeWheelImage(size: Int) -> UIImage {
+        var pixels = [UInt8](repeating: 0, count: size * size * 4)
+        let center = Double(size) / 2
+        for y in 0..<size {
+            for x in 0..<size {
+                let dx = Double(x) - center
+                let dy = Double(y) - center
+                let saturation = hypot(dx, dy) / center
+                guard saturation <= 1 else { continue }
+                var hue = atan2(dy, dx) / (2 * .pi)
+                if hue < 0 { hue += 1 }
+                let chroma = saturation
+                let second = chroma * (1 - abs(
+                    (hue * 6).truncatingRemainder(dividingBy: 2) - 1))
+                let match = 1 - chroma
+                let (r, g, b): (Double, Double, Double)
+                switch Int(hue * 6) % 6 {
+                case 0: (r, g, b) = (chroma, second, 0)
+                case 1: (r, g, b) = (second, chroma, 0)
+                case 2: (r, g, b) = (0, chroma, second)
+                case 3: (r, g, b) = (0, second, chroma)
+                case 4: (r, g, b) = (second, 0, chroma)
+                default: (r, g, b) = (chroma, 0, second)
+                }
+                let offset = (y * size + x) * 4
+                pixels[offset] = UInt8((r + match) * 255)
+                pixels[offset + 1] = UInt8((g + match) * 255)
+                pixels[offset + 2] = UInt8((b + match) * 255)
+                pixels[offset + 3] = 255
+            }
+        }
+        guard let provider = CGDataProvider(
+                data: Data(pixels) as CFData),
+              let cgImage = CGImage(
+                width: size, height: size,
+                bitsPerComponent: 8, bitsPerPixel: 32,
+                bytesPerRow: size * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue:
+                    CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider, decode: nil,
+                shouldInterpolate: true, intent: .defaultIntent)
+        else { return UIImage() }
+        return UIImage(cgImage: cgImage, scale: 2, orientation: .up)
     }
 }

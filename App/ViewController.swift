@@ -1,5 +1,7 @@
 import SwiftUI
 import UIKit
+import PhotosUI
+import UniformTypeIdentifiers
 
 final class ViewController: UIViewController {
     override func viewDidLoad() {
@@ -32,6 +34,8 @@ private struct HomeView: View {
     @State private var testText = ""
     @State private var promptAlert: String?
     @State private var promptCopyStatus = ""
+    @State private var wallpaperItem: PhotosPickerItem?
+    @State private var wallpaperStatus = ""
 
     private var pageBackground: Color {
         colorScheme == .dark
@@ -85,6 +89,13 @@ private struct HomeView: View {
                                      ? "已自定义" : "默认")
                         }
                         NavigationLink {
+                            wallpaperPage
+                        } label: {
+                            card(icon: "photo",
+                                 title: "键盘背景图",
+                                 subtitle: "选图复制到键盘")
+                        }
+                        NavigationLink {
                             aboutPage
                         } label: {
                             card(icon: "info.circle",
@@ -115,6 +126,49 @@ private struct HomeView: View {
                 }
             }
             .onDisappear { save() }
+        }
+    }
+
+    private var wallpaperPage: some View {
+        Form {
+            Section {
+                PhotosPicker(selection: $wallpaperItem,
+                             matching: .images) {
+                    Text("选择背景图")
+                }
+                if !wallpaperStatus.isEmpty {
+                    Text(wallpaperStatus)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("键盘背景图")
+            } footer: {
+                Text("选好图片会复制到剪贴板，然后打开键盘点齿轮，在「背景图」里点「从剪贴板导入背景图」。浓度也在那里调。")
+            }
+        }
+        .navigationTitle("键盘背景图")
+        .onChange(of: wallpaperItem) { item in
+            guard let item else { return }
+            wallpaperStatus = "正在处理图片…"
+            Task {
+                // Downsample before the clipboard: handing the
+                // keyboard a full-resolution photo makes the
+                // extension decode it whole and get killed for
+                // memory (seen on iPhone 13 Pro Max).
+                if let data = try? await item.loadTransferable(
+                    type: Data.self),
+                   let jpeg = WallpaperImage
+                    .normalizedJPEGData(from: data) {
+                    UIPasteboard.general.setData(
+                        jpeg,
+                        forPasteboardType: UTType.jpeg.identifier)
+                    wallpaperStatus =
+                        "图片已复制，去键盘齿轮里点「从剪贴板导入背景图」"
+                } else {
+                    wallpaperStatus = "读取图片失败，换一张试试"
+                }
+            }
         }
     }
 
@@ -367,7 +421,7 @@ private struct HomeView: View {
     private var aboutPage: some View {
         Form {
             Section("功能") {
-                feature("自然码双拼连打选词，拼音在输入框以全拼展示", "textformat")
+                feature("全拼连打选词，空格上屏；拼音首字母简拼（nh = 你好）", "textformat")
                 feature("整个键盘滑动移光标，删除键左滑删、右滑恢复", "cursorarrow.motionlines")
                 feature("剪贴板历史、表情、符号多分类", "doc.on.clipboard")
                 feature("数字键盘输算式，候选栏直接出结果", "calculator")
