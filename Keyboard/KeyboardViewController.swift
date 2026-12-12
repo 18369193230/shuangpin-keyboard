@@ -153,6 +153,7 @@ enum PerfLog {
     static var compute: [Double] = []
     static var strip: [Double] = []
     static var flush: [Double] = []
+    static var rerank: [Double] = []
     static func record(_ list: inout [Double], _ t0: CFAbsoluteTime) {
         list.append((CFAbsoluteTimeGetCurrent() - t0) * 1000)
         if list.count > 600 { list.removeFirst(list.count - 600) }
@@ -167,7 +168,8 @@ enum PerfLog {
                           name, v.count, avg, p95, sorted.last ?? 0)
         }
         return [line("key", key), line("compute", compute),
-                line("strip", strip), line("flush", flush)]
+                line("strip", strip), line("flush", flush),
+                line("rerank", rerank)]
             .joined(separator: "\n")
     }
 }
@@ -227,6 +229,11 @@ final class KeyboardViewController: UIInputViewController {
     /// After a failed lookup, stay quiet briefly instead of
     /// retrying on every keystroke against a dead network.
     private var cloudRetryAfter = Date.distantPast
+    /// Local-model rerank state: generation drops stale results,
+    /// pending order waits out the fast-type window like cloud
+    /// and LLM extras.
+    private var rerankGeneration = 0
+    private var pendingRerank: (buffer: String, order: [String])?
     private var expandTapRecognizer: TouchDownGestureRecognizer?
     private var llmGeneration = 0
     private var llmCache: [String: [String]] = [:]
@@ -463,6 +470,7 @@ final class KeyboardViewController: UIInputViewController {
         super.didReceiveMemoryWarning()
         llmCache.removeAll()
         Engine.shared.clearCaches()
+        VimeMLReranker.shared.release()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -1811,6 +1819,9 @@ final class KeyboardViewController: UIInputViewController {
                 } else {
                     self.surfacePendingLLMSentence()
                     self.mergeCloudCandidates()
+                    if self.applyPendingRerank() {
+                        self.refreshTopBar()
+                    }
                 }
             }
         }
@@ -2906,6 +2917,16 @@ final class KeyboardViewController: UIInputViewController {
             self.cloudBuffer = nil
             self.cloudCandidates = []
         }
+        panelView.onLocalRerankChanged = { [weak self] enabled in
+            guard let self else { return }
+            self.rerankGeneration &+= 1
+            self.pendingRerank = nil
+            if !enabled {
+                // Free the model's memory right away; the
+                // compiled package stays cached on disk.
+                VimeMLReranker.shared.release()
+            }
+        }
         return panelView
     }
 
@@ -3188,6 +3209,7 @@ final class KeyboardViewController: UIInputViewController {
             }
             _ = self.insertPendingLLMSentence()
             self.mergeCloudCandidates(refresh: false)
+            self.applyPendingRerank()
             self.refreshTopBar()
         }
     }
@@ -3235,6 +3257,7 @@ final class KeyboardViewController: UIInputViewController {
                 // for the whole burst, which is unusable. Only
                 // cloud/LLM extras defer to the timer.
                 self.refreshTopBar()
+                self.requestRerank()
                 self.requestLLMSentence()
             }
         }
@@ -3433,6 +3456,131 @@ final class KeyboardViewController: UIInputViewController {
         } else if refresh {
             refreshTopBar()
         }
+    }
+
+    // MARK: - Local model rerank
+
+    private var localRerankEnabled: Bool {
+        // Default on: only an explicit off in settings disables.
+        UserDefaults.standard.object(forKey: "local_rerank")
+            as? Bool ?? true
+    }
+
+    /// Rerank the head of the candidate list with the on-device
+    /// VimeML model, conditioned on the text before the cursor.
+    /// Asynchronous like cloud candidates: the local list shows
+    /// first, the reordered list replaces it when scoring lands
+    /// and the buffer is still the same. Only order changes;
+    /// no candidate is added or removed. Single syllables are
+    /// skipped: with two letters the dictionary order and the
+    /// user's learning already decide, and the model earns its
+    /// latency on words and sentences.
+    private func requestRerank() {
+        rerankGeneration &+= 1
+        let generation = rerankGeneration
+        pendingRerank = nil
+        let snapshot = buffer
+        guard localRerankEnabled, hasFullAccess,
+              snapshot.count >= 4, candidatesBuffer == snapshot,
+              candidates.count > 1 else { return }
+        let head = Array(candidates.prefix(16))
+        let context = String(
+            (textDocumentProxy.documentContextBeforeInput ?? "")
+                .suffix(64))
+        // Learned words the user picks repeatedly under this
+        // code are pinned into the top 3 after reranking: the
+        // model knows general Chinese, not this user's habits,
+        // and must not bury a strongly learned word.
+        let pinned = head.filter {
+            Engine.shared.learnedBoost(code: snapshot,
+                                       word: $0.text) >= 1600
+        }.map(\.text)
+        VimeMLReranker.shared.score(
+            context: context,
+            candidates: head.map(\.text)
+        ) { [weak self] scores in
+            guard let self, generation == self.rerankGeneration,
+                  self.buffer == snapshot,
+                  self.candidatesBuffer == snapshot,
+                  let scores else { return }
+            // Reorder only the scored slots among themselves;
+            // unscored candidates keep their positions.
+            var order = self.candidates.map(\.text)
+            let scoredSlots = head.indices.filter {
+                scores[$0] != nil
+            }
+            let ranked = scoredSlots.sorted {
+                (scores[$0] ?? 0) > (scores[$1] ?? 0)
+            }
+            for (slot, source) in zip(scoredSlots, ranked) {
+                order[slot] = head[source].text
+            }
+            // Pin learned words into the top 3, keeping their
+            // relative reranked order.
+            for word in pinned.reversed() {
+                guard let at = order.firstIndex(of: word),
+                      at >= 3 else { continue }
+                order.remove(at: at)
+                order.insert(word, at: 2)
+            }
+            guard order != self.candidates.map(\.text) else {
+                return
+            }
+            if self.shouldDeferStripRefresh {
+                self.pendingRerank = (snapshot, order)
+                self.scheduleDeferredStripRefresh()
+            } else {
+                self.applyRerankOrder(order)
+                self.refreshTopBar()
+            }
+        }
+    }
+
+    /// Apply a stored rerank order if it still matches the
+    /// buffer. Returns whether the list changed.
+    @discardableResult
+    private func applyPendingRerank() -> Bool {
+        guard let pending = pendingRerank else { return false }
+        pendingRerank = nil
+        guard pending.buffer == buffer,
+              candidatesBuffer == buffer else { return false }
+        return applyRerankOrder(pending.order)
+    }
+
+    /// Reorder candidates to match `order` (candidate texts).
+    /// Candidates not named keep their relative order at the
+    /// tail; nothing is dropped or duplicated.
+    @discardableResult
+    private func applyRerankOrder(_ order: [String]) -> Bool {
+        var byText: [String: [Candidate]] = [:]
+        for candidate in candidates {
+            byText[candidate.text, default: []].append(candidate)
+        }
+        var reordered: [Candidate] = []
+        for text in order {
+            if var queue = byText[text], !queue.isEmpty {
+                reordered.append(queue.removeFirst())
+                byText[text] = queue
+            }
+        }
+        for candidate in candidates
+        where byText[candidate.text]?.isEmpty == false {
+            // Leftovers (list changed since scoring): keep them
+            // after the reranked head, in their current order.
+            if let at = byText[candidate.text]?
+                .firstIndex(where: {
+                    $0.consumed == candidate.consumed
+                        && $0.score == candidate.score
+                }) {
+                byText[candidate.text]?.remove(at: at)
+                reordered.append(candidate)
+            }
+        }
+        guard reordered.count == candidates.count,
+              reordered.map(\.text) != candidates.map(\.text)
+        else { return false }
+        candidates = reordered
+        return true
     }
 
     /// Long buffers: ask the model for the most likely sentence and

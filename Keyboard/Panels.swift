@@ -859,6 +859,7 @@ final class SettingsPanelView: UIView {
     var onLeavesChanged: ((Bool) -> Void)?
     var onLeavesStyleChanged: ((FallingLeavesStyle) -> Void)?
     var onCloudCandidatesChanged: ((Bool) -> Void)?
+    var onLocalRerankChanged: ((Bool) -> Void)?
 
     private let slider = UISlider()
     private let valueLabel = UILabel()
@@ -985,6 +986,32 @@ final class SettingsPanelView: UIView {
         cloudHint.textColor = .secondaryLabel
         cloudHint.numberOfLines = 0
 
+        let rerankTitle = UILabel()
+        rerankTitle.text = "本地模型重排"
+        rerankTitle.font = .systemFont(ofSize: 16, weight: .medium)
+        let rerankSwitch = UISwitch()
+        // Default on: only an explicit off disables.
+        rerankSwitch.isOn = UserDefaults.standard
+            .object(forKey: "local_rerank") as? Bool ?? true
+        rerankSwitch.addAction(UIAction { [weak self] action in
+            guard let toggle = action.sender as? UISwitch else { return }
+            UserDefaults.standard.set(toggle.isOn,
+                                      forKey: "local_rerank")
+            self?.onLocalRerankChanged?(toggle.isOn)
+        }, for: .valueChanged)
+        let rerankSpacer = UIView()
+        rerankSpacer.setContentHuggingPriority(.defaultLow,
+                                               for: .horizontal)
+        let rerankRow = UIStackView(
+            arrangedSubviews: [rerankTitle, rerankSpacer, rerankSwitch])
+        rerankRow.axis = .horizontal
+        rerankRow.alignment = .center
+        let rerankHint = UILabel()
+        rerankHint.text = "本地小模型按上下文调整候选顺序，首次使用下载约23MB，不发送任何数据"
+        rerankHint.font = .systemFont(ofSize: 12)
+        rerankHint.textColor = .secondaryLabel
+        rerankHint.numberOfLines = 0
+
         let perfButton = UIButton(type: .system)
         perfButton.setTitle("复制性能日志", for: .normal)
         perfButton.titleLabel?.font = .systemFont(ofSize: 14)
@@ -1096,7 +1123,8 @@ final class SettingsPanelView: UIView {
                                 leavesRow, leavesStyleSegment]),
             group("词库", [dictionaryRow, dictionaryStack]),
             group("大模型", [llmRow, importButton,
-                             cloudRow, cloudHint]),
+                             cloudRow, cloudHint,
+                             rerankRow, rerankHint]),
             group("剪贴板", [bulkButton]),
             group("性能", [perfButton])
         ])

@@ -3057,6 +3057,15 @@ final class Engine {
         return Int(Double(base) * factor)
     }
 
+    /// Personal boost of a word under a code, for callers that
+    /// must not override strong learning (local model rerank
+    /// pins these into the top 3).
+    func learnedBoost(code: String, word: String) -> Int {
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        return codeBoost(code, word)
+    }
+
     /// Long-press a candidate to forget its personal frequency.
     func resetFrequency(_ word: String) {
         accessLock.lock()
