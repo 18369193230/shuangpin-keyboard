@@ -564,10 +564,12 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
             label.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
             label.centerYAnchor.constraint(equalTo: card.centerYAnchor),
             label.trailingAnchor.constraint(equalTo: more.leadingAnchor, constant: -4),
-            more.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -8),
-            more.centerYAnchor.constraint(equalTo: card.centerYAnchor),
-            more.widthAnchor.constraint(equalToConstant: 32),
-            more.heightAnchor.constraint(equalToConstant: 32)
+            // Hit area fills the card's full height and right
+            // edge; the ⋮ glyph stays visually centered in it.
+            more.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+            more.topAnchor.constraint(equalTo: card.topAnchor),
+            more.bottomAnchor.constraint(equalTo: card.bottomAnchor),
+            more.widthAnchor.constraint(equalToConstant: 44)
         ])
         return cell
     }
