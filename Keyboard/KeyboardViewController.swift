@@ -3512,13 +3512,18 @@ final class KeyboardViewController: UIInputViewController {
                 // corrected words (也改 for ye'tai) first
                 // because the model likes the phrase and
                 // never sees that a letter had to change.
-                // 500 per log unit lets context reorder
-                // near-ties without overturning a large
-                // engine gap such as the correction penalty.
+                // 200 per log unit: beam sentence scores are
+                // compressed (boundary cost already subtracted,
+                // gaps of a few hundred), so 500 let the model
+                // overturn frequency order wholesale -- 试试感觉
+                // (试试 5628) lost to 时时感觉 (时时 5096) with
+                // no context at all. 200 still lets context
+                // reorder near-ties and cannot overturn the
+                // correction penalty.
                 let ranked = slots.sorted {
-                    (scores[$0] ?? 0) * 500
+                    (scores[$0] ?? 0) * 200
                         + Double(head[$0].score)
-                        > (scores[$1] ?? 0) * 500
+                        > (scores[$1] ?? 0) * 200
                         + Double(head[$1].score)
                 }
                 for (slot, source) in zip(slots, ranked) {
