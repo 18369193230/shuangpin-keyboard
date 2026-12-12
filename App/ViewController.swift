@@ -99,8 +99,6 @@ private struct HomeView: View {
             .background(pageBackground.ignoresSafeArea())
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(.hidden, for: .navigationBar)
-            .overlay { promptAlertOverlay }
-            .animation(.easeInOut(duration: 0.2), value: promptAlert)
             .onChange(of: config.enabled) { _ in save() }
             .onAppear {
                 if config.associationPrompt.isEmpty {
@@ -317,7 +315,7 @@ private struct HomeView: View {
                         promptAlert = "保存失败：提示词不能为空。"
                     } else {
                         save()
-                        promptAlert = "已保存。App Group 不通时，再点上面「复制配置到键盘」并在键盘里导入。"
+                        promptAlert = "已保存。App Group 不通时，去「大模型」页点「复制配置到键盘」，再在键盘齿轮里导入。"
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -335,13 +333,18 @@ private struct HomeView: View {
             } header: {
                 Text("大模型提示词")
             } footer: {
-                Text("改完保存即可，调优不用更新 App。输出格式的硬性限定内置在键盘里，改提示词不会破坏它。App Group 不通时，改完点上面「复制配置到键盘」，去键盘齿轮里导入。")
+                Text("改完保存即可，调优不用更新 App。输出格式的硬性限定内置在键盘里，改提示词不会破坏它。App Group 不通时，改完去「大模型」页点「复制配置到键盘」，再在键盘齿轮里导入。")
             }
         }
         .navigationTitle("大模型提示词")
         .navigationBarTitleDisplayMode(.inline)
-        .overlay { promptAlertOverlay }
-        .animation(.easeInOut(duration: 0.2), value: promptAlert)
+        .alert("提示", isPresented: Binding(
+                get: { promptAlert != nil },
+                set: { if !$0 { promptAlert = nil } })) {
+                Button("确定", role: .cancel) { promptAlert = nil }
+            } message: {
+                Text(promptAlert ?? "")
+            }
     }
 
     private var aboutPage: some View {
@@ -357,41 +360,6 @@ private struct HomeView: View {
         }
         .navigationTitle("关于")
         .navigationBarTitleDisplayMode(.inline)
-    }
-
-    @ViewBuilder
-    private var promptAlertOverlay: some View {
-        if let promptAlert {
-            ZStack {
-                Color.black.opacity(0.25)
-                    .ignoresSafeArea()
-                VStack(spacing: 16) {
-                    Text(promptAlert)
-                        .font(.body)
-                        .multilineTextAlignment(.center)
-                    Button("确定") { self.promptAlert = nil }
-                        .font(.body.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .background(.ultraThinMaterial,
-                                    in: RoundedRectangle(
-                                        cornerRadius: 14))
-                }
-                .padding(22)
-                .frame(maxWidth: 300)
-                .background(.ultraThinMaterial,
-                            in: RoundedRectangle(cornerRadius: 24))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 24)
-                        .strokeBorder(.white.opacity(0.35),
-                                      lineWidth: 1)
-                }
-                .shadow(color: .black.opacity(0.2),
-                        radius: 24, y: 8)
-                .padding(.horizontal, 32)
-            }
-            .transition(.opacity)
-        }
     }
 
     private var promptsCustomized: Bool {
