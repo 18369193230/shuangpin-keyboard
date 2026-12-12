@@ -189,6 +189,16 @@ final class KeyboardViewController: UIInputViewController {
     private var llmMarkedWords: Set<String> = []
     private var llmTask: Task<Void, Never>?
     private var sentenceTask: Task<Void, Never>?
+    /// Cloud candidates for `cloudBuffer`, kept apart from the
+    /// local list so a local refresh landing after the cloud
+    /// response re-merges instead of wiping the cloud words.
+    private var cloudTask: Task<Void, Never>?
+    private var cloudGeneration = 0
+    private var cloudBuffer: String?
+    private var cloudCandidates: [Candidate] = []
+    /// After a failed lookup, stay quiet briefly instead of
+    /// retrying on every keystroke against a dead network.
+    private var cloudRetryAfter = Date.distantPast
     private var expandTapRecognizer: TouchDownGestureRecognizer?
     private var llmGeneration = 0
     private var llmCache: [String: [String]] = [:]
@@ -1745,6 +1755,7 @@ final class KeyboardViewController: UIInputViewController {
             // without rebuilding the strip under a touch.
             if self.pendingTouchDownCount == 0 {
                 self.surfacePendingLLMSentence()
+                self.mergeCloudCandidates()
             }
         }
         key.firesOnTouchDown = true
@@ -2829,6 +2840,16 @@ final class KeyboardViewController: UIInputViewController {
         panelView.onLeavesStyleChanged = { [weak self] _ in
             self?.applyLeavesSetting()
         }
+        panelView.onCloudCandidatesChanged = { [weak self] enabled in
+            guard let self, !enabled else { return }
+            // Stop any in-flight lookup and drop stored cloud
+            // words; ones already merged leave on the next local
+            // refresh, which no longer re-merges them.
+            self.cloudTask?.cancel()
+            self.cloudGeneration &+= 1
+            self.cloudBuffer = nil
+            self.cloudCandidates = []
+        }
         return panelView
     }
 
@@ -3082,6 +3103,7 @@ final class KeyboardViewController: UIInputViewController {
     /// commit flush first; a tap on a stale list flushes too
     /// (selectCandidateTapped).
     private func scheduleCandidateRefresh() {
+        requestCloudCandidates()
         candidateStateLock.lock()
         candidateGeneration &+= 1
         let generation = candidateGeneration
@@ -3114,6 +3136,7 @@ final class KeyboardViewController: UIInputViewController {
                 self.candidates = result
                 self.candidatesBuffer = snapshot
                 self.candidatesDictGeneration = dictGeneration
+                self.mergeCloudCandidates(refresh: false)
                 self.updateComposingPreview()
                 self.refreshTopBar()
                 self.requestLLMSentence()
@@ -3138,6 +3161,7 @@ final class KeyboardViewController: UIInputViewController {
         if candidatesBuffer == buffer,
            candidatesDictGeneration
                == Engine.shared.dictionaryGeneration {
+            mergeCloudCandidates(refresh: false)
             updateComposingPreview()
             refreshTopBar()
             return
@@ -3145,6 +3169,7 @@ final class KeyboardViewController: UIInputViewController {
         candidates = Engine.shared.candidates(for: buffer)
         candidatesBuffer = buffer
         candidatesDictGeneration = Engine.shared.dictionaryGeneration
+        mergeCloudCandidates(refresh: false)
         updateComposingPreview()
         refreshTopBar()
     }
@@ -3179,6 +3204,129 @@ final class KeyboardViewController: UIInputViewController {
     private func refreshCandidates() {
         flushCandidateRefresh()
         requestLLMSentence()
+        requestCloudCandidates()
+    }
+
+    // MARK: - Cloud candidates
+
+    private var cloudCandidatesEnabled: Bool {
+        // Default on: only an explicit off in settings disables.
+        UserDefaults.standard.object(forKey: "cloud_candidates")
+            as? Bool ?? true
+    }
+
+    /// Debounced cloud lookup for the current buffer. Local
+    /// candidates never wait on this: the response merges into
+    /// the list when it lands, and any failure is silent.
+    /// Only the pinyin code itself is sent.
+    private func requestCloudCandidates() {
+        cloudTask?.cancel()
+        cloudGeneration &+= 1
+        let generation = cloudGeneration
+        let snapshot = buffer
+        if cloudBuffer != snapshot {
+            cloudBuffer = nil
+            cloudCandidates = []
+        }
+        // Single syllables are fully covered locally; the cloud
+        // only earns its latency on words and phrases. Network
+        // in a keyboard extension needs Full Access.
+        guard cloudCandidatesEnabled, hasFullAccess,
+              Date() >= cloudRetryAfter,
+              snapshot.count >= 4, snapshot.count <= 40,
+              snapshot.allSatisfy({ $0.isLowercase && $0.isASCII })
+        else { return }
+        if cloudBuffer == snapshot {
+            mergeCloudCandidates()
+            return
+        }
+        cloudTask = Task { [weak self] in
+            // 120ms debounce: skip buffers the user is still
+            // typing through.
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            // A newer buffer cancels this task; the generation
+            // and buffer are re-checked on the main actor when
+            // the response lands.
+            guard !Task.isCancelled, let self else { return }
+            var components = URLComponents(
+                string: "https://jtcdm.xyz/shuangpin/cloud")!
+            components.queryItems = [
+                URLQueryItem(name: "q", value: snapshot),
+                URLQueryItem(name: "limit", value: "20")
+            ]
+            guard let url = components.url else { return }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 0.8
+            struct CloudWord: Decodable {
+                let word: String
+                let score: Int
+                let consumed: Int
+            }
+            guard let (data, response) = try? await URLSession
+                    .shared.data(for: request),
+                  (response as? HTTPURLResponse)?.statusCode == 200,
+                  let words = try? JSONDecoder().decode(
+                      [CloudWord].self, from: data)
+            else {
+                await MainActor.run {
+                    if generation == self.cloudGeneration {
+                        self.cloudRetryAfter =
+                            Date().addingTimeInterval(5)
+                    }
+                }
+                return
+            }
+            await MainActor.run {
+                guard generation == self.cloudGeneration,
+                      self.buffer == snapshot else { return }
+                self.cloudBuffer = snapshot
+                self.cloudCandidates = words.compactMap { item in
+                    guard !item.word.isEmpty else { return nil }
+                    // Server consumed is the word's full code
+                    // length: equal to the buffer for exact
+                    // matches, longer for prefix completions.
+                    // Candidate.consumed means letters taken
+                    // from the current buffer, so clamp it:
+                    // picking a completion inserts the whole
+                    // word, clears the buffer, and learns the
+                    // word under the code actually typed.
+                    return Candidate(
+                        text: item.word,
+                        consumed: min(max(item.consumed, 1),
+                                      snapshot.count),
+                        score: item.score)
+                }
+                self.mergeCloudCandidates()
+            }
+        }
+    }
+
+    /// Insert stored cloud words into the current list by score,
+    /// never at index 0 (the local first choice, and an LLM
+    /// sentence when present, keep the head) and never
+    /// duplicating a word the local list already shows.
+    /// Idempotent: safe to call after every local refresh.
+    private func mergeCloudCandidates(refresh: Bool = true) {
+        guard cloudBuffer == buffer,
+              candidatesBuffer == buffer,
+              !cloudCandidates.isEmpty,
+              // Same rule as the LLM sentence: do not rebuild
+              // the strip under a finger still down on a letter
+              // key; key touch-up surfaces the merge instead.
+              pendingTouchDownCount == 0
+        else { return }
+        var seen = Set(candidates.map(\.text))
+        var changed = false
+        for cloud in cloudCandidates.sorted(
+            by: { $0.score > $1.score }) {
+            guard seen.insert(cloud.text).inserted else { continue }
+            let index = candidates.indices.dropFirst().first {
+                candidates[$0].score < cloud.score
+            } ?? candidates.count
+            candidates.insert(cloud, at: index)
+            changed = true
+        }
+        if changed, refresh { refreshTopBar() }
     }
 
     /// Long buffers: ask the model for the most likely sentence and

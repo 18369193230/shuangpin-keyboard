@@ -858,6 +858,7 @@ final class SettingsPanelView: UIView {
     var onHeightChanged: ((Double) -> Void)?
     var onLeavesChanged: ((Bool) -> Void)?
     var onLeavesStyleChanged: ((FallingLeavesStyle) -> Void)?
+    var onCloudCandidatesChanged: ((Bool) -> Void)?
 
     private let slider = UISlider()
     private let valueLabel = UILabel()
@@ -957,6 +958,32 @@ final class SettingsPanelView: UIView {
                 llmStatus.text = "剪贴板里没有配置"
             }
         }, for: .touchUpInside)
+
+        let cloudTitle = UILabel()
+        cloudTitle.text = "云端候选"
+        cloudTitle.font = .systemFont(ofSize: 16, weight: .medium)
+        let cloudSwitch = UISwitch()
+        // Default on: only an explicit off disables.
+        cloudSwitch.isOn = UserDefaults.standard
+            .object(forKey: "cloud_candidates") as? Bool ?? true
+        cloudSwitch.addAction(UIAction { [weak self] action in
+            guard let toggle = action.sender as? UISwitch else { return }
+            UserDefaults.standard.set(toggle.isOn,
+                                      forKey: "cloud_candidates")
+            self?.onCloudCandidatesChanged?(toggle.isOn)
+        }, for: .valueChanged)
+        let cloudSpacer = UIView()
+        cloudSpacer.setContentHuggingPriority(.defaultLow,
+                                              for: .horizontal)
+        let cloudRow = UIStackView(
+            arrangedSubviews: [cloudTitle, cloudSpacer, cloudSwitch])
+        cloudRow.axis = .horizontal
+        cloudRow.alignment = .center
+        let cloudHint = UILabel()
+        cloudHint.text = "本地词库没有的词从服务器补，只发送当前拼音码"
+        cloudHint.font = .systemFont(ofSize: 12)
+        cloudHint.textColor = .secondaryLabel
+        cloudHint.numberOfLines = 0
 
         let heightTitle = UILabel()
         heightTitle.text = "键盘高度"
@@ -1060,7 +1087,8 @@ final class SettingsPanelView: UIView {
                                 titleRow, slider,
                                 leavesRow, leavesStyleSegment]),
             group("词库", [dictionaryRow, dictionaryStack]),
-            group("大模型", [llmRow, importButton]),
+            group("大模型", [llmRow, importButton,
+                             cloudRow, cloudHint]),
             group("剪贴板", [bulkButton])
         ])
         stack.axis = .vertical
