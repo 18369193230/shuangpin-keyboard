@@ -1064,9 +1064,10 @@ final class SettingsPanelView: UIView {
                 modelButton.setTitle("大模型已就绪", for: .normal)
                 modelButton.isEnabled = false
                 modelProgress.progress = 1
-            case .failed:
-                modelButton.setTitle("下载失败，点此重试",
-                                     for: .normal)
+            case .failed(let message):
+                modelButton.setTitle(
+                    "下载失败，点此重试（\(message.prefix(40))）",
+                    for: .normal)
                 modelButton.isEnabled = true
                 modelProgress.progress = 0
             }

@@ -26,7 +26,7 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
         case downloading(Double)
         case installing
         case ready
-        case failed
+        case failed(String)
     }
 
     /// Current model state for the settings panel button.
@@ -350,10 +350,12 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
         } catch {
             // Silent backoff, same as cloud candidates: a dead
             // network or a corrupt cache must not retry per key.
+            // The error text goes to the panel button so a
+            // failure is diagnosable instead of a bare label.
             model = nil
             tokenizer = nil
             loadFailedUntil = Date().addingTimeInterval(300)
-            setState(.failed)
+            setState(.failed(String(describing: error)))
             return false
         }
     }
