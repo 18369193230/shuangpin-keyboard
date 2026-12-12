@@ -1759,7 +1759,7 @@ final class KeyboardViewController: UIInputViewController {
         "Y": "ing/uai", "U": "sh", "I": "ch", "O": "uo", "P": "un",
         "A": "a", "S": "ong", "D": "uang", "F": "en", "G": "eng",
         "H": "ang", "J": "an", "K": "ao", "L": "ai",
-        "Z": "ei", "X": "ie", "C": "iao", "V": "zh", "B": "ou",
+        "Z": "ei", "X": "ie", "C": "iao", "V": "ui", "B": "ou",
         "N": "in", "M": "ian"
     ]
 
