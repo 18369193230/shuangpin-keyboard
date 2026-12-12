@@ -305,6 +305,7 @@ final class KeyboardViewController: UIInputViewController {
     private var stripTrailingToClear: NSLayoutConstraint?
     private var stripTrailingToEdge: NSLayoutConstraint?
     private var stripSignature = ""
+    private var stripResetWork: DispatchWorkItem?
     private var chevronDownImage: UIImage?
     private var chevronUpImage: UIImage?
     private var calcCacheKey: String?
@@ -1489,12 +1490,38 @@ final class KeyboardViewController: UIInputViewController {
             .joined(separator: "\u{1}")
         if signature != stripSignature {
             stripSignature = signature
-            if !stripPanDragging,
-               Date() >= stripPanMomentumUntil,
-               !candidateScroll.isDragging,
-               !candidateScroll.isDecelerating,
-               candidateScroll.contentOffset != .zero {
-                candidateScroll.setContentOffset(.zero, animated: false)
+            stripResetWork?.cancel()
+            stripResetWork = nil
+            if candidateScroll.contentOffset != .zero {
+                if !stripPanDragging,
+                   Date() >= stripPanMomentumUntil,
+                   !candidateScroll.isDragging,
+                   !candidateScroll.isDecelerating {
+                    candidateScroll.setContentOffset(.zero,
+                                                   animated: false)
+                } else {
+                    // Content changed while the strip was still
+                    // sliding (e.g. flick far, tap a candidate,
+                    // remaining buffer gets fresh candidates):
+                    // the reset must not be dropped just because
+                    // momentum is running, or the new list stays
+                    // scrolled to the old position. Defer it to
+                    // when momentum ends; a new pan cancels it.
+                    let delay = max(
+                        0.05,
+                        stripPanMomentumUntil.timeIntervalSinceNow)
+                    let work = DispatchWorkItem { [weak self] in
+                        guard let self, !self.stripPanDragging
+                        else { return }
+                        self.candidateScroll.layer
+                            .removeAllAnimations()
+                        self.candidateScroll.setContentOffset(
+                            .zero, animated: false)
+                    }
+                    stripResetWork = work
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + delay, execute: work)
+                }
             }
         }
     }
@@ -1939,6 +1966,8 @@ final class KeyboardViewController: UIInputViewController {
         let translation = recognizer.translation(in: topBar)
         switch recognizer.state {
         case .began:
+            stripResetWork?.cancel()
+            stripResetWork = nil
             // Grabbing the strip mid-momentum: freeze it where it
             // visually is instead of jumping to the animation target.
             if Date() < stripPanMomentumUntil,
