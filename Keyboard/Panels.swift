@@ -1895,7 +1895,7 @@ extension ClipboardPanelView: UIGestureRecognizerDelegate {
     /// the gesture had already claimed the touch. Only begin
     /// when the movement is clearly horizontal; vertical
     /// drags belong to the table.
-    func gestureRecognizerShouldBegin(
+    override func gestureRecognizerShouldBegin(
         _ gestureRecognizer: UIGestureRecognizer
     ) -> Bool {
         guard let pan = gestureRecognizer as? UIPanGestureRecognizer
