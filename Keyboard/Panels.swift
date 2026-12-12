@@ -1049,9 +1049,9 @@ final class SettingsPanelView: UIView {
                 modelProgress.progress = 0
             case .downloading(let fraction):
                 modelButton.setTitle(
-                    "下载中 \(Int(fraction * 100))%",
+                    "下载中 \(Int(fraction * 100))%（点此重试）",
                     for: .normal)
-                modelButton.isEnabled = false
+                modelButton.isEnabled = true
                 modelProgress.progress = Float(fraction)
             case .installing:
                 modelButton.setTitle("安装中…", for: .normal)

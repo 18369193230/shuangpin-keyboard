@@ -42,9 +42,22 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
         }
     }
 
+    private var activeDownloadTask: URLSessionDownloadTask?
+
     /// Manual download from the settings panel: clears any
     /// failure backoff and loads (downloading first if needed).
+    /// If an earlier automatic download is stuck (interrupted
+    /// by the keyboard being dismissed, its completion never
+    /// fired), cancel it first: the serial queue is blocked
+    /// behind it, so a plain retry would queue forever and
+    /// the button looked dead.
     func downloadModel() {
+        if let task = activeDownloadTask {
+            task.cancel()
+            activeDownloadTask = nil
+            DownloadBox.shared.finish(
+                .failure(CocoaError(.userCancelled)))
+        }
         queue.async { [weak self] in
             guard let self else { return }
             self.loadFailedUntil = .distantPast
@@ -71,7 +84,7 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
     }
 
     private static let packageURL = URL(
-        string: "https://jtcdm.xyz/shuangpin/vimeml-zh-v1-kvsequence.zip")!
+        string: "https://model.jtcdm.xyz/vimeml-zh-v1-kvsequence.zip")!
     private static let packageSHA256 =
         "547beb908ed3dd676195692c041b28de7488ea1794f85c955231a2d66d639b27"
     private static let bosID: Int32 = 2
@@ -384,6 +397,7 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
         let session = URLSession(configuration: .default,
                                  delegate: self, delegateQueue: nil)
         let task = session.downloadTask(with: Self.packageURL)
+        activeDownloadTask = task
         // Poll-free wait: delegate resumes via the box below.
         DownloadBox.shared.install { outcome in
             result = outcome
@@ -391,6 +405,7 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
         }
         task.resume()
         semaphore.wait()
+        activeDownloadTask = nil
         session.invalidateAndCancel()
         let data = try result!.get()
         setState(.installing)
