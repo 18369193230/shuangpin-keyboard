@@ -3389,16 +3389,13 @@ final class KeyboardViewController: UIInputViewController {
                 guard generation == self.cloudGeneration,
                       self.buffer == snapshot else { return }
                 self.cloudBuffer = snapshot
+                // Exact matches only: long-word prefix
+                // completions from the server (条码标签 for
+                // tc'ma) are dropped, same as the local lane.
                 self.cloudCandidates = words.compactMap { item in
-                    guard !item.word.isEmpty else { return nil }
-                    // Server consumed is the word's full code
-                    // length: equal to the buffer for exact
-                    // matches, longer for prefix completions.
-                    // Candidate.consumed means letters taken
-                    // from the current buffer, so clamp it:
-                    // picking a completion inserts the whole
-                    // word, clears the buffer, and learns the
-                    // word under the code actually typed.
+                    guard !item.word.isEmpty,
+                          item.consumed <= snapshot.count
+                    else { return nil }
                     return Candidate(
                         text: item.word,
                         consumed: min(max(item.consumed, 1),
