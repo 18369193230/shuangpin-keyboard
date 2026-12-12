@@ -18,8 +18,57 @@ import Foundation
 /// call: prefill the shared BOS+context prefix once, then one
 /// batched call returns per-token log-probs for up to 16
 /// candidates.
-final class VimeMLReranker {
+final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
     static let shared = VimeMLReranker()
+
+    enum ModelState: Equatable {
+        case notDownloaded
+        case downloading(Double)
+        case installing
+        case ready
+        case failed
+    }
+
+    /// Current model state for the settings panel button.
+    /// Updated on the main queue; onStateChange fires there too.
+    private(set) var state: ModelState = .notDownloaded
+    var onStateChange: ((ModelState) -> Void)?
+
+    private func setState(_ new: ModelState) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.state = new
+            self.onStateChange?(new)
+        }
+    }
+
+    /// Manual download from the settings panel: clears any
+    /// failure backoff and loads (downloading first if needed).
+    func downloadModel() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.loadFailedUntil = .distantPast
+            _ = self.ensureLoaded()
+        }
+    }
+
+    /// Whether the compiled model is already on disk.
+    var isInstalled: Bool {
+        let dir = cacheDirectory
+        return FileManager.default.fileExists(
+            atPath: dir.appendingPathComponent("model.mlmodelc").path)
+            && FileManager.default.fileExists(
+                atPath: dir.appendingPathComponent(
+                    "vimeml-vocab.txt").path)
+    }
+
+    func refreshState() {
+        if model != nil { setState(.ready) }
+        else if isInstalled { setState(.ready) }
+        else if case .downloading = state { }
+        else if case .installing = state { }
+        else { setState(.notDownloaded) }
+    }
 
     private static let packageURL = URL(
         string: "https://jtcdm.xyz/shuangpin/vimeml-zh-v1-kvsequence.zip")!
@@ -283,6 +332,7 @@ final class VimeMLReranker {
             model = try MLModel(contentsOf: compiled,
                                 configuration: config)
             tokenizer = try VimeMLTokenizer(vocabURL: vocab)
+            setState(.ready)
             return true
         } catch {
             // Silent backoff, same as cloud candidates: a dead
@@ -290,12 +340,60 @@ final class VimeMLReranker {
             model = nil
             tokenizer = nil
             loadFailedUntil = Date().addingTimeInterval(300)
+            setState(.failed)
             return false
         }
     }
 
+    func urlSession(_ session: URLSession,
+                    downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64,
+                    totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        setState(.downloading(
+            Double(totalBytesWritten)
+                / Double(totalBytesExpectedToWrite)))
+    }
+
+    func urlSession(_ session: URLSession,
+                    downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {
+        if let data = try? Data(contentsOf: location) {
+            DownloadBox.shared.finish(.success(data))
+        } else {
+            DownloadBox.shared.finish(
+                .failure(CocoaError(.fileReadUnknown)))
+        }
+    }
+
+    func urlSession(_ session: URLSession,
+                    task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        if let error {
+            DownloadBox.shared.finish(.failure(error))
+        }
+    }
+
     private func downloadAndInstall(into dir: URL) throws {
-        let data = try Data(contentsOf: Self.packageURL)
+        setState(.downloading(0))
+        let semaphore = DispatchSemaphore(value: 0)
+        var result: Result<Data, Error>?
+        // Bridge the delegate callbacks into this blocking call;
+        // it already runs on the reranker's serial queue.
+        let session = URLSession(configuration: .default,
+                                 delegate: self, delegateQueue: nil)
+        let task = session.downloadTask(with: Self.packageURL)
+        // Poll-free wait: delegate resumes via the box below.
+        DownloadBox.shared.install { outcome in
+            result = outcome
+            semaphore.signal()
+        }
+        task.resume()
+        semaphore.wait()
+        session.invalidateAndCancel()
+        let data = try result!.get()
+        setState(.installing)
         let digest = SHA256.hash(data: data)
             .map { String(format: "%02x", $0) }.joined()
         guard digest == Self.packageSHA256 else {
@@ -321,6 +419,24 @@ final class VimeMLReranker {
         try? FileManager.default.removeItem(at: vocabTarget)
         try FileManager.default.moveItem(at: vocabSource,
                                          to: vocabTarget)
+    }
+}
+
+/// One-shot result box bridging URLSession delegate callbacks
+/// to the blocking download call on the reranker queue.
+private final class DownloadBox {
+    static let shared = DownloadBox()
+    private var handler: ((Result<Data, Error>) -> Void)?
+    private let lock = NSLock()
+    func install(_ handler: @escaping (Result<Data, Error>) -> Void) {
+        lock.lock(); self.handler = handler; lock.unlock()
+    }
+    func finish(_ result: Result<Data, Error>) {
+        lock.lock()
+        let handler = self.handler
+        self.handler = nil
+        lock.unlock()
+        handler?(result)
     }
 }
 

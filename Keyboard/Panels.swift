@@ -1007,10 +1007,75 @@ final class SettingsPanelView: UIView {
         rerankRow.axis = .horizontal
         rerankRow.alignment = .center
         let rerankHint = UILabel()
-        rerankHint.text = "本地小模型按上下文调整候选顺序，首次使用下载约23MB，不发送任何数据"
+        rerankHint.text = "本地小模型按上下文调整候选顺序，不发送任何数据"
         rerankHint.font = .systemFont(ofSize: 12)
         rerankHint.textColor = .secondaryLabel
         rerankHint.numberOfLines = 0
+
+        // Download button with the progress bar inside it: the
+        // bar fills the button background as bytes arrive, the
+        // title carries the percentage.
+        let modelButton = UIButton(type: .system)
+        modelButton.titleLabel?.font = .systemFont(
+            ofSize: 15, weight: .medium)
+        modelButton.backgroundColor = .secondarySystemFill
+        modelButton.layer.cornerRadius = 10
+        modelButton.clipsToBounds = true
+        modelButton.heightAnchor.constraint(
+            equalToConstant: 44).isActive = true
+        let modelProgress = UIProgressView(
+            progressViewStyle: .default)
+        modelProgress.progressTintColor =
+            UIColor.systemGreen.withAlphaComponent(0.35)
+        modelProgress.trackTintColor = .clear
+        modelProgress.translatesAutoresizingMaskIntoConstraints = false
+        modelButton.addSubview(modelProgress)
+        NSLayoutConstraint.activate([
+            modelProgress.leadingAnchor.constraint(
+                equalTo: modelButton.leadingAnchor),
+            modelProgress.trailingAnchor.constraint(
+                equalTo: modelButton.trailingAnchor),
+            modelProgress.centerYAnchor.constraint(
+                equalTo: modelButton.centerYAnchor),
+            modelProgress.heightAnchor.constraint(
+                equalTo: modelButton.heightAnchor)
+        ])
+        func renderModelState(_ state: VimeMLReranker.ModelState) {
+            switch state {
+            case .notDownloaded:
+                modelButton.setTitle("下载大模型（约23MB）",
+                                     for: .normal)
+                modelButton.isEnabled = true
+                modelProgress.progress = 0
+            case .downloading(let fraction):
+                modelButton.setTitle(
+                    "下载中 \(Int(fraction * 100))%",
+                    for: .normal)
+                modelButton.isEnabled = false
+                modelProgress.progress = Float(fraction)
+            case .installing:
+                modelButton.setTitle("安装中…", for: .normal)
+                modelButton.isEnabled = false
+                modelProgress.progress = 1
+            case .ready:
+                modelButton.setTitle("大模型已就绪", for: .normal)
+                modelButton.isEnabled = false
+                modelProgress.progress = 1
+            case .failed:
+                modelButton.setTitle("下载失败，点此重试",
+                                     for: .normal)
+                modelButton.isEnabled = true
+                modelProgress.progress = 0
+            }
+        }
+        renderModelState(VimeMLReranker.shared.state)
+        VimeMLReranker.shared.onStateChange = { state in
+            renderModelState(state)
+        }
+        VimeMLReranker.shared.refreshState()
+        modelButton.addAction(UIAction { _ in
+            VimeMLReranker.shared.downloadModel()
+        }, for: .touchUpInside)
 
         let perfButton = UIButton(type: .system)
         perfButton.setTitle("复制性能日志", for: .normal)
@@ -1124,7 +1189,7 @@ final class SettingsPanelView: UIView {
             group("词库", [dictionaryRow, dictionaryStack]),
             group("大模型", [llmRow, importButton,
                              cloudRow, cloudHint,
-                             rerankRow, rerankHint]),
+                             rerankRow, rerankHint, modelButton]),
             group("剪贴板", [bulkButton]),
             group("性能", [perfButton])
         ])
