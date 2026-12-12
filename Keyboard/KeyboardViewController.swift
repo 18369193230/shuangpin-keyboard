@@ -1076,6 +1076,22 @@ final class KeyboardViewController: UIInputViewController {
                 baseCandidates.append(candidate)
             }
         }
+        // Prefix completions (条码标签 for tc'ma) must not crowd
+        // the front of the grid: candidates covering exactly
+        // the typed code first, partial picks next, longer
+        // completions last. Stable within each group.
+        if expandFilterConsumed == 0, !expandSingleOnly {
+            let exact = baseCandidates.filter {
+                $0.consumed == buffer.count
+            }
+            let partial = baseCandidates.filter {
+                $0.consumed < buffer.count
+            }
+            let completion = baseCandidates.filter {
+                $0.consumed > buffer.count
+            }
+            baseCandidates = exact + partial + completion
+        }
         let shown = expandSingleOnly
             ? Engine.shared.singleCharacters(for: buffer).enumerated()
                 .map { ($0.offset, $0.element) }
