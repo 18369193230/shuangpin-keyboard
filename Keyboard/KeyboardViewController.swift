@@ -1385,7 +1385,7 @@ final class KeyboardViewController: UIInputViewController {
             }
             return
         }
-        setStrip(count: min(candidates.count, 12)) { button, index in
+        setStrip(count: min(candidates.count, 20)) { button, index in
             let candidate = candidates[index]
             styleStripButton(button, title: candidate.text,
                              green: index == 0, semibold: index == 0)
