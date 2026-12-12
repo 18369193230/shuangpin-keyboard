@@ -3537,6 +3537,11 @@ final class KeyboardViewController: UIInputViewController {
         let display = composingPreview()
         if previewLabel.text != display { previewLabel.text = display }
         if previewLabel.isHidden { previewLabel.isHidden = false }
+        // The container/toolbar swap lives in refreshTopBar, which
+        // fast typing now defers: without this the pinyin preview
+        // itself waited for the deferred rebuild to become visible.
+        if candidateContainer.isHidden { candidateContainer.isHidden = false }
+        if !toolbarStack.isHidden { toolbarStack.isHidden = true }
     }
 
     /// Commit the buffer as typed letters.
