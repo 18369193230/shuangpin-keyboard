@@ -532,6 +532,11 @@ final class DeleteKey: UIControl {
     private var stack: [String] = []
     private var anchorX: CGFloat = 0
     private var anchorY: CGFloat = 0
+    /// Original touch point. The repeat timer shifts anchorX
+    /// right by one step per repeat delete, so judging finger
+    /// drift against anchorX kills the repeat after ~3 deletes
+    /// on any touchesMoved; drift is judged against this.
+    private var touchOriginX: CGFloat = 0
     private var paragraphDeleted = false
     private var deletedCount = 0
     private var repeatTimer: Timer?
@@ -599,13 +604,16 @@ final class DeleteKey: UIControl {
         repeatTimer?.invalidate()
         repeatTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             guard let self else { return }
+            // A nil unit (app hides document context) still
+            // deleted a character; stopping here froze the
+            // repeat mid-hold. Always reschedule.
             if self.performDelete() {
                 self.deletedCount += 1
-                self.anchorX += self.step
-                self.repeatCount += 1
-                let interval = max(0.04, 0.11 - Double(self.repeatCount) * 0.008)
-                self.scheduleRepeat(delay: interval)
             }
+            self.anchorX += self.step
+            self.repeatCount += 1
+            let interval = max(0.04, 0.11 - Double(self.repeatCount) * 0.008)
+            self.scheduleRepeat(delay: interval)
         }
     }
 
@@ -617,6 +625,7 @@ final class DeleteKey: UIControl {
         deletedCount = 0
         repeatCount = 0
         anchorX = touch.location(in: superview).x
+        touchOriginX = anchorX
         anchorY = touch.location(in: superview).y
         paragraphDeleted = false
         setHighlighted(true)
@@ -647,7 +656,7 @@ final class DeleteKey: UIControl {
         }
         if paragraphDeleted { return }
         let x = activeTouch.location(in: superview).x
-        if abs(x - anchorX) > 24 {
+        if abs(x - touchOriginX) > 24 {
             repeatTimer?.invalidate()
             repeatTimer = nil
         }
