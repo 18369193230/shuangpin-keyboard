@@ -1,3 +1,4 @@
+import Compression
 import CoreML
 import CryptoKit
 import Foundation
@@ -308,6 +309,7 @@ enum ZipArchive {
             }
             let method = data.readUInt16(at: offset + 8)
             let size = Int(data.readUInt32(at: offset + 18))
+            let rawSize = Int(data.readUInt32(at: offset + 22))
             let nameLength = Int(data.readUInt16(at: offset + 26))
             let extraLength = Int(data.readUInt16(at: offset + 28))
             let nameStart = offset + 30
@@ -322,15 +324,36 @@ enum ZipArchive {
                 throw CocoaError(.fileReadCorruptFile)
             }
             if name.hasSuffix("/") { continue }
-            guard method == 0 else {
+            let payload: Data
+            if method == 0 {
+                payload = Data(body)
+            } else if method == 8 {
+                payload = try inflate(Data(body), rawSize: rawSize)
+            } else {
                 throw CocoaError(.fileReadCorruptFile)
             }
             let target = directory.appendingPathComponent(name)
             try FileManager.default.createDirectory(
                 at: target.deletingLastPathComponent(),
                 withIntermediateDirectories: true)
-            try body.write(to: target)
+            try payload.write(to: target)
         }
+    }
+    private static func inflate(_ data: Data, rawSize: Int) throws -> Data {
+        var output = Data(count: rawSize)
+        let written = output.withUnsafeMutableBytes { dst in
+            data.withUnsafeBytes { src in
+                compression_decode_buffer(
+                    dst.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                    rawSize,
+                    src.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                    data.count, nil, COMPRESSION_ZLIB)
+            }
+        }
+        guard written == rawSize else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return output
     }
 }
 
