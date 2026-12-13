@@ -2260,7 +2260,11 @@ final class Engine {
             // rows get NO personal-frequency boost and are capped below
             // the best exact match: a frequently picked 和 (he) must
             // never outrank the exact 呢 for ne.
-            var fuzzyRows = fuzzy(buffer)
+            // Whole-buffer fuzzy variants cost ~30 SQL lookups
+            // per keystroke; at 3+ syllables the beam's segment
+            // correction already covers one mistyped letter, so
+            // only run whole-buffer fuzzy for 1-2 syllables.
+            var fuzzyRows = syllables >= 3 ? [] : fuzzy(buffer)
             if let bestExact = exactRows.first?.1 {
                 fuzzyRows = fuzzyRows.map { ($0.0, min($0.1, bestExact - 1)) }
             }
