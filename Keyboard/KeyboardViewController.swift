@@ -1,3 +1,4 @@
+import Darwin
 import UIKit
 
 /// Candidate strip button with a replaceable tap handler, so strip
@@ -469,6 +470,7 @@ private var rerankWork: DispatchWorkItem?
         llmCache.removeAll()
         Engine.shared.clearCaches()
         VimeMLReranker.shared.release()
+        malloc_zone_pressure_relief(nil, 0)
         if panel != .clipboard {
             ClipboardStore.shared.unload()
         }
@@ -480,7 +482,9 @@ private var rerankWork: DispatchWorkItem?
         llmTask?.cancel()
         sentenceTask?.cancel()
         Engine.shared.flushLearning()
+        Engine.shared.trimCaches()
         ClipboardStore.shared.unload()
+        malloc_zone_pressure_relief(nil, 0)
         pendingPaste = nil
         dismissResetPopup()
         super.viewWillDisappear(animated)

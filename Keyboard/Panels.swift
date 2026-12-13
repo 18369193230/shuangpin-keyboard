@@ -931,6 +931,7 @@ final class SettingsPanelView: UIView {
         perfButton.titleLabel?.font = .systemFont(ofSize: 14)
         perfButton.contentHorizontalAlignment = .left
         perfButton.addAction(UIAction { _ in
+            PerfLog.cacheLine = Engine.shared.cacheStats()
             UIPasteboard.general.string = PerfLog.summary()
         }, for: .touchUpInside)
 

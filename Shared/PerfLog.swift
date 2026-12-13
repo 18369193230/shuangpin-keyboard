@@ -31,6 +31,9 @@ enum PerfLog {
     static var clipboardCount = 0
     static var clipboardTextBytes = 0
     static var clipboardLoaded = false
+    // Engine cache occupancy, published by the gear panel
+    // right before summary() (Engine is keyboard/app only).
+    static var cacheLine = ""
     static func recordSeg(buffer: String, top: [String]) {
         guard buffer.count >= 8, !top.isEmpty else { return }
         let line = "\(buffer) -> \(top.prefix(3).joined(separator: " / "))"
@@ -103,6 +106,7 @@ enum PerfLog {
                     Double(clipboardTextBytes) / 1024,
                     Double(ClipboardHistory.fileSize) / 1024,
                     clipboardLoaded ? 1 : 0),
+                cacheLine.isEmpty ? "caches: n/a" : cacheLine,
                 line("key", key), line("strip", strip),
                 line("flush", flush), line("rerank", rerank),
                 line("compute<=8", compute[0]),

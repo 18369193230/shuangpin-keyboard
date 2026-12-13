@@ -94,8 +94,21 @@ private struct HalfEvictingCache<Value> {
     /// removals); eviction and compaction tolerate that.
     private var order: [String] = []
     private let limit: Int
+    /// Byte-cost bound on top of the entry bound: row-list
+    /// values vary from empty to hundreds of strings, so a
+    /// count-only limit let the caches fill to tens of MB
+    /// over a long typing session (mem 26 -> 65MB in 550
+    /// keys). Cost is estimated per value at insert.
+    private let byteLimit: Int
+    private let costOf: (Value) -> Int
+    private(set) var totalCost = 0
 
-    init(limit: Int) { self.limit = limit }
+    init(limit: Int, byteLimit: Int = 1_000_000,
+         costOf: @escaping (Value) -> Int = { _ in 64 }) {
+        self.limit = limit
+        self.byteLimit = byteLimit
+        self.costOf = costOf
+    }
 
     var count: Int { storage.count }
 
@@ -103,33 +116,56 @@ private struct HalfEvictingCache<Value> {
         get { storage[key] }
         set {
             guard let newValue else {
-                storage.removeValue(forKey: key)
+                if let old = storage.removeValue(forKey: key) {
+                    totalCost -= costOf(old) + key.utf8.count
+                }
                 return
             }
-            if storage[key] == nil {
-                if storage.count >= limit { evictOldestHalf() }
+            if let old = storage[key] {
+                totalCost -= costOf(old) + key.utf8.count
+            } else {
+                if storage.count >= limit
+                    || totalCost >= byteLimit {
+                    evictOldestHalf()
+                }
                 order.append(key)
                 if order.count > limit * 2 { compactOrder() }
             }
             storage[key] = newValue
+            totalCost += costOf(newValue) + key.utf8.count
         }
     }
 
     mutating func removeAll() {
         storage.removeAll()
         order.removeAll()
+        totalCost = 0
     }
 
     mutating func removeAll(where shouldRemove: (Value) -> Bool) {
         let doomed = storage.filter { shouldRemove($0.value) }.map { $0.key }
-        for key in doomed { storage.removeValue(forKey: key) }
+        for key in doomed {
+            if let old = storage.removeValue(forKey: key) {
+                totalCost -= costOf(old) + key.utf8.count
+            }
+        }
     }
+
+    /// Drop the oldest half (keyboard hide / pressure):
+    /// keeps the warm half, returns the rest to the arena
+    /// for malloc_zone_pressure_relief to hand back.
+    mutating func trimHalf() { evictOldestHalf() }
 
     private mutating func evictOldestHalf() {
         let target = limit / 2
+        let byteTarget = byteLimit / 2
         var consumed = 0
-        while storage.count > target, consumed < order.count {
-            storage.removeValue(forKey: order[consumed])
+        while (storage.count > target || totalCost > byteTarget),
+              consumed < order.count {
+            let key = order[consumed]
+            if let old = storage.removeValue(forKey: key) {
+                totalCost -= costOf(old) + key.utf8.count
+            }
             consumed += 1
         }
         order.removeFirst(consumed)
@@ -1903,24 +1939,64 @@ final class Engine {
         wordFreqScores = []
     }
 
+    /// Keyboard hide: drop the oldest half of every memo
+    /// cache (warm half stays for the next appearance) --
+    /// full clear on hide was removed earlier because it
+    /// made every reappear cold. Caller follows with
+    /// malloc_zone_pressure_relief so the arena actually
+    /// returns pages; phys_footprint otherwise stays at
+    /// the session peak.
+    func trimCaches() {
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        candidateCache.trimHalf()
+        segmentRowsCache.trimHalf()
+        correctedRowsCache.trimHalf()
+        queryCache.trimHalf()
+        fuzzyCache.trimHalf()
+        fuzzyVariantCache.trimHalf()
+        pairWordCache.trimHalf()
+        pairFreqCache.trimHalf()
+        assocCache.trimHalf()
+        lastBeam = nil
+    }
+
+    /// Cache occupancy for PerfLog: entries/estimated KB
+    /// per cache, so the next memory log shows which cache
+    /// actually fills instead of guessing.
+    func cacheStats() -> String {
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        func kb(_ cost: Int) -> Int { cost / 1024 }
+        return "caches: query \(queryCache.count)/\(kb(queryCache.totalCost))KB"
+            + " seg \(segmentRowsCache.count)/\(kb(segmentRowsCache.totalCost))KB"
+            + " corr \(correctedRowsCache.count)/\(kb(correctedRowsCache.totalCost))KB"
+            + " cand \(candidateCache.count)/\(kb(candidateCache.totalCost))KB"
+            + " fuzzyV \(fuzzyVariantCache.count)/\(kb(fuzzyVariantCache.totalCost))KB"
+            + " pair \(pairFreqCache.count)/\(kb(pairFreqCache.totalCost))KB"
+            + " assoc \(assocCache.count)/\(kb(assocCache.totalCost))KB"
+            + " shortPrefix \(shortPrefixCache.count)"
+            + " wordFreq \(wordFreqHashes.count)"
+    }
+
     private var stmtCache: [String: OpaquePointer] = [:]
     /// Raw dictionary rows (pre user-boost) memoized by query: the beam
     /// search and fuzzy correction re-ask for the same codes many times
     /// per keystroke, and prefix scans sort thousands of rows.
-    private var queryCache = HalfEvictingCache<[(String, Int)]>(limit: 1500)
+    private var queryCache = HalfEvictingCache<[(String, Int)]>(limit: 1500, byteLimit: 3_000_000, costOf: { rows in rows.reduce(48) { $0 + 48 + $1.0.utf8.count } })
 
     /// Beam segment rows (kept 6, boosted) memoized by code:
     /// typing a sentence re-asks the same segment codes every
     /// keystroke as the buffer grows. Cleared wherever
     /// candidateCache is cleared wholesale (learn, dictionary
     /// swap, memory warning) since rows carry personal boost.
-    private var segmentRowsCache = HalfEvictingCache<[(String, Int)]>(limit: 1500)
+    private var segmentRowsCache = HalfEvictingCache<[(String, Int)]>(limit: 1500, byteLimit: 2_000_000, costOf: { rows in rows.reduce(48) { $0 + 48 + $1.0.utf8.count } })
     /// Last beam dp for incremental reuse when the buffer grows
     /// by a syllable: positions before the new syllable were
     /// already expanded and pruned last keystroke.
     private var lastBeam: (buffer: String, correction: Bool,
                            dp: [[(Int, String, String, Int, Bool)]])?
-    private var correctedRowsCache = HalfEvictingCache<[(String, Int)]>(limit: 1000)
+    private var correctedRowsCache = HalfEvictingCache<[(String, Int)]>(limit: 1000, byteLimit: 1_500_000, costOf: { rows in rows.reduce(48) { $0 + 48 + $1.0.utf8.count } })
 
     private func cachedRows(_ key: String,
                             _ fetch: () -> [(String, Int)]) -> [(String, Int)] {
@@ -2118,8 +2194,8 @@ final class Engine {
 
     // MARK: - Candidates
 
-    private var candidateCache = HalfEvictingCache<CachedCandidates>(limit: 250)
-    private var fuzzyCache = HalfEvictingCache<[(String, Int)]>(limit: 250)
+    private var candidateCache = HalfEvictingCache<CachedCandidates>(limit: 250, byteLimit: 1_000_000, costOf: { c in c.result.reduce(256) { $0 + 64 + $1.text.utf8.count } })
+    private var fuzzyCache = HalfEvictingCache<[(String, Int)]>(limit: 250, byteLimit: 500_000, costOf: { rows in rows.reduce(48) { $0 + 48 + $1.0.utf8.count } })
 
     // What the computation in flight has read from the learning state
     // (see CachedCandidates). Nested candidates(for:) calls (odd
@@ -2759,7 +2835,7 @@ final class Engine {
     /// half-evicting bound caps the cost either way. Limit
     /// raised 1500 -> 3000 for the empty entries.
     private var fuzzyVariantCache =
-        HalfEvictingCache<[(String, Int)]>(limit: 3000)
+        HalfEvictingCache<[(String, Int)]>(limit: 3000, byteLimit: 1_000_000, costOf: { rows in rows.reduce(48) { $0 + 48 + $1.0.utf8.count } })
 
     private func fuzzyVariantRows(_ code: String) -> [(String, Int)] {
         if let hit = fuzzyVariantCache[code] { return hit }
@@ -2839,7 +2915,7 @@ final class Engine {
     /// evicting the exact-code rows the beam itself needs, so
     /// every keystroke re-ran SQL for both (typing lag since the
     /// pair bonus landed). Separate bounded cache instead.
-    private var pairWordCache = HalfEvictingCache<Bool>(limit: 4000)
+    private var pairWordCache = HalfEvictingCache<Bool>(limit: 4000, byteLimit: 500_000, costOf: { _ in 16 })
     private func isDictionaryWord(_ word: String) -> Bool {
         dictionaryFrequency(word) > 0
     }
@@ -2944,7 +3020,7 @@ final class Engine {
         pairWordCache[word] = score > 0
         return score
     }
-    private var pairFreqCache = HalfEvictingCache<Int>(limit: 4000)
+    private var pairFreqCache = HalfEvictingCache<Int>(limit: 4000, byteLimit: 500_000, costOf: { _ in 16 })
 
 
     private func bestSentences(_ buffer: String) -> [(String, Int)] {
@@ -3268,7 +3344,7 @@ final class Engine {
     /// dictionary and bigrams[word], so it is dropped when the
     /// dictionary changes, when learnBigram touches that word's row,
     /// or on a memory warning.
-    private var assocCache = HalfEvictingCache<[String]>(limit: 300)
+    private var assocCache = HalfEvictingCache<[String]>(limit: 300, byteLimit: 500_000, costOf: { words in words.reduce(48) { $0 + 48 + $1.utf8.count } })
 
     private func computeAssociations(after word: String) -> [String] {
         var result: [String] = []
