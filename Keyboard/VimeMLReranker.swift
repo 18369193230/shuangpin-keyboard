@@ -134,6 +134,8 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
         guard ensureLoaded(), let model, let tokenizer else {
             return nil
         }
+        let perfT0 = CFAbsoluteTimeGetCurrent()
+        defer { PerfLog.record(&PerfLog.rerank, perfT0) }
 
         // Joint encoding, as the official scorer: encode
         // context+candidate, take the token prefix common to all
