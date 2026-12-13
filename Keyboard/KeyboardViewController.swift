@@ -3425,7 +3425,7 @@ final class KeyboardViewController: UIInputViewController {
         cloudTask = Task { [weak self] in
             // 120ms debounce: skip buffers the user is still
             // typing through.
-            try? await Task.sleep(nanoseconds: 250_000_000)
+            try? await Task.sleep(nanoseconds: 120_000_000)
             // A newer buffer cancels this task; the generation
             // and buffer are re-checked on the main actor when
             // the response lands.
@@ -3547,7 +3547,7 @@ final class KeyboardViewController: UIInputViewController {
             self?.runRerank()
         }
         rerankWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.30,
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12,
                                       execute: work)
     }
 
