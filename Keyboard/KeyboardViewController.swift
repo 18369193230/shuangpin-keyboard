@@ -279,7 +279,9 @@ final class KeyboardViewController: UIInputViewController {
     /// pending order waits out the fast-type window like cloud
     /// and LLM extras.
     private var rerankGeneration = 0
-    private var rerankWork: DispatchWorkItem?
+private var rerankWork: DispatchWorkItem?
+    private var lastRerankAt = Date.distantPast
+    private var lastRerankSignature = ""
     private var pendingRerank: (buffer: String, order: [String])?
     private var expandTapRecognizer: TouchDownGestureRecognizer?
     private var llmGeneration = 0
@@ -507,7 +509,7 @@ final class KeyboardViewController: UIInputViewController {
         ClipboardStore.shared.captureIfChanged(hasFullAccess: hasFullAccess)
         checkPendingPaste()
         clipboardTimer?.invalidate()
-        clipboardTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+        clipboardTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             guard let self else { return }
             ClipboardStore.shared.captureIfChanged(hasFullAccess: self.hasFullAccess)
             self.checkPendingPaste()
@@ -3436,9 +3438,11 @@ final class KeyboardViewController: UIInputViewController {
             return
         }
         cloudTask = Task { [weak self] in
-            // 120ms debounce: skip buffers the user is still
-            // typing through.
-            try? await Task.sleep(nanoseconds: 120_000_000)
+            // 400ms debounce: skip buffers the user is still
+            // typing through; cloud words merge late by design
+            // and a request per short pause is sustained radio
+            // load while typing.
+            try? await Task.sleep(nanoseconds: 400_000_000)
             // A newer buffer cancels this task; the generation
             // and buffer are re-checked on the main actor when
             // the response lands.
@@ -3560,7 +3564,16 @@ final class KeyboardViewController: UIInputViewController {
             self?.runRerank()
         }
         rerankWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12,
+        // 120ms debounce kept (responsiveness), plus an 800ms
+        // minimum interval between inferences: sustained
+        // typing otherwise ran the model dozens of times a
+        // minute, heating the phone into thermal throttling
+        // -- the lag users felt while per-key timings looked
+        // fine. Within the interval only the latest buffer's
+        // work item survives (cancel above).
+        let sinceLast = Date().timeIntervalSince(lastRerankAt)
+        let delay = max(0.12, 0.8 - sinceLast)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay,
                                       execute: work)
     }
 
@@ -3575,13 +3588,20 @@ final class KeyboardViewController: UIInputViewController {
         let thermal = ProcessInfo.processInfo.thermalState
         guard localRerankEnabled, hasFullAccess,
               thermal != .serious, thermal != .critical,
-              snapshot.count >= 4, candidatesBuffer == snapshot,
+              snapshot.count >= 6, candidatesBuffer == snapshot,
               candidates.count > 1 else { return }
-        let head = Array(candidates.prefix(16))
+        let head = Array(candidates.prefix(10))
         // Prefer the cached context; only read the host once
         // when nothing is cached yet.
         let context = contextHint ?? cachedContextBefore
             ?? committedContextBefore()
+        // Same buffer + context + head already scored: cloud/
+        // LLM merges re-trigger rerank with an unchanged list.
+        let signature = snapshot + "\u{1}" + context + "\u{1}"
+            + head.map(\.text).joined(separator: "\u{2}")
+        guard signature != lastRerankSignature else { return }
+        lastRerankSignature = signature
+        lastRerankAt = Date()
         // Learned words the user picks repeatedly under this
         // code are pinned into the top 3 after reranking: the
         // model knows general Chinese, not this user's habits,

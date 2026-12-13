@@ -1828,6 +1828,12 @@ final class Engine {
         pairFreqCache.removeAll()
         shortPrefixCache.removeAll()
         assocCache.removeAll()
+        // ~6MB word-frequency index: release under memory
+        // pressure; dictionaryFrequency falls back to SQL
+        // (pairFreqCache) until the next dictionary open
+        // rebuilds it in the background.
+        wordFreqHashes = []
+        wordFreqScores = []
     }
 
     private var stmtCache: [String: OpaquePointer] = [:]
@@ -3393,7 +3399,7 @@ final class Engine {
         persistWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.persistNow() }
         persistWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
     }
 
     /// Serial queue for learning-table persistence: encoding and
