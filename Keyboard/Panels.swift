@@ -1050,6 +1050,11 @@ final class SettingsPanelView: UIView {
                                      for: .normal)
                 modelButton.isEnabled = true
                 modelProgress.progress = 0
+            case .updateAvailable:
+                modelButton.setTitle("更新大模型（约23MB）",
+                                     for: .normal)
+                modelButton.isEnabled = true
+                modelProgress.progress = 0
             case .downloading(let fraction):
                 modelButton.setTitle(
                     "下载中 \(Int(fraction * 100))%（点此重试）",

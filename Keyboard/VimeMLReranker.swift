@@ -2,9 +2,9 @@ import CoreML
 import CryptoKit
 import Foundation
 
-/// On-device candidate reranking with VimeML vimeml-tiny-zh-v1
+/// On-device candidate reranking with VimeML vimeml-zh-v2-20m
 /// (20M-parameter Chinese LM, INT8 Core ML, GPL-3.0, from
-/// huggingface.co/Voltline/vimeml-tiny-zh-v1). The dictionary
+/// huggingface.co/Voltline/vimeml-zh-v2). The dictionary
 /// engine still produces the candidates; this only reorders the
 /// head of the list by log P(candidate | left context), the
 /// usage the model was released for. It never adds or removes
@@ -14,15 +14,17 @@ import Foundation
 /// from jtcdm.xyz/shuangpin/ on first use (needs Full Access,
 /// like cloud candidates), is SHA-256 checked, compiled with
 /// MLModel.compileModel, and cached in the extension container.
-/// The kvsequence variant scores a batch of continuations in one
-/// call: prefill the shared BOS+context prefix once, then one
-/// batched call returns per-token log-probs for up to 16
-/// candidates.
+/// The kvbatch-v4 multifunction package scores a batch of
+/// continuations in one call: the `prefix` function prefills
+/// the shared BOS+context prefix once, then the `score`
+/// function returns per-token log-probs for up to 16
+/// candidates against that shared prefix.
 final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
     static let shared = VimeMLReranker()
 
     enum ModelState: Equatable {
         case notDownloaded
+        case updateAvailable
         case downloading(Double)
         case installing
         case ready
@@ -83,7 +85,14 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
     }
 
     /// Whether the compiled model is already on disk.
-    var isInstalled: Bool {
+    /// Bump when the package/interface changes: devices with
+    /// an older model on disk must re-download instead of
+    /// loading it with the new interface.
+    private static let modelVersion = 2
+    private var installedVersion: Int {
+        UserDefaults.standard.integer(forKey: "vimeml_model_version")
+    }
+    private var hasModelFiles: Bool {
         let dir = cacheDirectory
         return FileManager.default.fileExists(
             atPath: dir.appendingPathComponent("model.mlmodelc").path)
@@ -91,19 +100,23 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
                 atPath: dir.appendingPathComponent(
                     "vimeml-vocab.txt").path)
     }
+    var isInstalled: Bool {
+        hasModelFiles && installedVersion == Self.modelVersion
+    }
 
     func refreshState() {
         if model != nil { setState(.ready) }
         else if isInstalled { setState(.ready) }
         else if case .downloading = state { }
         else if case .installing = state { }
+        else if hasModelFiles { setState(.updateAvailable) }
         else { setState(.notDownloaded) }
     }
 
     private static let packageURL = URL(
-        string: "https://model.jtcdm.xyz/vimeml-zh-v1-kvsequence.zip")!
+        string: "https://model.jtcdm.xyz/vimeml-zh-v2-kvbatch-v4.zip")!
     private static let packageSHA256 =
-        "547beb908ed3dd676195692c041b28de7488ea1794f85c955231a2d66d639b27"
+        "b9ed35cd4108d4f65c4dd1da403d7875a65d1764f431fabab0f1983c1f8c6fe7"
     private static let bosID: Int32 = 2
     /// Model context is 128 tokens; left context is capped well
     /// below that so candidate suffixes always fit.
@@ -113,6 +126,7 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
     private let queue = DispatchQueue(
         label: "shuangpin.vimeml", qos: .userInitiated)
     private var model: MLModel?
+    private var prefixModel: MLModel?
     /// KV cache of the last prefilled context prefix. While
     /// composing one sentence the committed context does not
     /// change between reranks, so re-prefilling it every time
@@ -159,6 +173,7 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
     func release() {
         queue.async { [weak self] in
             self?.model = nil
+            self?.prefixModel = nil
             self?.cachedPrefill = nil
             self?.tokenizer = nil
         }
@@ -168,7 +183,8 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
 
     private func scoreLocked(context: String,
                              candidates: [String]) -> [Double?]? {
-        guard ensureLoaded(), let model, let tokenizer else {
+        guard ensureLoaded(), let model, let prefixModel,
+              let tokenizer else {
             return nil
         }
         let perfT0 = CFAbsoluteTimeGetCurrent()
@@ -226,13 +242,13 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
             // the scoring call feeds [last prefix token] +
             // suffix[:-1] and reads log P(suffix) per position.
             var cache: (key: MLMultiArray, value: MLMultiArray)?
-            if prefixCount > 1 {
-                let prefillTokens = Array(prefix.dropLast())
+            let prefillTokens = Array(prefix.dropLast())
+            if !prefillTokens.isEmpty {
                 if let hit = cachedPrefill,
                    hit.tokens == prefillTokens {
                     cache = (hit.key, hit.value)
                 } else {
-                    cache = try prefill(model: model,
+                    cache = try prefill(model: prefixModel,
                                         tokens: prefillTokens)
                     if let cache {
                         cachedPrefill = (prefillTokens, cache.key,
@@ -246,8 +262,6 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
                 shape: [batch, width].map { NSNumber(value: $0) }, dataType: .int32)
             let targets = try MLMultiArray(
                 shape: [batch, width].map { NSNumber(value: $0) }, dataType: .int32)
-            let position = try MLMultiArray(
-                shape: [batch].map { NSNumber(value: $0) }, dataType: .int32)
             for (row, item) in rows.enumerated() {
                 let fed = [prefix[prefixCount - 1]]
                     + item.suffix.dropLast()
@@ -258,20 +272,25 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
                         value: t < item.suffix.count
                             ? item.suffix[t] : 0)
                 }
-                position[[row] as [NSNumber]] =
-                    NSNumber(value: prefixCount - 1)
             }
-            let slots = max(prefixCount - 1, 1)
-            let keyCache = try cacheArray(
-                from: cache?.key, batch: batch, slots: slots)
-            let valueCache = try cacheArray(
-                from: cache?.value, batch: batch, slots: slots)
+            // Shared prefix: one copy for every row. With no
+            // prefill (prefix is just BOS) length 0 + a zero
+            // slot, which the model masks out.
+            let prefixLength = try MLMultiArray(
+                shape: [1], dataType: .int32)
+            prefixLength[0] = NSNumber(value: prefillTokens.count)
+            let zeroSlot = try MLMultiArray(
+                shape: [9, 1, 6, 1, 64].map { NSNumber(value: $0) },
+                dataType: .float32)
             let provider = try MLDictionaryFeatureProvider(dictionary: [
                 "input_ids": MLFeatureValue(multiArray: inputIDs),
                 "targets": MLFeatureValue(multiArray: targets),
-                "position": MLFeatureValue(multiArray: position),
-                "key_cache": MLFeatureValue(multiArray: keyCache),
-                "value_cache": MLFeatureValue(multiArray: valueCache),
+                "prefix_length": MLFeatureValue(
+                    multiArray: prefixLength),
+                "prefix_key": MLFeatureValue(
+                    multiArray: cache?.key ?? zeroSlot),
+                "prefix_value": MLFeatureValue(
+                    multiArray: cache?.value ?? zeroSlot),
             ])
             let output = try model.prediction(from: provider)
             guard let logprobs = output
@@ -300,26 +319,20 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
         let width = tokens.count
         let inputIDs = try MLMultiArray(
             shape: [1, width].map { NSNumber(value: $0) }, dataType: .int32)
-        let targets = try MLMultiArray(
-            shape: [1, width].map { NSNumber(value: $0) }, dataType: .int32)
         for t in 0..<width {
             inputIDs[[0, t] as [NSNumber]] =
                 NSNumber(value: tokens[t])
-            targets[[0, t] as [NSNumber]] = 0
         }
-        let position = try MLMultiArray(
-            shape: [1].map { NSNumber(value: $0) }, dataType: .int32)
-        position[[0] as [NSNumber]] = 0
-        let emptyKey = try MLMultiArray(
-            shape: [9, 1, 6, 1, 64].map { NSNumber(value: $0) }, dataType: .float32)
-        let emptyValue = try MLMultiArray(
+        let prefixLength = try MLMultiArray(
+            shape: [1], dataType: .int32)
+        prefixLength[0] = 0
+        let empty = try MLMultiArray(
             shape: [9, 1, 6, 1, 64].map { NSNumber(value: $0) }, dataType: .float32)
         let provider = try MLDictionaryFeatureProvider(dictionary: [
             "input_ids": MLFeatureValue(multiArray: inputIDs),
-            "targets": MLFeatureValue(multiArray: targets),
-            "position": MLFeatureValue(multiArray: position),
-            "key_cache": MLFeatureValue(multiArray: emptyKey),
-            "value_cache": MLFeatureValue(multiArray: emptyValue),
+            "prefix_length": MLFeatureValue(multiArray: prefixLength),
+            "prefix_key": MLFeatureValue(multiArray: empty),
+            "prefix_value": MLFeatureValue(multiArray: empty),
         ])
         let output = try model.prediction(from: provider)
         guard let key = output.featureValue(for: "new_key")?
@@ -328,38 +341,6 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
                 .multiArrayValue
         else { throw CocoaError(.featureUnsupported) }
         return (key, value)
-    }
-
-    /// Expand a prefill cache (9, 1, 6, T, 64) to the scoring
-    /// batch (9, B, 6, slots, 64), zero-filled. With no prefill
-    /// (prefix is just BOS) the cache is all zeros, which the
-    /// model masks out at position 0.
-    private func cacheArray(
-        from source: MLMultiArray?, batch: Int, slots: Int
-    ) throws -> MLMultiArray {
-        let result = try MLMultiArray(
-            shape: [9, batch, 6, slots, 64].map { NSNumber(value: $0) },
-            dataType: .float32)
-        guard let source else { return result }
-        let src = source.dataPointer.bindMemory(
-            to: Float.self, capacity: source.count)
-        let dst = result.dataPointer.bindMemory(
-            to: Float.self, capacity: result.count)
-        let filled = min(slots, source.shape[3].intValue)
-        for layer in 0..<9 {
-            for head in 0..<6 {
-                let srcBase = ((layer * 6) + head)
-                    * source.shape[3].intValue * 64
-                for row in 0..<batch {
-                    let dstBase = (((layer * batch + row) * 6 + head)
-                        * slots) * 64
-                    dst.advanced(by: dstBase).update(
-                        from: src.advanced(by: srcBase),
-                        count: filled * 64)
-                }
-            }
-        }
-        return result
     }
 
     // MARK: - Download / load (queue only)
@@ -373,7 +354,8 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
     }
 
     private func ensureLoaded() -> Bool {
-        if model != nil, tokenizer != nil { return true }
+        if model != nil, prefixModel != nil,
+           tokenizer != nil { return true }
         if loading || Date() < loadFailedUntil { return false }
         loading = true
         defer { loading = false }
@@ -383,14 +365,25 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
                 at: dir, withIntermediateDirectories: true)
             let compiled = dir.appendingPathComponent("model.mlmodelc")
             let vocab = dir.appendingPathComponent("vimeml-vocab.txt")
-            if !FileManager.default.fileExists(atPath: compiled.path)
-                || !FileManager.default.fileExists(atPath: vocab.path) {
+            if !isInstalled {
                 try downloadAndInstall(into: dir)
             }
-            let config = MLModelConfiguration()
-            config.computeUnits = .cpuAndNeuralEngine
+            // Multifunction package: one MLModel per function.
+            // Only score + prefix are loaded; logits/scored
+            // would add ~27MB steady-state in the extension.
+            guard #available(iOS 18, *) else {
+                throw CocoaError(.featureUnsupported)
+            }
+            let scoreConfig = MLModelConfiguration()
+            scoreConfig.computeUnits = .cpuAndNeuralEngine
+            scoreConfig.functionName = "score"
             model = try MLModel(contentsOf: compiled,
-                                configuration: config)
+                                configuration: scoreConfig)
+            let prefixConfig = MLModelConfiguration()
+            prefixConfig.computeUnits = .cpuAndNeuralEngine
+            prefixConfig.functionName = "prefix"
+            prefixModel = try MLModel(contentsOf: compiled,
+                                      configuration: prefixConfig)
             tokenizer = try VimeMLTokenizer(vocabURL: vocab)
             setState(.ready)
             return true
@@ -400,6 +393,7 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
             // The error text goes to the panel button so a
             // failure is diagnosable instead of a bare label.
             model = nil
+            prefixModel = nil
             cachedPrefill = nil
             tokenizer = nil
             loadFailedUntil = Date().addingTimeInterval(300)
@@ -506,15 +500,34 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
         try ZipArchive.extract(zipURL, to: staging)
         let package = staging.appendingPathComponent("model.mlpackage")
         let compiled = try MLModel.compileModel(at: package)
+        // Swap only after the new package compiled: keep the
+        // old model as backup until the new one is in place,
+        // so a failed update never leaves no model at all.
         let target = dir.appendingPathComponent("model.mlmodelc")
-        try? FileManager.default.removeItem(at: target)
-        try FileManager.default.moveItem(at: compiled, to: target)
+        let backup = dir.appendingPathComponent("model.mlmodelc.bak")
+        try? FileManager.default.removeItem(at: backup)
+        let hadOld = FileManager.default.fileExists(atPath: target.path)
+        if hadOld {
+            try FileManager.default.moveItem(at: target, to: backup)
+        }
+        do {
+            try FileManager.default.moveItem(at: compiled, to: target)
+        } catch {
+            if hadOld {
+                try? FileManager.default.moveItem(at: backup,
+                                                  to: target)
+            }
+            throw error
+        }
+        try? FileManager.default.removeItem(at: backup)
         let vocabSource = staging
             .appendingPathComponent("vimeml-vocab.txt")
         let vocabTarget = dir.appendingPathComponent("vimeml-vocab.txt")
         try? FileManager.default.removeItem(at: vocabTarget)
         try FileManager.default.moveItem(at: vocabSource,
                                          to: vocabTarget)
+        UserDefaults.standard.set(Self.modelVersion,
+                                  forKey: "vimeml_model_version")
     }
 }
 
