@@ -42,7 +42,25 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
         }
     }
 
+    /// Guarded by downloadTaskLock: written on the reranker
+    /// queue, read/cancelled from downloadModel() on the
+    /// caller's thread.
     private var activeDownloadTask: URLSessionDownloadTask?
+    private let downloadTaskLock = NSLock()
+    private func setActiveDownloadTask(
+        _ task: URLSessionDownloadTask?
+    ) {
+        downloadTaskLock.lock()
+        activeDownloadTask = task
+        downloadTaskLock.unlock()
+    }
+    private func takeActiveDownloadTask() -> URLSessionDownloadTask? {
+        downloadTaskLock.lock()
+        defer { downloadTaskLock.unlock() }
+        let task = activeDownloadTask
+        activeDownloadTask = nil
+        return task
+    }
 
     /// Manual download from the settings panel: clears any
     /// failure backoff and loads (downloading first if needed).
@@ -52,9 +70,8 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
     /// behind it, so a plain retry would queue forever and
     /// the button looked dead.
     func downloadModel() {
-        if let task = activeDownloadTask {
+        if let task = takeActiveDownloadTask() {
             task.cancel()
-            activeDownloadTask = nil
             DownloadBox.shared.finish(
                 .failure(CocoaError(.userCancelled)))
         }
@@ -98,7 +115,20 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
     private var model: MLModel?
     private var tokenizer: VimeMLTokenizer?
     private var loading = false
-    private var loadFailedUntil = Date.distantPast
+    /// Failure backoff, persisted so a process restart (the
+    /// extension is killed and relaunched often) does not
+    /// retry a failing download on every launch.
+    private var loadFailedUntil: Date {
+        get {
+            Date(timeIntervalSince1970: UserDefaults.standard
+                .double(forKey: "vimeml_load_failed_until"))
+        }
+        set {
+            UserDefaults.standard.set(
+                newValue.timeIntervalSince1970,
+                forKey: "vimeml_load_failed_until")
+        }
+    }
 
     private override init() { super.init() }
 
@@ -374,11 +404,21 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
     func urlSession(_ session: URLSession,
                     downloadTask: URLSessionDownloadTask,
                     didFinishDownloadingTo location: URL) {
-        if let data = try? Data(contentsOf: location) {
-            DownloadBox.shared.finish(.success(data))
-        } else {
-            DownloadBox.shared.finish(
-                .failure(CocoaError(.fileReadUnknown)))
+        // The system deletes `location` when this returns, so
+        // move it into our cache directory synchronously and
+        // hand back the path. Reading the whole 23MB package
+        // into memory here (and again at hash/extract time)
+        // was a needless extension memory peak.
+        do {
+            let dir = cacheDirectory
+            try FileManager.default.createDirectory(
+                at: dir, withIntermediateDirectories: true)
+            let target = dir.appendingPathComponent("package.zip")
+            try? FileManager.default.removeItem(at: target)
+            try FileManager.default.moveItem(at: location, to: target)
+            DownloadBox.shared.finish(.success(target))
+        } catch {
+            DownloadBox.shared.finish(.failure(error))
         }
     }
 
@@ -390,35 +430,56 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
         }
     }
 
+    /// SHA-256 of a file in 1MB chunks, never whole-file.
+    private static func sha256Hex(ofFileAt url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let chunk = handle.readData(ofLength: 1 << 20)
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize()
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
     private func downloadAndInstall(into dir: URL) throws {
         setState(.downloading(0))
         let semaphore = DispatchSemaphore(value: 0)
-        var result: Result<Data, Error>?
+        var result: Result<URL, Error>?
         // Bridge the delegate callbacks into this blocking call;
         // it already runs on the reranker's serial queue.
-        let session = URLSession(configuration: .default,
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 120
+        let session = URLSession(configuration: config,
                                  delegate: self, delegateQueue: nil)
         let task = session.downloadTask(with: Self.packageURL)
-        activeDownloadTask = task
+        setActiveDownloadTask(task)
         // Poll-free wait: delegate resumes via the box below.
         DownloadBox.shared.install { outcome in
             result = outcome
             semaphore.signal()
         }
         task.resume()
-        semaphore.wait()
-        activeDownloadTask = nil
+        // Bounded wait: a stuck download must not block the
+        // serial queue (and every later retry) forever.
+        if semaphore.wait(timeout: .now() + 130) == .timedOut {
+            task.cancel()
+            _ = takeActiveDownloadTask()
+            session.invalidateAndCancel()
+            throw CocoaError(.fileReadUnknown)
+        }
+        _ = takeActiveDownloadTask()
         session.invalidateAndCancel()
-        let data = try result!.get()
+        let zipURL = try result!.get()
         setState(.installing)
-        let digest = SHA256.hash(data: data)
-            .map { String(format: "%02x", $0) }.joined()
-        guard digest == Self.packageSHA256 else {
+        defer { try? FileManager.default.removeItem(at: zipURL) }
+        guard try Self.sha256Hex(ofFileAt: zipURL)
+                == Self.packageSHA256 else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        let zipURL = dir.appendingPathComponent("package.zip")
-        try data.write(to: zipURL, options: .atomic)
-        defer { try? FileManager.default.removeItem(at: zipURL) }
         let staging = dir.appendingPathComponent("staging")
         try? FileManager.default.removeItem(at: staging)
         try FileManager.default.createDirectory(
@@ -443,12 +504,12 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
 /// to the blocking download call on the reranker queue.
 private final class DownloadBox {
     static let shared = DownloadBox()
-    private var handler: ((Result<Data, Error>) -> Void)?
+    private var handler: ((Result<URL, Error>) -> Void)?
     private let lock = NSLock()
-    func install(_ handler: @escaping (Result<Data, Error>) -> Void) {
+    func install(_ handler: @escaping (Result<URL, Error>) -> Void) {
         lock.lock(); self.handler = handler; lock.unlock()
     }
-    func finish(_ result: Result<Data, Error>) {
+    func finish(_ result: Result<URL, Error>) {
         lock.lock()
         let handler = self.handler
         self.handler = nil
@@ -566,7 +627,8 @@ struct VimeMLTokenizer {
 /// entries are supported; anything else is rejected.
 enum ZipArchive {
     static func extract(_ zipURL: URL, to directory: URL) throws {
-        let data = try Data(contentsOf: zipURL)
+        let data = try Data(contentsOf: zipURL,
+                            options: .alwaysMapped)
         var offset = 0
         while offset + 30 <= data.count {
             let signature = data.readUInt32(at: offset)
@@ -599,7 +661,7 @@ enum ZipArchive {
             try FileManager.default.createDirectory(
                 at: target.deletingLastPathComponent(),
                 withIntermediateDirectories: true)
-            try Data(body).write(to: target)
+            try body.write(to: target)
         }
     }
 }

@@ -373,6 +373,9 @@ final class Engine {
                 pairFreqCache.removeAll()
                 assocCache.removeAll()
                 dictionaryGenerationValue &+= 1
+                buildWordFreqIndex(
+                    path: dictionaryURL(id: active).path,
+                    generation: dictionaryGenerationValue)
                 accessLock.unlock()
                 DispatchQueue.main.async {
                     NotificationCenter.default.post(
@@ -665,8 +668,16 @@ final class Engine {
         UserDefaults.standard.set(id, forKey: "active_dict_id")
         if reloadOverlay { reloadAddonKeys() }
         dictionaryGenerationValue &+= 1
-        buildWordFreqIndex(path: path,
-                           generation: dictionaryGenerationValue)
+        // Build the word-frequency index only once the overlay
+        // is loaded: it snapshots addonHashes/addonFrequency,
+        // and building during overlay decode would stack both
+        // memory peaks. Callers that defer the overlay reload
+        // (init, dictionary swap) start the build themselves
+        // after reloading.
+        if reloadOverlay {
+            buildWordFreqIndex(path: path,
+                               generation: dictionaryGenerationValue)
+        }
         return true
     }
 
@@ -1771,6 +1782,9 @@ final class Engine {
                 lastBeam = nil
                 correctedRowsCache.removeAll()
                 dictionaryGenerationValue &+= 1
+                buildWordFreqIndex(
+                    path: destination.path,
+                    generation: dictionaryGenerationValue)
                 outcome = .success(())
             } catch {
                 _ = openDictionaryUnlocked(id: id)
@@ -2763,7 +2777,7 @@ final class Engine {
     /// contributes its shadow/floor frequency, never its stored
     /// source-priority score.
     /// In-memory word -> frequency index (sorted stable hashes
-    /// + capped scores, ~6MB): collocation checks ask for up to
+    /// + frequency-lane scores, ~6MB): collocation checks ask for up to
     /// ~100 unique word pairs per beam, and each SQL lookup
     /// averaged 0.15ms -- that was the beam-expand spike.
     /// Built in the background after dictionary open; until it
@@ -2771,9 +2785,15 @@ final class Engine {
     private var wordFreqHashes: [Int] = []
     private var wordFreqScores: [Int32] = []
 
+    /// Caller must hold accessLock (init's overlay completion
+    /// and the dictionary swap do; openDictionaryUnlocked's
+    /// callers do): the overlay snapshot below is taken under
+    /// that lock, so the background build never races a reload.
     private func buildWordFreqIndex(path: String, generation: Int) {
         wordFreqHashes = []
         wordFreqScores = []
+        let overlayHashes = addonHashes
+        let overlayFrequency = addonFrequency
         DispatchQueue.global(qos: .utility).async { [weak self] in
             var handle: OpaquePointer?
             guard sqlite3_open_v2(path, &handle,
@@ -2782,29 +2802,42 @@ final class Engine {
             defer { sqlite3_close(handle) }
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(
-                handle, "SELECT word, score FROM entries",
+                handle, "SELECT code, word, score FROM entries",
                 -1, &stmt, nil) == SQLITE_OK else { return }
             defer { sqlite3_finalize(stmt) }
             var best: [Int: Int32] = [:]
             best.reserveCapacity(300_000)
             while sqlite3_step(stmt) == SQLITE_ROW {
-                guard let cText = sqlite3_column_text(stmt, 0)
+                guard let cCode = sqlite3_column_text(stmt, 0),
+                      let cText = sqlite3_column_text(stmt, 1)
                 else { continue }
                 let word = String(cString: cText)
                 if word.count > 4 { continue }
+                // Frequency lane, same as frequencyScore: an
+                // overlay row contributes its shadow score, or
+                // the neutral floor when it displaced nothing --
+                // never its inflated stored source priority.
+                let rowHash = Self.stableHash(
+                    Self.rowKey(String(cString: cCode), word))
+                let stored = Int(sqlite3_column_int(stmt, 2))
+                let frequency = overlayHashes.contains(rowHash)
+                    ? (overlayFrequency[rowHash]
+                        ?? Self.neutralFrequency)
+                    : stored
                 let hash = Self.stableHash(word)
-                let score = Int32(min(Int(sqlite3_column_int(stmt, 1)),
-                                      7000))
+                let score = Int32(frequency)
                 if score > (best[hash] ?? 0) { best[hash] = score }
             }
             let sorted = best.sorted { $0.key < $1.key }
             DispatchQueue.main.async { [weak self] in
-                guard let self,
-                      self.dictionaryGenerationValue == generation
-                else { return }
+                guard let self else { return }
                 self.accessLock.lock()
-                self.wordFreqHashes = sorted.map { $0.key }
-                self.wordFreqScores = sorted.map { $0.value }
+                // Generation check inside the lock: a dictionary
+                // swap must not let a stale index land.
+                if self.dictionaryGenerationValue == generation {
+                    self.wordFreqHashes = sorted.map { $0.key }
+                    self.wordFreqScores = sorted.map { $0.value }
+                }
                 self.accessLock.unlock()
             }
         }
@@ -3296,6 +3329,20 @@ final class Engine {
         accessLock.lock()
         defer { accessLock.unlock() }
         return codeBoost(code, word)
+    }
+
+    /// Batch learnedBoost under one lock acquisition, for the
+    /// rerank pin check on the main thread.
+    func learnedBoosts(code: String,
+                       words: [String]) -> [String: Int] {
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        boostNow = Date().timeIntervalSince1970
+        var result: [String: Int] = [:]
+        for word in words {
+            result[word] = codeBoost(code, word)
+        }
+        return result
     }
 
     /// Long-press a candidate to forget its personal frequency.

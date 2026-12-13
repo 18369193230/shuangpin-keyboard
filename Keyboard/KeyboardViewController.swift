@@ -527,6 +527,8 @@ final class KeyboardViewController: UIInputViewController {
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
+        // Cursor may have moved; the cached context is stale.
+        cachedContextBefore = nil
         updateReturnKeyTitle()
     }
 
@@ -3543,16 +3545,20 @@ final class KeyboardViewController: UIInputViewController {
               snapshot.count >= 4, candidatesBuffer == snapshot,
               candidates.count > 1 else { return }
         let head = Array(candidates.prefix(16))
-        let context = String(
-            (textDocumentProxy.documentContextBeforeInput ?? "")
-                .suffix(64))
+        // Prefer the cached context; only read the host once
+        // when nothing is cached yet.
+        let context = contextHint ?? cachedContextBefore
+            ?? committedContextBefore()
         // Learned words the user picks repeatedly under this
         // code are pinned into the top 3 after reranking: the
         // model knows general Chinese, not this user's habits,
-        // and must not bury a strongly learned word.
+        // and must not bury a strongly learned word. One locked
+        // batch lookup, not one Engine call per candidate on
+        // the main thread.
+        let boosts = Engine.shared.learnedBoosts(
+            code: snapshot, words: head.map(\.text))
         let pinned = head.filter {
-            Engine.shared.learnedBoost(code: snapshot,
-                                       word: $0.text) >= 1600
+            (boosts[$0.text] ?? 0) >= 1600
         }.map(\.text)
         VimeMLReranker.shared.score(
             context: context,
@@ -3854,6 +3860,7 @@ final class KeyboardViewController: UIInputViewController {
         contextHint = lastAutoSpaceContext.map {
             Self.keepContext($0 + inserted)
         }
+        if let contextHint { cachedContextBefore = contextHint }
         defer { contextHint = nil }
         // A mixed pick (很nice) is remembered only as a personal phrase
         // for its code; it must not feed Chinese word, sentence or
@@ -3872,7 +3879,18 @@ final class KeyboardViewController: UIInputViewController {
         composingPickText += candidate.text
         composingPickCount += 1
         buffer = String(buffer.dropFirst(candidate.consumed))
-        if !buffer.isEmpty { expandResetPending = true }
+        if !buffer.isEmpty {
+            expandResetPending = true
+            // Partial pick: compute the remaining buffer's
+            // candidates asynchronously instead of flushing on
+            // the main thread. candidatesBuffer stays nil, so
+            // tapping the stale list still flushes first via
+            // selectCandidateTapped.
+            updateComposingPreview()
+            scheduleCandidateRefresh()
+            requestLLMSentence()
+            return
+        }
         refreshCandidates()
         if buffer.isEmpty {
             // The composition is finished. If it took several
@@ -3957,11 +3975,18 @@ final class KeyboardViewController: UIInputViewController {
     /// selectAssoc run, so the read in scheduleLLMPrediction reuses it:
     /// at most one host read per commit.
     private var contextHint: String?
+    /// Last known text before the cursor, refreshed whenever
+    /// committedContextBefore() reads the host and after our
+    /// own inserts. Rerank prefers this over a host read.
+    private var cachedContextBefore: String?
 
     /// Text before the cursor (the last 64 characters). No marked text
     /// is ever in the host, so this is simply what the host reports.
     private func committedContextBefore() -> String {
-        Self.keepContext(textDocumentProxy.documentContextBeforeInput ?? "")
+        let context = Self.keepContext(
+            textDocumentProxy.documentContextBeforeInput ?? "")
+        cachedContextBefore = context
+        return context
     }
 
     /// The text to insert at the cursor: with a leading space when
