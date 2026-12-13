@@ -433,6 +433,12 @@ private var rerankWork: DispatchWorkItem?
             scheduleCandidateRefresh()
         }
         VimeMLReranker.shared.reloadIfModelChanged()
+        // User approved deleting legacy container backups;
+        // deleteLegacyFiles refuses until dicts/model/
+        // learning all exist in the shared container.
+        DispatchQueue.global(qos: .utility).async {
+            SharedContainer.deleteLegacyFiles()
+        }
         runPendingRequests()
         applyLeavesSetting()
         hapticGenerator.prepare()
