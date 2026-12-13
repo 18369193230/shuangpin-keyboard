@@ -113,6 +113,12 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
     private let queue = DispatchQueue(
         label: "shuangpin.vimeml", qos: .userInitiated)
     private var model: MLModel?
+    /// KV cache of the last prefilled context prefix. While
+    /// composing one sentence the committed context does not
+    /// change between reranks, so re-prefilling it every time
+    /// was pure repeated CPU (heat). Queue only.
+    private var cachedPrefill: (tokens: [Int32], key: MLMultiArray,
+                                value: MLMultiArray)?
     private var tokenizer: VimeMLTokenizer?
     private var loading = false
     /// Failure backoff, persisted so a process restart (the
@@ -153,6 +159,7 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
     func release() {
         queue.async { [weak self] in
             self?.model = nil
+            self?.cachedPrefill = nil
             self?.tokenizer = nil
         }
     }
@@ -220,8 +227,18 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
             // suffix[:-1] and reads log P(suffix) per position.
             var cache: (key: MLMultiArray, value: MLMultiArray)?
             if prefixCount > 1 {
-                cache = try prefill(model: model,
-                                    tokens: Array(prefix.dropLast()))
+                let prefillTokens = Array(prefix.dropLast())
+                if let hit = cachedPrefill,
+                   hit.tokens == prefillTokens {
+                    cache = (hit.key, hit.value)
+                } else {
+                    cache = try prefill(model: model,
+                                        tokens: prefillTokens)
+                    if let cache {
+                        cachedPrefill = (prefillTokens, cache.key,
+                                         cache.value)
+                    }
+                }
             }
             let batch = rows.count
             let width = rows.map(\.suffix.count).max() ?? 0
@@ -383,6 +400,7 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
             // The error text goes to the panel button so a
             // failure is diagnosable instead of a bare label.
             model = nil
+            cachedPrefill = nil
             tokenizer = nil
             loadFailedUntil = Date().addingTimeInterval(300)
             setState(.failed(String(describing: error)))
