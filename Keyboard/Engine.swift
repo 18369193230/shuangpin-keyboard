@@ -2772,7 +2772,7 @@ final class Engine {
         // the same last word, so the same pair was re-checked (and
         // re-concatenated) for every path. Clean and corrected
         // paths share it.
-        var pairMemo: [String: Int] = [:]
+        var pairMemo: [String: [String: Int]] = [:]
         for i in 0..<syllables {
             // Rows per word length are path-independent: fetch once,
             // not once per beam path (was up to 40x redundant queries).
@@ -2805,25 +2805,35 @@ final class Engine {
                         code, penalty: Self.correctionPenalty)
                 }
             }
+            // Pools are path-independent except that an already
+            // corrected path may not correct again. Building the
+            // pool (and its clean-word set) inside the path loop
+            // rebuilt the same arrays up to 40x per position --
+            // the main beam cost at p95. Build both variants once.
+            var poolClean: [Int: [(String, Int, Bool)]] = [:]
+            var poolMixed: [Int: [(String, Int, Bool)]] = [:]
+            for length in 1...4 where i + length <= syllables {
+                let cleanRows = rowsByLength[length] ?? []
+                let clean = cleanRows.map { ($0.0, $0.1, false) }
+                poolClean[length] = clean
+                if allowCorrection {
+                    let cleanWords = Set(cleanRows.map { $0.0 })
+                    poolMixed[length] = clean + (corrByLength[length] ?? [])
+                        .filter { !cleanWords.contains($0.0) }
+                        .map { ($0.0, $0.1, true) }
+                } else {
+                    poolMixed[length] = clean
+                }
+            }
             for current in dp[i] {
                 for length in 1...4 {
                     let j = i + length
                     if j > syllables { break }
-                    let cleanRows = rowsByLength[length] ?? []
-                    var pool: [(String, Int, Bool)] = cleanRows.map {
-                        ($0.0, $0.1, false) }
-                    if allowCorrection, !current.4 {
-                        let cleanWords = Set(cleanRows.map { $0.0 })
-                        for row in corrByLength[length] ?? []
-                            where !cleanWords.contains(row.0) {
-                            pool.append((row.0, row.1, true))
-                        }
-                    }
+                    let pool = (current.4 ? poolClean : poolMixed)[length] ?? []
                     for row in pool {
                         var bonus = 0
                         if !current.2.isEmpty {
-                            let pairKey = current.2 + "\u{1}" + row.0
-                            if let memo = pairMemo[pairKey] {
+                            if let memo = pairMemo[current.2]?[row.0] {
                                 bonus = memo
                             } else {
                                 // Collocation: a quarter of the
@@ -2842,7 +2852,7 @@ final class Engine {
                                 if let count = bigrams[current.2]?[row.0] {
                                     bonus += min(count, 4) * 400
                                 }
-                                pairMemo[pairKey] = bonus
+                                pairMemo[current.2, default: [:]][row.0] = bonus
                             }
                             // Sentence-wide cap: overlapping pairs
                             // (地一 + 一个) must not double-count
