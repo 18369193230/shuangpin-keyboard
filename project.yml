@@ -15,6 +15,7 @@ targets:
       # shared container, the keyboard only reads. Engine
       # itself stays in Keyboard/ (no file move needed).
       - Keyboard/Engine.swift
+      - Keyboard/EnglishWords.swift
     entitlements:
       path: App/Shuangpin.entitlements
       properties:
