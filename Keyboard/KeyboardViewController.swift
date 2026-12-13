@@ -193,7 +193,20 @@ enum PerfLog {
             return String(format: "%@: n=%d avg=%.2f p95=%.2f max=%.2f ms",
                           name, v.count, avg, p95, sorted.last ?? 0)
         }
-        return [line("key", key), line("strip", strip),
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<task_vm_info_data_t>.size
+                / MemoryLayout<integer_t>.size)
+        let footprint = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self,
+                                 capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO),
+                          $0, &count)
+            }
+        } == KERN_SUCCESS
+            ? Double(info.phys_footprint) / 1_048_576 : -1
+        return [String(format: "mem: %.1f MB", footprint),
+                line("key", key), line("strip", strip),
                 line("flush", flush), line("rerank", rerank),
                 line("compute<=8", compute[0]),
                 line("compute<=16", compute[1]),

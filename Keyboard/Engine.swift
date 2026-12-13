@@ -1834,20 +1834,20 @@ final class Engine {
     /// Raw dictionary rows (pre user-boost) memoized by query: the beam
     /// search and fuzzy correction re-ask for the same codes many times
     /// per keystroke, and prefix scans sort thousands of rows.
-    private var queryCache = HalfEvictingCache<[(String, Int)]>(limit: 4000)
+    private var queryCache = HalfEvictingCache<[(String, Int)]>(limit: 1500)
 
     /// Beam segment rows (kept 6, boosted) memoized by code:
     /// typing a sentence re-asks the same segment codes every
     /// keystroke as the buffer grows. Cleared wherever
     /// candidateCache is cleared wholesale (learn, dictionary
     /// swap, memory warning) since rows carry personal boost.
-    private var segmentRowsCache = HalfEvictingCache<[(String, Int)]>(limit: 3000)
+    private var segmentRowsCache = HalfEvictingCache<[(String, Int)]>(limit: 1500)
     /// Last beam dp for incremental reuse when the buffer grows
     /// by a syllable: positions before the new syllable were
     /// already expanded and pruned last keystroke.
     private var lastBeam: (buffer: String, correction: Bool,
                            dp: [[(Int, String, String, Int, Bool)]])?
-    private var correctedRowsCache = HalfEvictingCache<[(String, Int)]>(limit: 3000)
+    private var correctedRowsCache = HalfEvictingCache<[(String, Int)]>(limit: 1000)
 
     private func cachedRows(_ key: String,
                             _ fetch: () -> [(String, Int)]) -> [(String, Int)] {
@@ -2871,7 +2871,7 @@ final class Engine {
         pairWordCache[word] = score > 0
         return score
     }
-    private var pairFreqCache = HalfEvictingCache<Int>(limit: 12000)
+    private var pairFreqCache = HalfEvictingCache<Int>(limit: 4000)
 
 
     private func bestSentences(_ buffer: String) -> [(String, Int)] {
