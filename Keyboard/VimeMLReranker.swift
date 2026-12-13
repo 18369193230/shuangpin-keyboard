@@ -371,7 +371,7 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
                 try downloadAndInstall(into: dir)
             }
             let config = MLModelConfiguration()
-            config.computeUnits = .cpuOnly
+            config.computeUnits = .cpuAndNeuralEngine
             model = try MLModel(contentsOf: compiled,
                                 configuration: config)
             tokenizer = try VimeMLTokenizer(vocabURL: vocab)
