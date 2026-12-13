@@ -184,6 +184,24 @@ enum PerfLog {
             : bufferCount <= 16 ? 1 : bufferCount <= 24 ? 2 : 3
         record(&compute[bucket], t0)
     }
+
+    /// BariStore appends the team identifier to App IDs and
+    /// app groups when resigning, so the group that actually
+    /// exists may carry the team suffix from our bundle id.
+    static func appGroupCandidates() -> [String] {
+        let base = "group.com.bianyuan.shuangpin"
+        var groups = [base]
+        if let bundleID = Bundle.main.bundleIdentifier {
+            let parts = bundleID.split(separator: ".")
+            if let last = parts.last, last.count == 10,
+               last.allSatisfy({ $0.isLetter || $0.isNumber }) {
+                groups.append(base + "." + last)
+                groups.append("group." + last + ".com.bianyuan.shuangpin")
+            }
+        }
+        return groups
+    }
+
     static func summary() -> String {
         func line(_ name: String, _ v: [Double]) -> String {
             guard !v.isEmpty else { return "\(name): none" }
@@ -205,14 +223,18 @@ enum PerfLog {
             }
         } == KERN_SUCCESS
             ? Double(info.phys_footprint) / 1_048_576 : -1
-        let group = "group.com.bianyuan.shuangpin"
-        let container = FileManager.default
-            .containerURL(forSecurityApplicationGroupIdentifier: group)
-        let probe = UserDefaults(suiteName: group)?
-            .string(forKey: "appgroup_probe")
-        let appGroupLine = container == nil
-            ? "appgroup: nil"
-            : "appgroup: ok " + (probe ?? "no-probe")
+        var appGroupLine = "appgroup: nil bundle="
+            + (Bundle.main.bundleIdentifier ?? "?")
+        for group in appGroupCandidates() {
+            if FileManager.default.containerURL(
+                forSecurityApplicationGroupIdentifier: group) != nil {
+                let probe = UserDefaults(suiteName: group)?
+                    .string(forKey: "appgroup_probe")
+                appGroupLine = "appgroup: ok " + group + " "
+                    + (probe ?? "no-probe")
+                break
+            }
+        }
         return [appGroupLine,
                 String(format: "mem: %.1f MB", footprint),
                 line("key", key), line("strip", strip),
