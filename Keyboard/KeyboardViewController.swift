@@ -266,6 +266,7 @@ final class KeyboardViewController: UIInputViewController {
     /// pending order waits out the fast-type window like cloud
     /// and LLM extras.
     private var rerankGeneration = 0
+    private var rerankWork: DispatchWorkItem?
     private var pendingRerank: (buffer: String, order: [String])?
     private var expandTapRecognizer: TouchDownGestureRecognizer?
     private var llmGeneration = 0
@@ -3520,6 +3521,20 @@ final class KeyboardViewController: UIInputViewController {
     /// user's learning already decide, and the model earns its
     /// latency on words and sentences.
     private func requestRerank() {
+        // Debounce: model inference is ~20ms of CPU competing
+        // with candidate computation on every keystroke, and
+        // its result is discarded when the next key lands
+        // first. Only score once typing pauses briefly.
+        rerankWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.runRerank()
+        }
+        rerankWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12,
+                                      execute: work)
+    }
+
+    private func runRerank() {
         rerankGeneration &+= 1
         let generation = rerankGeneration
         pendingRerank = nil
