@@ -2773,9 +2773,12 @@ final class Engine {
         // re-concatenated) for every path. Clean and corrected
         // paths share it.
         var pairMemo: [String: [String: Int]] = [:]
+        var rowsMs = 0.0
+        var expandMs = 0.0
         for i in 0..<syllables {
             // Rows per word length are path-independent: fetch once,
             // not once per beam path (was up to 40x redundant queries).
+            let rowsT0 = CFAbsoluteTimeGetCurrent()
             var rowsByLength: [Int: [(String, Int)]] = [:]
             var corrByLength: [Int: [(String, Int)]] = [:]
             for length in 1...4 where i + length <= syllables {
@@ -2807,6 +2810,8 @@ final class Engine {
                         code, penalty: Self.correctionPenalty)
                 }
             }
+            rowsMs += (CFAbsoluteTimeGetCurrent() - rowsT0) * 1000
+            let expandT0 = CFAbsoluteTimeGetCurrent()
             // Pools are path-independent except that an already
             // corrected path may not correct again. Building the
             // pool (and its clean-word set) inside the path loop
@@ -2869,6 +2874,7 @@ final class Engine {
                     }
                 }
             }
+            expandMs += (CFAbsoluteTimeGetCurrent() - expandT0) * 1000
             if i + 1 <= syllables, !dp[i + 1].isEmpty {
                 if allowCorrection {
                     let clean = dp[i + 1].filter { !$0.4 }
@@ -2890,6 +2896,8 @@ final class Engine {
         // without this term that count was recorded but never
         // read. Corrected sentences get no such term: the buffer
         // is the mistyped code.
+        PerfLog.recordStage("beam-rows", CFAbsoluteTimeGetCurrent() - rowsMs / 1000)
+        PerfLog.recordStage("beam-expand", CFAbsoluteTimeGetCurrent() - expandMs / 1000)
         var seenClean = Set<String>()
         let clean = dp[syllables].filter { !$0.4 }
             .map { ($0.0 + codeBoost(buffer, $0.1), $0.1) }
