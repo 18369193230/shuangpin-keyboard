@@ -31,11 +31,12 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         let base = "group.com.bianyuan.shuangpin"
         var groups = [base]
         if let bundleID = Bundle.main.bundleIdentifier {
-            let parts = bundleID.split(separator: ".")
-            if let last = parts.last, last.count == 10,
-               last.allSatisfy({ $0.isLetter || $0.isNumber }) {
-                groups.append(base + "." + last)
-                groups.append("group." + last + ".com.bianyuan.shuangpin")
+            for part in bundleID.split(separator: ".")
+            where part.count == 10
+                && part.allSatisfy({ $0.isLetter || $0.isNumber }) {
+                groups.append(base + "." + part)
+                groups.append("group." + part
+                              + ".com.bianyuan.shuangpin")
             }
         }
         return groups
