@@ -147,111 +147,6 @@ private final class TouchDownGestureRecognizer: UIGestureRecognizer {
 
 
 
-/// Temporary perf instrumentation for the long-input hitch:
-/// per-stage timings bucketed by buffer length, copied out
-/// from the gear panel. Remove once located.
-enum PerfLog {
-    static var key: [Double] = []
-    static var strip: [Double] = []
-    static var flush: [Double] = []
-    static var rerank: [Double] = []
-    // compute bucketed by buffer letters: <=8, <=16, <=24, >24
-    static var compute: [[Double]] = [[], [], [], []]
-    static func record(_ list: inout [Double], _ t0: CFAbsoluteTime) {
-        list.append((CFAbsoluteTimeGetCurrent() - t0) * 1000)
-        if list.count > 600 { list.removeFirst(list.count - 600) }
-    }
-    /// Segmentation samples: buffer -> top candidates, so
-    /// word-splitting patterns are visible in the same log.
-    static var segSamples: [String] = []
-    static var stages: [String: [Double]] = [:]
-    static func recordStage(_ name: String, _ t0: CFAbsoluteTime) {
-        var list = stages[name] ?? []
-        record(&list, t0)
-        stages[name] = list
-    }
-    static var queryCount = 0
-    static var queryMs = 0.0
-    static func recordSeg(buffer: String, top: [String]) {
-        guard buffer.count >= 8, !top.isEmpty else { return }
-        let line = "\(buffer) -> \(top.prefix(3).joined(separator: " / "))"
-        if segSamples.last == line { return }
-        segSamples.append(line)
-        if segSamples.count > 60 { segSamples.removeFirst(segSamples.count - 60) }
-    }
-    static func recordCompute(_ t0: CFAbsoluteTime, bufferCount: Int) {
-        let bucket = bufferCount <= 8 ? 0
-            : bufferCount <= 16 ? 1 : bufferCount <= 24 ? 2 : 3
-        record(&compute[bucket], t0)
-    }
-
-    /// BariStore appends the team identifier to App IDs and
-    /// app groups when resigning, so the group that actually
-    /// exists may carry the team suffix from our bundle id.
-    static func appGroupCandidates() -> [String] {
-        let base = "group.com.bianyuan.shuangpin"
-        var groups = [base]
-        if let bundleID = Bundle.main.bundleIdentifier {
-            for part in bundleID.split(separator: ".")
-            where part.count == 10
-                && part.allSatisfy({ $0.isLetter || $0.isNumber }) {
-                groups.append(base + "." + part)
-                groups.append("group." + part
-                              + ".com.bianyuan.shuangpin")
-            }
-        }
-        return groups
-    }
-
-    static func summary() -> String {
-        func line(_ name: String, _ v: [Double]) -> String {
-            guard !v.isEmpty else { return "\(name): none" }
-            let sorted = v.sorted()
-            let avg = v.reduce(0, +) / Double(v.count)
-            let p95 = sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.95))]
-            return String(format: "%@: n=%d avg=%.2f p95=%.2f max=%.2f ms",
-                          name, v.count, avg, p95, sorted.last ?? 0)
-        }
-        var info = task_vm_info_data_t()
-        var count = mach_msg_type_number_t(
-            MemoryLayout<task_vm_info_data_t>.size
-                / MemoryLayout<integer_t>.size)
-        let footprint = withUnsafeMutablePointer(to: &info) {
-            $0.withMemoryRebound(to: integer_t.self,
-                                 capacity: Int(count)) {
-                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO),
-                          $0, &count)
-            }
-        } == KERN_SUCCESS
-            ? Double(info.phys_footprint) / 1_048_576 : -1
-        var appGroupLine = "appgroup: nil bundle="
-            + (Bundle.main.bundleIdentifier ?? "?")
-        for group in appGroupCandidates() {
-            if FileManager.default.containerURL(
-                forSecurityApplicationGroupIdentifier: group) != nil {
-                let probe = UserDefaults(suiteName: group)?
-                    .string(forKey: "appgroup_probe")
-                appGroupLine = "appgroup: ok " + group + " "
-                    + (probe ?? "no-probe")
-                break
-            }
-        }
-        return [appGroupLine,
-                String(format: "mem: %.1f MB", footprint),
-                line("key", key), line("strip", strip),
-                line("flush", flush), line("rerank", rerank),
-                line("compute<=8", compute[0]),
-                line("compute<=16", compute[1]),
-                line("compute<=24", compute[2]),
-                line("compute>24", compute[3])]
-            .joined(separator: "\n")
-            + "\n" + stages.keys.sorted().map { line($0, stages[$0] ?? []) }
-                .joined(separator: "\n")
-            + String(format: "\nquery: n=%d total=%.1f ms", queryCount, queryMs)
-            + "\n--- seg ---\n" + segSamples.joined(separator: "\n")
-    }
-}
-
 final class KeyboardViewController: UIInputViewController {
     private enum Panel { case letters, numbers, symbols, emoji, clipboard, settings }
     private enum DeletedUnit {
@@ -529,6 +424,15 @@ private var rerankWork: DispatchWorkItem?
         // made there. Cached reads only after this point.
         Settings.refresh()
         hapticIntensity = Settings.hapticIntensity
+        // The host app installs dictionaries/model into the
+        // shared container; pick up changes made there.
+        // Both checks are cheap suite reads when nothing
+        // changed and never run on the per-key path.
+        if Engine.shared.reloadIfDictionaryChanged(),
+           !buffer.isEmpty {
+            scheduleCandidateRefresh()
+        }
+        VimeMLReranker.shared.reloadIfModelChanged()
         runPendingRequests()
         applyLeavesSetting()
         hapticGenerator.prepare()

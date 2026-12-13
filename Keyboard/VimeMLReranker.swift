@@ -1,5 +1,4 @@
 import CoreML
-import CryptoKit
 import Foundation
 
 /// On-device candidate reranking with VimeML vimeml-zh-v2-20m
@@ -10,16 +9,19 @@ import Foundation
 /// usage the model was released for. It never adds or removes
 /// candidates, and every failure path leaves the list untouched.
 ///
-/// The 21MB model package is not in the IPA: it downloads once
-/// from jtcdm.xyz/shuangpin/ on first use (needs Full Access,
-/// like cloud candidates), is SHA-256 checked, compiled with
-/// MLModel.compileModel, and cached in the extension container.
+/// The 21MB model package is not in the IPA. The host app
+/// downloads, verifies, compiles and installs it into the
+/// App Group shared container (ModelInstaller); the keyboard
+/// only loads the compiled product from there, so the
+/// download/unzip/compile memory peak stays out of the
+/// extension. Until the app installs it, reranking is
+/// silently unavailable and candidates stay untouched.
 /// The kvbatch-v4 multifunction package scores a batch of
 /// continuations in one call: the `prefix` function prefills
 /// the shared BOS+context prefix once, then the `score`
 /// function returns per-token log-probs for up to 16
 /// candidates against that shared prefix.
-final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
+final class VimeMLReranker {
     static let shared = VimeMLReranker()
 
     enum ModelState: Equatable {
@@ -44,64 +46,66 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
         }
     }
 
-    /// Guarded by downloadTaskLock: written on the reranker
-    /// queue, read/cancelled from downloadModel() on the
-    /// caller's thread.
-    private var activeDownloadTask: URLSessionDownloadTask?
-    private let downloadTaskLock = NSLock()
-    private func setActiveDownloadTask(
-        _ task: URLSessionDownloadTask?
-    ) {
-        downloadTaskLock.lock()
-        activeDownloadTask = task
-        downloadTaskLock.unlock()
-    }
-    private func takeActiveDownloadTask() -> URLSessionDownloadTask? {
-        downloadTaskLock.lock()
-        defer { downloadTaskLock.unlock() }
-        let task = activeDownloadTask
-        activeDownloadTask = nil
-        return task
-    }
-
-    /// Manual download from the settings panel: clears any
-    /// failure backoff and loads (downloading first if needed).
-    /// If an earlier automatic download is stuck (interrupted
-    /// by the keyboard being dismissed, its completion never
-    /// fired), cancel it first: the serial queue is blocked
-    /// behind it, so a plain retry would queue forever and
-    /// the button looked dead.
+    /// Fallback manual download, kept only for the case
+    /// where the App Group container is unavailable (then
+    /// the app cannot install into a place the keyboard can
+    /// read, and the pending-request flag routes here).
+    /// With the group available the app installs directly
+    /// and this is never called; automatic download on
+    /// first use is gone either way.
     func downloadModel() {
-        if let task = takeActiveDownloadTask() {
-            task.cancel()
-            DownloadBox.shared.finish(
-                .failure(CocoaError(.userCancelled)))
-        }
-        queue.async { [weak self] in
+        ModelInstaller.install { [weak self] progress in
             guard let self else { return }
-            self.loadFailedUntil = .distantPast
-            _ = self.ensureLoaded()
+            switch progress {
+            case .downloading(let fraction):
+                self.setState(.downloading(fraction))
+            case .installing:
+                self.setState(.installing)
+            case .done:
+                self.queue.async { _ = self.ensureLoaded() }
+            case .failed(let message):
+                self.setState(.failed(message))
+            }
         }
     }
 
-    /// Whether the compiled model is already on disk.
-    /// Bump when the package/interface changes: devices with
-    /// an older model on disk must re-download instead of
-    /// loading it with the new interface.
-    private static let modelVersion = 2
+    /// Installed state lives in the shared container +
+    /// shared suite (ModelInstaller); the keyboard reads
+    /// both, writes neither (except the fallback above).
     private var installedVersion: Int {
-        UserDefaults.standard.integer(forKey: "vimeml_model_version")
+        ModelInstaller.installedVersion
     }
     private var hasModelFiles: Bool {
-        let dir = cacheDirectory
-        return FileManager.default.fileExists(
-            atPath: dir.appendingPathComponent("model.mlmodelc").path)
-            && FileManager.default.fileExists(
-                atPath: dir.appendingPathComponent(
-                    "vimeml-vocab.txt").path)
+        ModelInstaller.hasModelFiles
     }
     var isInstalled: Bool {
-        hasModelFiles && installedVersion == Self.modelVersion
+        ModelInstaller.isInstalled
+    }
+    /// Version of the model currently loaded in this
+    /// process, to notice an app-side update on appear.
+    private var loadedVersion: Int?
+
+    /// Called on keyboard appear: if the app installed a
+    /// different model version into the shared container,
+    /// drop the loaded one so the next rerank loads the
+    /// new files. Also refreshes the panel state when a
+    /// model appeared since last time.
+    func reloadIfModelChanged() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            if self.model != nil,
+               self.loadedVersion != self.installedVersion {
+                self.model = nil
+                self.prefixModel = nil
+                self.cachedPrefill = nil
+                self.tokenizer = nil
+                self.loadedVersion = nil
+                // A fresh install deserves a fresh try even
+                // if the old model was in failure backoff.
+                self.loadFailedUntil = .distantPast
+            }
+            self.refreshState()
+        }
     }
 
     func refreshState() {
@@ -113,10 +117,6 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
         else { setState(.notDownloaded) }
     }
 
-    private static let packageURL = URL(
-        string: "https://model.jtcdm.xyz/vimeml-zh-v2-kvbatch-v4.zip")!
-    private static let packageSHA256 =
-        "b9ed35cd4108d4f65c4dd1da403d7875a65d1764f431fabab0f1983c1f8c6fe7"
     private static let bosID: Int32 = 2
     /// Model context is 128 tokens; left context is capped well
     /// below that so candidate suffixes always fit.
@@ -150,7 +150,7 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
         }
     }
 
-    private override init() { super.init() }
+    private init() {}
 
     /// Score candidates against the left context. Completion runs
     /// on the main queue with per-candidate log-probability sums
@@ -343,15 +343,14 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
         return (key, value)
     }
 
-    // MARK: - Download / load (queue only)
+    // MARK: - Load (queue only)
 
-    private var cacheDirectory: URL {
-        let base = FileManager.default.urls(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        return base.appendingPathComponent("vimeml", isDirectory: true)
-    }
+    /// Shared container model directory, resolved once per
+    /// process: during the migration launch this may still
+    /// be the legacy directory while the background copy
+    /// runs; the next keyboard launch resolves to shared.
+    private lazy var cacheDirectory: URL =
+        SharedContainer.modelDirectory()
 
     private func ensureLoaded() -> Bool {
         if model != nil, prefixModel != nil,
@@ -365,8 +364,16 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
                 at: dir, withIntermediateDirectories: true)
             let compiled = dir.appendingPathComponent("model.mlmodelc")
             let vocab = dir.appendingPathComponent("vimeml-vocab.txt")
-            if !isInstalled {
-                try downloadAndInstall(into: dir)
+            // No download here any more: the host app
+            // installs into the shared container. Missing
+            // or outdated model = reranking unavailable
+            // (state shows notDownloaded/updateAvailable),
+            // candidates untouched. Not a failure, so no
+            // backoff is recorded for it below.
+            guard isInstalled else {
+                setState(hasModelFiles
+                    ? .updateAvailable : .notDownloaded)
+                return false
             }
             // Multifunction package: one MLModel per function.
             // Only score + prefix are loaded; logits/scored
@@ -385,6 +392,7 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
             prefixModel = try MLModel(contentsOf: compiled,
                                       configuration: prefixConfig)
             tokenizer = try VimeMLTokenizer(vocabURL: vocab)
+            loadedVersion = installedVersion
             setState(.ready)
             return true
         } catch {
@@ -402,151 +410,6 @@ final class VimeMLReranker: NSObject, URLSessionDownloadDelegate {
         }
     }
 
-    func urlSession(_ session: URLSession,
-                    downloadTask: URLSessionDownloadTask,
-                    didWriteData bytesWritten: Int64,
-                    totalBytesWritten: Int64,
-                    totalBytesExpectedToWrite: Int64) {
-        guard totalBytesExpectedToWrite > 0 else { return }
-        setState(.downloading(
-            Double(totalBytesWritten)
-                / Double(totalBytesExpectedToWrite)))
-    }
-
-    func urlSession(_ session: URLSession,
-                    downloadTask: URLSessionDownloadTask,
-                    didFinishDownloadingTo location: URL) {
-        // The system deletes `location` when this returns, so
-        // move it into our cache directory synchronously and
-        // hand back the path. Reading the whole 23MB package
-        // into memory here (and again at hash/extract time)
-        // was a needless extension memory peak.
-        do {
-            let dir = cacheDirectory
-            try FileManager.default.createDirectory(
-                at: dir, withIntermediateDirectories: true)
-            let target = dir.appendingPathComponent("package.zip")
-            try? FileManager.default.removeItem(at: target)
-            try FileManager.default.moveItem(at: location, to: target)
-            DownloadBox.shared.finish(.success(target))
-        } catch {
-            DownloadBox.shared.finish(.failure(error))
-        }
-    }
-
-    func urlSession(_ session: URLSession,
-                    task: URLSessionTask,
-                    didCompleteWithError error: Error?) {
-        if let error {
-            DownloadBox.shared.finish(.failure(error))
-        }
-    }
-
-    /// SHA-256 of a file in 1MB chunks, never whole-file.
-    private static func sha256Hex(ofFileAt url: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        while true {
-            let chunk = handle.readData(ofLength: 1 << 20)
-            if chunk.isEmpty { break }
-            hasher.update(data: chunk)
-        }
-        return hasher.finalize()
-            .map { String(format: "%02x", $0) }.joined()
-    }
-
-    private func downloadAndInstall(into dir: URL) throws {
-        setState(.downloading(0))
-        let semaphore = DispatchSemaphore(value: 0)
-        var result: Result<URL, Error>?
-        // Bridge the delegate callbacks into this blocking call;
-        // it already runs on the reranker's serial queue.
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 120
-        let session = URLSession(configuration: config,
-                                 delegate: self, delegateQueue: nil)
-        let task = session.downloadTask(with: Self.packageURL)
-        setActiveDownloadTask(task)
-        // Poll-free wait: delegate resumes via the box below.
-        DownloadBox.shared.install { outcome in
-            result = outcome
-            semaphore.signal()
-        }
-        task.resume()
-        // Bounded wait: a stuck download must not block the
-        // serial queue (and every later retry) forever.
-        if semaphore.wait(timeout: .now() + 130) == .timedOut {
-            task.cancel()
-            _ = takeActiveDownloadTask()
-            session.invalidateAndCancel()
-            throw CocoaError(.fileReadUnknown)
-        }
-        _ = takeActiveDownloadTask()
-        session.invalidateAndCancel()
-        let zipURL = try result!.get()
-        setState(.installing)
-        defer { try? FileManager.default.removeItem(at: zipURL) }
-        guard try Self.sha256Hex(ofFileAt: zipURL)
-                == Self.packageSHA256 else {
-            throw CocoaError(.fileReadCorruptFile)
-        }
-        let staging = dir.appendingPathComponent("staging")
-        try? FileManager.default.removeItem(at: staging)
-        try FileManager.default.createDirectory(
-            at: staging, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: staging) }
-        try ZipArchive.extract(zipURL, to: staging)
-        let package = staging.appendingPathComponent("model.mlpackage")
-        let compiled = try MLModel.compileModel(at: package)
-        // Swap only after the new package compiled: keep the
-        // old model as backup until the new one is in place,
-        // so a failed update never leaves no model at all.
-        let target = dir.appendingPathComponent("model.mlmodelc")
-        let backup = dir.appendingPathComponent("model.mlmodelc.bak")
-        try? FileManager.default.removeItem(at: backup)
-        let hadOld = FileManager.default.fileExists(atPath: target.path)
-        if hadOld {
-            try FileManager.default.moveItem(at: target, to: backup)
-        }
-        do {
-            try FileManager.default.moveItem(at: compiled, to: target)
-        } catch {
-            if hadOld {
-                try? FileManager.default.moveItem(at: backup,
-                                                  to: target)
-            }
-            throw error
-        }
-        try? FileManager.default.removeItem(at: backup)
-        let vocabSource = staging
-            .appendingPathComponent("vimeml-vocab.txt")
-        let vocabTarget = dir.appendingPathComponent("vimeml-vocab.txt")
-        try? FileManager.default.removeItem(at: vocabTarget)
-        try FileManager.default.moveItem(at: vocabSource,
-                                         to: vocabTarget)
-        UserDefaults.standard.set(Self.modelVersion,
-                                  forKey: "vimeml_model_version")
-    }
-}
-
-/// One-shot result box bridging URLSession delegate callbacks
-/// to the blocking download call on the reranker queue.
-private final class DownloadBox {
-    static let shared = DownloadBox()
-    private var handler: ((Result<URL, Error>) -> Void)?
-    private let lock = NSLock()
-    func install(_ handler: @escaping (Result<URL, Error>) -> Void) {
-        lock.lock(); self.handler = handler; lock.unlock()
-    }
-    func finish(_ result: Result<URL, Error>) {
-        lock.lock()
-        let handler = self.handler
-        self.handler = nil
-        lock.unlock()
-        handler?(result)
-    }
 }
 
 /// SentencePiece Unigram tokenizer for the VimeML vocabulary:
@@ -649,60 +512,5 @@ struct VimeMLTokenizer {
             i = bestPrev[i]
         }
         return out
-    }
-}
-
-/// Minimal read-only ZIP extractor for the model package, so
-/// no third-party dependency is needed. The package is stored
-/// uncompressed (the weights do not compress), so only stored
-/// entries are supported; anything else is rejected.
-enum ZipArchive {
-    static func extract(_ zipURL: URL, to directory: URL) throws {
-        let data = try Data(contentsOf: zipURL,
-                            options: .alwaysMapped)
-        var offset = 0
-        while offset + 30 <= data.count {
-            let signature = data.readUInt32(at: offset)
-            if signature == 0x0201_4b50 || signature == 0x0605_4b50 {
-                break  // central directory / end record
-            }
-            guard signature == 0x0403_4b50 else {
-                throw CocoaError(.fileReadCorruptFile)
-            }
-            let method = data.readUInt16(at: offset + 8)
-            let size = Int(data.readUInt32(at: offset + 18))
-            let nameLength = Int(data.readUInt16(at: offset + 26))
-            let extraLength = Int(data.readUInt16(at: offset + 28))
-            let nameStart = offset + 30
-            let name = String(
-                decoding: data[nameStart..<(nameStart + nameLength)],
-                as: UTF8.self)
-            let bodyStart = nameStart + nameLength + extraLength
-            let body = data[bodyStart..<(bodyStart + size)]
-            offset = bodyStart + size
-            // Reject path traversal; our package has none.
-            guard !name.contains(".."), !name.hasPrefix("/") else {
-                throw CocoaError(.fileReadCorruptFile)
-            }
-            if name.hasSuffix("/") { continue }
-            guard method == 0 else {
-                throw CocoaError(.fileReadCorruptFile)
-            }
-            let target = directory.appendingPathComponent(name)
-            try FileManager.default.createDirectory(
-                at: target.deletingLastPathComponent(),
-                withIntermediateDirectories: true)
-            try body.write(to: target)
-        }
-    }
-}
-
-private extension Data {
-    func readUInt16(at offset: Int) -> UInt16 {
-        UInt16(self[offset]) | UInt16(self[offset + 1]) << 8
-    }
-    func readUInt32(at offset: Int) -> UInt32 {
-        UInt32(readUInt16(at: offset))
-            | UInt32(readUInt16(at: offset + 2)) << 16
     }
 }

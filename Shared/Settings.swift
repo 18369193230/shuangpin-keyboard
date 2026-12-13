@@ -42,6 +42,14 @@ enum Settings {
         "cloud_candidates", "local_rerank",
         "falling_leaves", "falling_leaves_style",
         "kb_height", "haptic_intensity",
+        // Dictionary/model/learning state moved to the
+        // shared suite with the files (SharedContainer):
+        // the app writes dict_versions/active_dict_id and
+        // vimeml_model_version, the keyboard reads them to
+        // notice updates on appear.
+        "active_dict_id", "dict_versions",
+        "vimeml_model_version",
+        "user_last_learned", "bigram_counts",
     ]
 
     /// One-time copy of pre-App-Group settings from the
@@ -124,10 +132,14 @@ enum Settings {
 
     // MARK: - Pending requests (app -> keyboard)
     //
-    // Dictionary files and the model live in the keyboard
-    // container, so the app cannot install them itself yet.
-    // The app sets a request flag; the keyboard executes it
-    // on next appear and clears it.
+    // Fallback only, for when the App Group container is
+    // unavailable: dictionary/model files then still live
+    // in the keyboard container, so the app sets a request
+    // flag and the keyboard executes it on next appear.
+    // With the group available the app installs directly
+    // into the shared container and these stay unset
+    // (bulk clipboard import still uses its flag: clipboard
+    // history remains keyboard-private).
 
     static var pendingDictionaryUpdate: Bool {
         get { defaults.bool(forKey: "pending_dict_update") }

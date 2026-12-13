@@ -305,19 +305,84 @@ final class Engine {
     }
 
     var activeDictionaryID: String? {
-        UserDefaults.standard.string(forKey: "active_dict_id")
+        Settings.defaults.string(forKey: "active_dict_id")
+    }
+
+    /// The host app now installs dictionaries into the
+    /// shared container while this process may already hold
+    /// the old DB open (the open handle keeps the old inode,
+    /// so typing is never disturbed mid-update). On keyboard
+    /// appear, compare the shared state snapshot and reopen
+    /// when the app changed something. Returns true when a
+    /// reopen happened, so the controller can recompute the
+    /// current buffer against the new dictionary. Cheap:
+    /// two suite reads when nothing changed; never called
+    /// on the per-key path.
+    @discardableResult
+    func reloadIfDictionaryChanged() -> Bool {
+        let current = Self.dictionaryStateSnapshot()
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        guard current != loadedDictionaryState,
+              let active = activeDictionaryID else {
+            // Record even when there is nothing to open yet
+            // (first install still downloading in the app),
+            // so the check stays a no-op until state moves.
+            loadedDictionaryState = current
+            return false
+        }
+        // Versions are recorded by the app only after the
+        // new file is swapped in, so a changed snapshot
+        // means the file on disk is complete. If the open
+        // still fails, keep the snapshot stale so the next
+        // appear retries instead of wedging on no dictionary.
+        guard openDictionaryUnlocked(id: active) else {
+            return false
+        }
+        loadedDictionaryState = Self.dictionaryStateSnapshot()
+        return true
+    }
+
+    /// Snapshot of the shared dictionary state (active id +
+    /// recorded versions) this process has open. The host
+    /// app installs dictionaries into the shared container
+    /// and records versions in the shared suite; the
+    /// keyboard compares on appear and reopens when they
+    /// differ (reloadIfDictionaryChanged). Guarded by
+    /// accessLock after init.
+    private var loadedDictionaryState: String
+
+    private static func dictionaryStateSnapshot() -> String {
+        let versions = Settings.defaults
+            .dictionary(forKey: "dict_versions")
+            as? [String: String] ?? [:]
+        let active = Settings.defaults
+            .string(forKey: "active_dict_id") ?? ""
+        return active + "|" + versions.keys.sorted()
+            .map { $0 + "=" + (versions[$0] ?? "") }
+            .joined(separator: "|")
     }
 
     private init() {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        userCountsURL = docs.appendingPathComponent("user_counts.json")
-        codeCountsURL = docs.appendingPathComponent("user_code_counts.json")
-        codeCountTimesURL = docs.appendingPathComponent(
+        // One-time copy of pre-shared-suite state keys from
+        // this process's standard defaults (keyboard only
+        // has them; in the app this is a no-op).
+        Settings.migrateIfNeeded()
+        // Dictionary and learning files live in the App
+        // Group shared container; SharedContainer resolves
+        // to the legacy keyboard-private directory for the
+        // first launch while the background copy runs, and
+        // to legacy permanently if the group is unavailable.
+        let learning = SharedContainer.learningDirectory()
+        userCountsURL = learning.appendingPathComponent("user_counts.json")
+        codeCountsURL = learning.appendingPathComponent("user_code_counts.json")
+        codeCountTimesURL = learning.appendingPathComponent(
             "user_code_count_times.json")
-        userPhrasesURL = docs.appendingPathComponent("user_phrases.json")
-        userPhraseTimesURL = docs.appendingPathComponent(
+        userPhrasesURL = learning.appendingPathComponent("user_phrases.json")
+        userPhraseTimesURL = learning.appendingPathComponent(
             "user_phrase_times.json")
-        dictsURL = docs.appendingPathComponent("dicts", isDirectory: true)
+        dictsURL = SharedContainer.dictsDirectory()
+        loadedDictionaryState = Self.dictionaryStateSnapshot()
         if let data = try? Data(contentsOf: userCountsURL),
            let decoded = try? JSONDecoder().decode([String: Int].self, from: data) {
             userCounts = decoded
@@ -344,7 +409,7 @@ final class Engine {
         }
         // Cached in memory: userBoost runs per candidate row per
         // keystroke, reading UserDefaults there was a typing lag source.
-        lastLearned = (UserDefaults.standard.dictionary(
+        lastLearned = (Settings.defaults.dictionary(
             forKey: "user_last_learned") as? [String: Double]) ?? [:]
         if let active = activeDictionaryID {
             // Do not decode addon state synchronously in init:
@@ -392,7 +457,7 @@ final class Engine {
     }
 
     func importedVersion(id: String) -> String? {
-        let versions = UserDefaults.standard
+        let versions = Settings.defaults
             .dictionary(forKey: "dict_versions") as? [String: String]
         guard FileManager.default.fileExists(atPath: dictionaryURL(id: id).path)
         else { return nil }
@@ -407,7 +472,7 @@ final class Engine {
     /// re-merge once (upserts/deletes are idempotent), then record it.
     func importedVersion(_ dictionary: CloudDictionary) -> String? {
         if dictionary.isAddon {
-            let versions = UserDefaults.standard
+            let versions = Settings.defaults
                 .dictionary(forKey: "dict_versions") as? [String: String]
             guard let version = versions?[dictionary.id],
                   let baseID = activeDictionaryID,
@@ -665,7 +730,7 @@ final class Engine {
         // change is a deliberate memory/latency trade, given
         // the extension memory ceiling.
         sqlite3_exec(handle, "PRAGMA cache_size = -2000", nil, nil, nil)
-        UserDefaults.standard.set(id, forKey: "active_dict_id")
+        Settings.defaults.set(id, forKey: "active_dict_id")
         if reloadOverlay { reloadAddonKeys() }
         dictionaryGenerationValue &+= 1
         // Build the word-frequency index only once the overlay
@@ -702,7 +767,7 @@ final class Engine {
     /// active base, recorded versions, and each addon state file's
     /// name/size/mtime. Stat only -- never decodes state JSON.
     private func overlayFingerprint() -> UInt64 {
-        let versions = UserDefaults.standard
+        let versions = Settings.defaults
             .dictionary(forKey: "dict_versions") as? [String: String] ?? [:]
         var parts = ["active=" + (activeDictionaryID ?? "")]
         for key in versions.keys.sorted() {
@@ -817,7 +882,7 @@ final class Engine {
             addonFrequency = frequency
             return
         }
-        let versions = UserDefaults.standard
+        let versions = Settings.defaults
             .dictionary(forKey: "dict_versions") as? [String: String] ?? [:]
         let active = activeDictionaryID
         var hashes = Set<Int>()
@@ -1042,7 +1107,7 @@ final class Engine {
             // later check-updates retry it on its own instead of
             // failing the whole base download forever on the same
             // state.
-            let versions = UserDefaults.standard
+            let versions = Settings.defaults
                 .dictionary(forKey: "dict_versions") as? [String: String] ?? [:]
             var recordVersions = [dictionary.id: dictionary.version]
             var newStates: [AddonState] = []
@@ -1125,7 +1190,7 @@ final class Engine {
             finish(.failure(EngineError.noBaseDictionary))
             return
         }
-        let versions = UserDefaults.standard
+        let versions = Settings.defaults
             .dictionary(forKey: "dict_versions") as? [String: String] ?? [:]
         let baseVersion = versions[baseID] ?? ""
         let recorded = versions[dictionary.id]
@@ -1416,7 +1481,7 @@ final class Engine {
             // so a later addon delete restores that score instead
             // of the base row. One-time approximation; the word
             // stays findable either way.
-            let versions = UserDefaults.standard
+            let versions = Settings.defaults
                 .dictionary(forKey: "dict_versions") as? [String: String] ?? [:]
             let previous = self.loadAddonState(id: dictionary.id)
             var overlayPresent = false
@@ -1499,7 +1564,7 @@ final class Engine {
             finish(.failure(error))
             return
         }
-        let versions = UserDefaults.standard
+        let versions = Settings.defaults
             .dictionary(forKey: "dict_versions") as? [String: String] ?? [:]
         let overlays = allAddonStates().filter {
             $0.baseID == dictionary.id
@@ -1764,10 +1829,12 @@ final class Engine {
                     return
                 }
                 try? FileManager.default.removeItem(at: backupURL)
-                var versions = UserDefaults.standard
+                var versions = Settings.defaults
                     .dictionary(forKey: "dict_versions") as? [String: String] ?? [:]
                 for (key, value) in recordVersions { versions[key] = value }
-                UserDefaults.standard.set(versions, forKey: "dict_versions")
+                Settings.defaults.set(versions, forKey: "dict_versions")
+                loadedDictionaryState =
+                    Self.dictionaryStateSnapshot()
                 onSuccess?()
                 // The single overlay reload for this swap, now
                 // that versions/state are recorded (fingerprint
@@ -3145,7 +3212,7 @@ final class Engine {
     /// bigram dictionary in UserDefaults on every commit was a
     /// per-word hitch. Persistence is debounced (see schedulePersist).
     private lazy var bigrams: [String: [String: Int]] =
-        (UserDefaults.standard.dictionary(forKey: "bigram_counts")
+        (Settings.defaults.dictionary(forKey: "bigram_counts")
             as? [String: [String: Int]]) ?? [:]
 
     func learnBigram(previous: String, next: String) {
@@ -3438,9 +3505,9 @@ final class Engine {
         let phrasesURL = userPhrasesURL
         let phraseTimesURL = userPhraseTimesURL
         Self.persistQueue.async {
-            UserDefaults.standard.set(
+            Settings.defaults.set(
                 learnedSnapshot, forKey: "user_last_learned")
-            UserDefaults.standard.set(
+            Settings.defaults.set(
                 bigramSnapshot, forKey: "bigram_counts")
             if let data = try? JSONEncoder().encode(countsSnapshot) {
                 try? data.write(to: countsURL, options: .atomic)

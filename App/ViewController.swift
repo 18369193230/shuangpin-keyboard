@@ -37,6 +37,12 @@ private struct HomeView: View {
     @State private var fallingLeaves = Settings.fallingLeaves
     @State private var leavesStyle = Settings.fallingLeavesStyle
     @State private var requestStatus = ""
+    @State private var dictionaries: [CloudDictionary] = []
+    @State private var dictionaryStatus: [String: String] = [:]
+    @State private var dictionaryBusy = false
+    @State private var dictionaryMessage = ""
+    @State private var modelBusy = false
+    @State private var modelMessage = ""
 
     private var pageBackground: Color {
         colorScheme == .dark
@@ -379,13 +385,53 @@ private struct HomeView: View {
     private var keyboardSettingsPage: some View {
         Form {
             Section {
-                Button("检查词库更新") {
-                    Settings.pendingDictionaryUpdate = true
-                    requestStatus = "已记录，下次打开键盘时自动检查并导入"
-                }
-                Button("下载 / 更新本地大模型（约23MB）") {
-                    Settings.pendingModelDownload = true
-                    requestStatus = "已记录，下次打开键盘时自动下载"
+                if SharedContainer.isAvailable {
+                    Button(dictionaryBusy
+                        ? "词库更新中…" : "检查词库更新") {
+                        checkDictionaryUpdates()
+                    }
+                    .disabled(dictionaryBusy)
+                    ForEach(dictionaries, id: \.id) { dictionary in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(dictionary.name)
+                                Text(dictionaryRowSubtitle(dictionary))
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Text(dictionaryStatus[dictionary.id]
+                                ?? dictionaryRowState(dictionary))
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    if !dictionaryMessage.isEmpty {
+                        Text(dictionaryMessage)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    Button(modelButtonTitle) {
+                        installModel()
+                    }
+                    .disabled(modelBusy)
+                    if !modelMessage.isEmpty {
+                        Text(modelMessage)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    // No App Group container: files still live
+                    // in the keyboard, so fall back to the
+                    // pending-request flags.
+                    Button("检查词库更新") {
+                        Settings.pendingDictionaryUpdate = true
+                        requestStatus = "已记录，下次打开键盘时自动检查并导入"
+                    }
+                    Button("下载 / 更新本地大模型（约23MB）") {
+                        Settings.pendingModelDownload = true
+                        requestStatus = "已记录，下次打开键盘时自动下载"
+                    }
                 }
                 Button("从剪贴板批量导入到剪贴板历史（每行一条）") {
                     let text = UIPasteboard.general.string ?? ""
@@ -410,7 +456,9 @@ private struct HomeView: View {
             } header: {
                 Text("词库与模型")
             } footer: {
-                Text("词库和模型文件保存在键盘里，这里点完下次打开键盘自动执行。")
+                Text(SharedContainer.isAvailable
+                    ? "词库和模型保存在共享容器里，这里更新完键盘下次打开自动生效。"
+                    : "共享容器不可用，词库和模型保存在键盘里，这里点完下次打开键盘自动执行。")
             }
             Section {
                 Toggle("云端候选", isOn: $cloudCandidates)
@@ -459,6 +507,164 @@ private struct HomeView: View {
             fallingLeaves = Settings.fallingLeaves
             leavesStyle = Settings.fallingLeavesStyle
         }
+    }
+
+    // MARK: - Dictionary / model updates (shared container)
+    //
+    // The app installs directly into the App Group shared
+    // container through the same Engine import path the
+    // keyboard gear panel used (fetchCatalog, base first,
+    // addons after, patch chains, overlay re-merge). The
+    // keyboard notices the recorded versions on next appear
+    // and reopens the dictionary.
+
+    private func dictionaryRowSubtitle(
+        _ dictionary: CloudDictionary
+    ) -> String {
+        let size = Double(dictionary.bytes) / 1_048_576
+        return String(
+            format: "%@ · %.1f MB · %d 条",
+            dictionary.version, size, dictionary.entries)
+    }
+
+    private func dictionaryRowState(
+        _ dictionary: CloudDictionary
+    ) -> String {
+        if let installed = Engine.shared
+            .importedVersion(dictionary) {
+            return installed == dictionary.version
+                ? "已最新" : "可更新"
+        }
+        return dictionary.isAddon && !Engine.shared.hasDictionary
+            ? "待基础库" : "未安装"
+    }
+
+    private var modelButtonTitle: String {
+        if modelBusy { return "本地大模型下载中…" }
+        if ModelInstaller.isInstalled {
+            return "本地大模型已安装（重新下载约23MB）"
+        }
+        return ModelInstaller.hasModelFiles
+            ? "更新本地大模型（约23MB）"
+            : "下载本地大模型（约23MB）"
+    }
+
+    private func installModel() {
+        modelBusy = true
+        modelMessage = "正在下载…"
+        ModelInstaller.install { progress in
+            switch progress {
+            case .downloading(let fraction):
+                modelMessage = String(
+                    format: "正在下载… %.0f%%", fraction * 100)
+            case .installing:
+                modelMessage = "正在校验并编译…"
+            case .done:
+                modelBusy = false
+                modelMessage = "已安装，下次打开键盘自动生效"
+            case .failed(let message):
+                modelBusy = false
+                modelMessage = "下载失败：\(message)"
+            }
+        }
+    }
+
+    private func checkDictionaryUpdates() {
+        dictionaryBusy = true
+        dictionaryMessage = "正在获取词库目录…"
+        Engine.shared.fetchCatalog { result in
+            switch result {
+            case .failure(let error):
+                dictionaryBusy = false
+                dictionaryMessage =
+                    "获取目录失败：\(error.localizedDescription)"
+            case .success(let catalog):
+                dictionaries = catalog
+                dictionaryStatus = [:]
+                importPendingDictionaries(
+                    catalog: catalog, round: 0, failed: [])
+            }
+        }
+    }
+
+    /// Dictionaries that still need importing, base first:
+    /// no base installed -> install the first base; an
+    /// installed base with a newer version -> update it;
+    /// addons whose merged version differs -> update them.
+    private func pendingDictionaries(
+        _ catalog: [CloudDictionary]
+    ) -> [CloudDictionary] {
+        var pending: [CloudDictionary] = []
+        if !Engine.shared.hasDictionary {
+            if let base = catalog.first(where: { !$0.isAddon }) {
+                pending.append(base)
+            }
+        } else {
+            pending += catalog.filter {
+                !$0.isAddon
+                    && Engine.shared.importedVersion($0) != nil
+                    && Engine.shared.importedVersion($0)
+                        != $0.version
+            }
+        }
+        pending += catalog.filter {
+            $0.isAddon
+                && Engine.shared.importedVersion($0) != $0.version
+        }
+        return pending
+    }
+
+    /// Import pending dictionaries one at a time (imports
+    /// replace the same DB file; Engine also rejects
+    /// concurrent imports). After each round, re-check:
+    /// replacing the base can invalidate addon merge
+    /// markers, making addons newly pending that were
+    /// 已最新 when the round started -- those get picked
+    /// up in the next round instead of being left behind.
+    /// Failed dictionaries are not retried within the same
+    /// check, so a persistent failure cannot loop.
+    private func importPendingDictionaries(
+        catalog: [CloudDictionary], round: Int,
+        failed: Set<String>
+    ) {
+        let pending = pendingDictionaries(catalog)
+            .filter { !failed.contains($0.id) }
+        guard !pending.isEmpty, round < 3 else {
+            dictionaryBusy = false
+            dictionaryMessage = failed.isEmpty
+                ? "词库已是最新，下次打开键盘自动生效"
+                : "有 \(failed.count) 个词库更新失败，稍后再试"
+            return
+        }
+        func step(_ index: Int, _ failed: Set<String>) {
+            guard index < pending.count else {
+                importPendingDictionaries(
+                    catalog: catalog, round: round + 1,
+                    failed: failed)
+                return
+            }
+            let dictionary = pending[index]
+            if dictionary.isAddon,
+               !Engine.shared.hasDictionary {
+                dictionaryStatus[dictionary.id] = "待基础库"
+                step(index + 1, failed)
+                return
+            }
+            dictionaryStatus[dictionary.id] = "导入中…"
+            dictionaryMessage = "正在导入\(dictionary.name)…"
+            Engine.shared.importDictionary(dictionary) { result in
+                switch result {
+                case .success:
+                    dictionaryStatus[dictionary.id] = "已最新"
+                    step(index + 1, failed)
+                case .failure(let error):
+                    dictionaryStatus[dictionary.id] =
+                        "失败：\(error.localizedDescription)"
+                    step(index + 1, failed.union([dictionary.id]))
+                }
+            }
+        }
+        step(0, failed)
     }
 
     private var aboutPage: some View {
