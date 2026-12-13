@@ -363,6 +363,7 @@ final class Engine {
                 // the pre-overlay dictionary in the first moments.
                 candidateCache.removeAll()
                 segmentRowsCache.removeAll()
+                lastBeam = nil
                 correctedRowsCache.removeAll()
                 queryCache.removeAll()
                 shortPrefixCache.removeAll()
@@ -631,6 +632,7 @@ final class Engine {
         stmtCache.removeAll()
         candidateCache.removeAll()
         segmentRowsCache.removeAll()
+                lastBeam = nil
         correctedRowsCache.removeAll()
         queryCache.removeAll()
         fuzzyCache.removeAll()
@@ -640,6 +642,7 @@ final class Engine {
         shortPrefixCache.removeAll()
         assocCache.removeAll()
         segmentRowsCache.removeAll()
+                lastBeam = nil
         correctedRowsCache.removeAll()
         if let db { sqlite3_close(db) }
         db = nil
@@ -1704,6 +1707,7 @@ final class Engine {
             stmtCache.removeAll()
             candidateCache.removeAll()
             segmentRowsCache.removeAll()
+                lastBeam = nil
             correctedRowsCache.removeAll()
             queryCache.removeAll()
             fuzzyCache.removeAll()
@@ -1764,6 +1768,7 @@ final class Engine {
                 queryCache.removeAll()
                 candidateCache.removeAll()
                 segmentRowsCache.removeAll()
+                lastBeam = nil
                 correctedRowsCache.removeAll()
                 dictionaryGenerationValue &+= 1
                 outcome = .success(())
@@ -1800,6 +1805,7 @@ final class Engine {
         defer { accessLock.unlock() }
         candidateCache.removeAll()
         segmentRowsCache.removeAll()
+                lastBeam = nil
         correctedRowsCache.removeAll()
         queryCache.removeAll()
         fuzzyCache.removeAll()
@@ -1822,6 +1828,11 @@ final class Engine {
     /// candidateCache is cleared wholesale (learn, dictionary
     /// swap, memory warning) since rows carry personal boost.
     private var segmentRowsCache = HalfEvictingCache<[(String, Int)]>(limit: 3000)
+    /// Last beam dp for incremental reuse when the buffer grows
+    /// by a syllable: positions before the new syllable were
+    /// already expanded and pruned last keystroke.
+    private var lastBeam: (buffer: String, correction: Bool,
+                           dp: [[(Int, String, String, Int, Bool)]])?
     private var correctedRowsCache = HalfEvictingCache<[(String, Int)]>(limit: 3000)
 
     private func cachedRows(_ key: String,
@@ -2194,6 +2205,7 @@ final class Engine {
         userCounts = [:]
         candidateCache.removeAll()
         segmentRowsCache.removeAll()
+                lastBeam = nil
         correctedRowsCache.removeAll()
         schedulePersist()
     }
@@ -2855,10 +2867,28 @@ final class Engine {
         _ buffer: String, allowCorrection: Bool
     ) -> (clean: [(String, Int)], corrected: [(String, Int)]) {
         let syllables = buffer.count / 2
-        // (score, text, last word, bonus used, corrected)
-        var dp: [[(Int, String, String, Int, Bool)]] = Array(
-            repeating: [], count: syllables + 1)
-        dp[0] = [(0, "", "", 0, false)]
+        // Incremental reuse: typing grows the buffer one
+        // syllable at a time, and dp positions up to the old
+        // end were already expanded and pruned. Only positions
+        // that can reach past the old end need expanding.
+        var reuseSyllables = 0
+        var dp: [[(Int, String, String, Int, Bool)]]
+        if let last = lastBeam, last.correction == allowCorrection,
+           buffer.hasPrefix(last.buffer),
+           syllables > last.buffer.count / 2,
+           syllables - last.buffer.count / 2 <= 2 {
+            reuseSyllables = last.buffer.count / 2
+            dp = last.dp + Array(repeating: [],
+                                 count: syllables - reuseSyllables)
+            for states in last.dp {
+                for state in states where !state.2.isEmpty {
+                    trackPrevs.insert(state.2.hashValue)
+                }
+            }
+        } else {
+            dp = Array(repeating: [], count: syllables + 1)
+            dp[0] = [(0, "", "", 0, false)]
+        }
         let chars = Array(buffer)
         // Pair-bonus memo for this call: dozens of beam paths share
         // the same last word, so the same pair was re-checked (and
@@ -2867,7 +2897,7 @@ final class Engine {
         var pairMemo: [String: [String: Int]] = [:]
         var rowsMs = 0.0
         var expandMs = 0.0
-        for i in 0..<syllables {
+        for i in max(0, reuseSyllables - 3)..<syllables {
             // Rows per word length are path-independent: fetch once,
             // not once per beam path (was up to 40x redundant queries).
             let rowsT0 = CFAbsoluteTimeGetCurrent()
@@ -2939,6 +2969,8 @@ final class Engine {
                 for length in 1...4 {
                     let j = i + length
                     if j > syllables { break }
+                    // Already appended in the reused run.
+                    if i < reuseSyllables, j <= reuseSyllables { continue }
                     let pool = (current.4 ? poolClean : poolMixed)[length] ?? []
                     for row in pool {
                         var bonus = 0
@@ -2991,7 +3023,8 @@ final class Engine {
                 }
             }
             expandMs += (CFAbsoluteTimeGetCurrent() - expandT0) * 1000
-            if i + 1 <= syllables, !dp[i + 1].isEmpty {
+            if i + 1 > reuseSyllables, i + 1 <= syllables,
+               !dp[i + 1].isEmpty {
                 if allowCorrection {
                     let clean = dp[i + 1].filter { !$0.4 }
                         .sorted { $0.0 > $1.0 }
@@ -3012,6 +3045,7 @@ final class Engine {
         // without this term that count was recorded but never
         // read. Corrected sentences get no such term: the buffer
         // is the mistyped code.
+        lastBeam = (buffer, allowCorrection, dp)
         PerfLog.recordStage("beam-rows", CFAbsoluteTimeGetCurrent() - rowsMs / 1000)
         PerfLog.recordStage("beam-expand", CFAbsoluteTimeGetCurrent() - expandMs / 1000)
         var seenClean = Set<String>()
@@ -3104,6 +3138,7 @@ final class Engine {
             // Many rows dropped at once: forget everything derived.
             candidateCache.removeAll()
             segmentRowsCache.removeAll()
+                lastBeam = nil
             correctedRowsCache.removeAll()
             assocCache.removeAll()
         }
@@ -3296,6 +3331,7 @@ final class Engine {
         }
         candidateCache.removeAll()
         segmentRowsCache.removeAll()
+                lastBeam = nil
         correctedRowsCache.removeAll()
         assocCache.removeAll()
         persistNowUnlocked()
@@ -3419,6 +3455,7 @@ final class Engine {
             // are stale.
             candidateCache.removeAll()
         segmentRowsCache.removeAll()
+                lastBeam = nil
         correctedRowsCache.removeAll()
         }
     }
@@ -3503,6 +3540,7 @@ final class Engine {
             $0.words.contains(wordHash) || $0.codes.contains(codeHash)
         }
         segmentRowsCache[code] = nil
+        lastBeam = nil
         schedulePersist()
     }
 
@@ -3555,6 +3593,7 @@ final class Engine {
         let codeHash = code.hashValue
         candidateCache.removeAll { $0.codes.contains(codeHash) }
         segmentRowsCache[code] = nil
+        lastBeam = nil
         schedulePersist()
     }
 
