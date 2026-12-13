@@ -2891,13 +2891,15 @@ final class Engine {
                                 + codeBoost(code, $0.0)
                                 - Self.boundaryCost) }
                     .sorted { $0.1 > $1.1 }
-                // Keep 6 rows per length (was 8): eval top1/top5
-                // unchanged at keep=5, expansions down ~38%.
-                var kept = Array(ranked.prefix(6))
+                // Keep per length 4/5/4/4 (was 6 flat): eval
+                // top1 unchanged, top5 215->216, expansions
+                // down ~37%.
+                let keepCount = length == 2 ? 5 : 4
+                var kept = Array(ranked.prefix(keepCount))
                 if let learned = rankedPhrases(for: code).first,
                    !kept.contains(where: { $0.0 == learned.text }),
                    let row = ranked.first(where: { $0.0 == learned.text }) {
-                    if kept.count >= 6 { kept.removeLast() }
+                    if kept.count >= keepCount { kept.removeLast() }
                     kept.append(row)
                 }
                 rowsByLength[length] = kept
