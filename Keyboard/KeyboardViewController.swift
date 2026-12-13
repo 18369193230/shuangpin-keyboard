@@ -3425,7 +3425,7 @@ final class KeyboardViewController: UIInputViewController {
         cloudTask = Task { [weak self] in
             // 120ms debounce: skip buffers the user is still
             // typing through.
-            try? await Task.sleep(nanoseconds: 120_000_000)
+            try? await Task.sleep(nanoseconds: 250_000_000)
             // A newer buffer cancels this task; the generation
             // and buffer are re-checked on the main actor when
             // the response lands.
@@ -3547,7 +3547,7 @@ final class KeyboardViewController: UIInputViewController {
             self?.runRerank()
         }
         rerankWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12,
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.30,
                                       execute: work)
     }
 
@@ -3556,7 +3556,12 @@ final class KeyboardViewController: UIInputViewController {
         let generation = rerankGeneration
         pendingRerank = nil
         let snapshot = buffer
+        // Heat: inference is the main sustained CPU load while
+        // typing. When the device is already hot, skip it --
+        // engine order stands until it cools down.
+        let thermal = ProcessInfo.processInfo.thermalState
         guard localRerankEnabled, hasFullAccess,
+              thermal != .serious, thermal != .critical,
               snapshot.count >= 4, candidatesBuffer == snapshot,
               candidates.count > 1 else { return }
         let head = Array(candidates.prefix(16))
