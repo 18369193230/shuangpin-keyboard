@@ -395,11 +395,7 @@ private var rerankWork: DispatchWorkItem?
     private var gapPanActive = false
     private var gapPanBeganAt: Date?
     private var gapPanIgnored = false
-    private var hapticIntensity: Double = {
-        let defaults = UserDefaults.standard
-        return defaults.object(forKey: "haptic_intensity") == nil
-            ? 0.75 : defaults.double(forKey: "haptic_intensity")
-    }()
+    private var hapticIntensity: Double = Settings.hapticIntensity
 
     private let topBar = UIView()
     private let toolbarStack = UIStackView()
@@ -476,7 +472,7 @@ private var rerankWork: DispatchWorkItem?
         super.viewDidLoad()
         view.backgroundColor = UIColor(white: 0, alpha: 0.01)
         view.isMultipleTouchEnabled = true
-        let savedHeight = UserDefaults.standard.double(forKey: "kb_height")
+        let savedHeight = Settings.keyboardHeight
         let clamped = savedHeight > 0 ? min(max(savedHeight, 260), 360) : 302
         let height = view.heightAnchor.constraint(equalToConstant: clamped)
         heightConstraint = height
@@ -529,6 +525,11 @@ private var rerankWork: DispatchWorkItem?
         // A touch lost across hide/panel switch must not leave the
         // touch-down count stuck > 0.
         pendingTouchDownCount = 0
+        // Settings now live in the host app; pick up changes
+        // made there. Cached reads only after this point.
+        Settings.refresh()
+        hapticIntensity = Settings.hapticIntensity
+        runPendingRequests()
         applyLeavesSetting()
         hapticGenerator.prepare()
         // History is decoded off the main thread; captures made before
@@ -2986,10 +2987,65 @@ private var rerankWork: DispatchWorkItem?
 
     private func applyLeavesSetting() {
         leavesView.setStyle(.saved)
-        if UserDefaults.standard.bool(forKey: "falling_leaves") {
+        if Settings.fallingLeaves {
             leavesView.start()
         } else {
             leavesView.stop()
+        }
+    }
+
+    /// Requests the host app queued in shared settings:
+    /// dictionary files and the model live in this
+    /// container, so the app only sets flags and the
+    /// keyboard executes them on appear.
+    private func runPendingRequests() {
+        if Settings.pendingModelDownload {
+            Settings.pendingModelDownload = false
+            VimeMLReranker.shared.refreshState()
+            if VimeMLReranker.shared.state == .notDownloaded
+                || VimeMLReranker.shared.state == .updateAvailable {
+                VimeMLReranker.shared.downloadModel()
+            }
+        }
+        let bulk = Settings.pendingBulkImport
+        if !bulk.isEmpty {
+            Settings.pendingBulkImport = []
+            ClipboardStore.shared.addMany(bulk)
+        }
+        guard Settings.pendingDictionaryUpdate, hasFullAccess
+        else { return }
+        Settings.pendingDictionaryUpdate = false
+        Engine.shared.fetchCatalog { result in
+            guard case .success(let dictionaries) = result
+            else { return }
+            let needsBase = !Engine.shared.hasDictionary
+            var pending: [CloudDictionary] = []
+            if needsBase, let base = dictionaries.first(
+                where: { !$0.isAddon }) {
+                pending.append(base)
+            } else {
+                pending += dictionaries.filter {
+                    !$0.isAddon
+                        && Engine.shared.importedVersion($0) != nil
+                        && Engine.shared.importedVersion($0) != $0.version
+                }
+            }
+            pending += dictionaries.filter {
+                $0.isAddon
+                    && Engine.shared.importedVersion($0) != $0.version
+            }
+            func step(_ index: Int) {
+                guard index < pending.count else { return }
+                if pending[index].isAddon,
+                   !Engine.shared.hasDictionary {
+                    step(index + 1)
+                    return
+                }
+                Engine.shared.importDictionary(pending[index]) { _ in
+                    step(index + 1)
+                }
+            }
+            step(0)
         }
     }
 
@@ -2998,39 +3054,13 @@ private var rerankWork: DispatchWorkItem?
         panelView.onIntensityChanged = { [weak self] value in
             guard let self else { return }
             self.hapticIntensity = value
-            UserDefaults.standard.set(value, forKey: "haptic_intensity")
+            Settings.hapticIntensity = value
             self.feedback()
         }
         panelView.onHeightChanged = { [weak self] value in
             let clamped = min(max(value, 260), 360)
             self?.heightConstraint?.constant = clamped
             self?.maxHeightConstraint?.constant = clamped
-        }
-        panelView.onLeavesChanged = { [weak self] _ in
-            self?.applyLeavesSetting()
-        }
-        panelView.onLeavesStyleChanged = { [weak self] _ in
-            self?.applyLeavesSetting()
-        }
-        panelView.onCloudCandidatesChanged = { [weak self] enabled in
-            guard let self, !enabled else { return }
-            // Stop any in-flight lookup and drop stored cloud
-            // words; ones already merged leave on the next local
-            // refresh, which no longer re-merges them.
-            self.cloudTask?.cancel()
-            self.cloudGeneration &+= 1
-            self.cloudBuffer = nil
-            self.cloudCandidates = []
-        }
-        panelView.onLocalRerankChanged = { [weak self] enabled in
-            guard let self else { return }
-            self.rerankGeneration &+= 1
-            self.pendingRerank = nil
-            if !enabled {
-                // Free the model's memory right away; the
-                // compiled package stays cached on disk.
-                VimeMLReranker.shared.release()
-            }
         }
         return panelView
     }
@@ -3439,9 +3469,7 @@ private var rerankWork: DispatchWorkItem?
     // MARK: - Cloud candidates
 
     private var cloudCandidatesEnabled: Bool {
-        // Default on: only an explicit off in settings disables.
-        UserDefaults.standard.object(forKey: "cloud_candidates")
-            as? Bool ?? true
+        Settings.cloudCandidates
     }
 
     /// Debounced cloud lookup for the current buffer. Local
@@ -3572,9 +3600,7 @@ private var rerankWork: DispatchWorkItem?
     // MARK: - Local model rerank
 
     private var localRerankEnabled: Bool {
-        // Default on: only an explicit off in settings disables.
-        UserDefaults.standard.object(forKey: "local_rerank")
-            as? Bool ?? true
+        Settings.localRerank
     }
 
     /// Rerank the head of the candidate list with the on-device

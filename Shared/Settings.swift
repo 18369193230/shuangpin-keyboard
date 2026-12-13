@@ -1,0 +1,152 @@
+import Foundation
+
+/// User settings shared between the host app and the keyboard
+/// through the App Group suite. Settings UI lives in the host
+/// app (keyboard height / haptics stay in the gear panel);
+/// both sides read and write through here.
+///
+/// The keyboard reads cached values only: refresh() runs when
+/// the keyboard appears, never on the per-key path. Writes
+/// update the cache immediately.
+enum Settings {
+    /// BariStore appends the team identifier to the app group
+    /// when resigning (group.com.bianyuan.shuangpin.<TEAM>),
+    /// so probe candidates derived from our bundle id and
+    /// keep the first whose container actually exists.
+    static let groupID: String? = {
+        let base = "group.com.bianyuan.shuangpin"
+        var candidates = [base]
+        if let bundleID = Bundle.main.bundleIdentifier {
+            for part in bundleID.split(separator: ".")
+            where part.count == 10
+                && part.allSatisfy({ $0.isLetter || $0.isNumber }) {
+                candidates.append(base + "." + part)
+                candidates.append("group." + part
+                                  + ".com.bianyuan.shuangpin")
+            }
+        }
+        return candidates.first {
+            FileManager.default.containerURL(
+                forSecurityApplicationGroupIdentifier: $0) != nil
+        }
+    }()
+
+    static var defaults: UserDefaults {
+        if let groupID, let suite = UserDefaults(suiteName: groupID) {
+            return suite
+        }
+        return .standard
+    }
+
+    private static let migratedKeys = [
+        "cloud_candidates", "local_rerank",
+        "falling_leaves", "falling_leaves_style",
+        "kb_height", "haptic_intensity",
+    ]
+
+    /// One-time copy of pre-App-Group settings from the
+    /// keyboard's standard defaults into the shared suite.
+    /// Old values are kept, not deleted; a key already in the
+    /// suite (set from the app) always wins.
+    static func migrateIfNeeded() {
+        guard groupID != nil else { return }
+        let suite = defaults
+        for key in migratedKeys where suite.object(forKey: key) == nil {
+            if let value = UserDefaults.standard.object(forKey: key) {
+                suite.set(value, forKey: key)
+            }
+        }
+    }
+
+    // MARK: - Cached values (keyboard per-key path)
+
+    private static var cache: [String: Any] = [:]
+    private static var cacheLoaded = false
+
+    /// Reload the cache from the suite. Cheap (six keys);
+    /// call on keyboard appear / app settings display.
+    static func refresh() {
+        migrateIfNeeded()
+        let suite = defaults
+        var fresh: [String: Any] = [:]
+        for key in migratedKeys {
+            if let value = suite.object(forKey: key) {
+                fresh[key] = value
+            }
+        }
+        cache = fresh
+        cacheLoaded = true
+    }
+
+    private static func cached(_ key: String) -> Any? {
+        if !cacheLoaded { refresh() }
+        return cache[key]
+    }
+
+    private static func write(_ value: Any, _ key: String) {
+        defaults.set(value, forKey: key)
+        cache[key] = value
+        cacheLoaded = true
+    }
+
+    // Default on: only an explicit off disables.
+    static var cloudCandidates: Bool {
+        get { cached("cloud_candidates") as? Bool ?? true }
+        set { write(newValue, "cloud_candidates") }
+    }
+
+    static var localRerank: Bool {
+        get { cached("local_rerank") as? Bool ?? true }
+        set { write(newValue, "local_rerank") }
+    }
+
+    static var fallingLeaves: Bool {
+        get { cached("falling_leaves") as? Bool ?? false }
+        set { write(newValue, "falling_leaves") }
+    }
+
+    static var fallingLeavesStyle: String {
+        get { cached("falling_leaves_style") as? String ?? "maple" }
+        set { write(newValue, "falling_leaves_style") }
+    }
+
+    /// 0 = unset (caller applies its default).
+    static var keyboardHeight: Double {
+        get { (cached("kb_height") as? NSNumber)?.doubleValue ?? 0 }
+        set { write(newValue, "kb_height") }
+    }
+
+    static var hapticIntensity: Double {
+        get { (cached("haptic_intensity") as? NSNumber)?.doubleValue
+            ?? 0.75 }
+        set { write(newValue, "haptic_intensity") }
+    }
+
+    // MARK: - Pending requests (app -> keyboard)
+    //
+    // Dictionary files and the model live in the keyboard
+    // container, so the app cannot install them itself yet.
+    // The app sets a request flag; the keyboard executes it
+    // on next appear and clears it.
+
+    static var pendingDictionaryUpdate: Bool {
+        get { defaults.bool(forKey: "pending_dict_update") }
+        set { defaults.set(newValue, forKey: "pending_dict_update") }
+    }
+
+    static var pendingModelDownload: Bool {
+        get { defaults.bool(forKey: "pending_model_download") }
+        set { defaults.set(newValue, forKey: "pending_model_download") }
+    }
+
+    static var pendingBulkImport: [String] {
+        get { defaults.stringArray(forKey: "pending_bulk_import") ?? [] }
+        set {
+            if newValue.isEmpty {
+                defaults.removeObject(forKey: "pending_bulk_import")
+            } else {
+                defaults.set(newValue, forKey: "pending_bulk_import")
+            }
+        }
+    }
+}

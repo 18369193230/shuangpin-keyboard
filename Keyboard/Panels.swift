@@ -852,41 +852,36 @@ enum Calculator {
 }
 
 // MARK: - Settings panel
+//
+// Only keyboard height and haptics remain here; every other
+// setting moved to the host app (shared via App Group).
 
 final class SettingsPanelView: UIView {
     var onIntensityChanged: ((Double) -> Void)?
     var onHeightChanged: ((Double) -> Void)?
-    var onLeavesChanged: ((Bool) -> Void)?
-    var onLeavesStyleChanged: ((FallingLeavesStyle) -> Void)?
-    var onCloudCandidatesChanged: ((Bool) -> Void)?
-    var onLocalRerankChanged: ((Bool) -> Void)?
 
     private let slider = UISlider()
     private let valueLabel = UILabel()
-    private let dictionaryStatusLabel = UILabel()
-    private let checkUpdateButton = UIButton(type: .system)
-    private let dictionaryStack = UIStackView()
-    private let hasFullAccess: Bool
-    private var catalog: [CloudDictionary] = []
-    // True while a check-for-updates run or a row import is in
-    // flight. Imports run strictly one at a time (Engine also
-    // guards this); the flag keeps the other entry point from
-    // starting a second import that would only fail as busy.
-    // Shared across panel instances: leaving the panel mid-import
-    // and coming back creates a fresh panel, and it must still
-    // know an import is running instead of starting a second one
-    // that bounces off Engine's guard with a misleading error.
-    // Every exit path below clears it, including the weak-self
-    // early returns, so it cannot stick on.
-    private static var dictionaryUpdateInFlight = false
-    private var isUpdatingDictionaries: Bool {
-        get { Self.dictionaryUpdateInFlight }
-        set { Self.dictionaryUpdateInFlight = newValue }
-    }
 
     init(intensity: Double, hasFullAccess: Bool) {
-        self.hasFullAccess = hasFullAccess
         super.init(frame: .zero)
+
+        let heightTitle = UILabel()
+        heightTitle.text = "键盘高度"
+        heightTitle.font = .systemFont(ofSize: 16, weight: .medium)
+        let heightSlider = UISlider()
+        heightSlider.minimumValue = 260
+        heightSlider.maximumValue = 360
+        let savedHeight = Settings.keyboardHeight
+        heightSlider.value = Float(savedHeight > 0 ? savedHeight : 302)
+        heightSlider.addAction(UIAction { [weak self] action in
+            guard let slider = action.sender as? UISlider else { return }
+            self?.onHeightChanged?(Double(slider.value))
+        }, for: .valueChanged)
+        heightSlider.addAction(UIAction { action in
+            guard let slider = action.sender as? UISlider else { return }
+            Settings.keyboardHeight = Double(slider.value)
+        }, for: [.touchUpInside, .touchUpOutside, .touchCancel])
 
         let title = UILabel()
         title.text = "震动强度"
@@ -896,196 +891,17 @@ final class SettingsPanelView: UIView {
         valueLabel.textAlignment = .right
         let titleRow = UIStackView(arrangedSubviews: [title, valueLabel])
         titleRow.axis = .horizontal
-
         slider.minimumValue = 0
         slider.maximumValue = 1
         slider.value = Float(intensity)
-        slider.addTarget(self, action: #selector(sliderChanged), for: .valueChanged)
+        slider.addTarget(self, action: #selector(sliderChanged),
+                         for: .valueChanged)
 
-        let dictionaryTitle = UILabel()
-        dictionaryTitle.text = "词库"
-        dictionaryTitle.font = .systemFont(ofSize: 16, weight: .medium)
-        dictionaryStatusLabel.font = .systemFont(ofSize: 14)
-        dictionaryStatusLabel.textColor = .secondaryLabel
-        dictionaryStatusLabel.textAlignment = .right
-        checkUpdateButton.setTitle("检查更新", for: .normal)
-        checkUpdateButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
-        checkUpdateButton.setTitleColor(.white, for: .normal)
-        checkUpdateButton.backgroundColor = .systemGreen
-        checkUpdateButton.layer.cornerRadius = 12
-        checkUpdateButton.contentEdgeInsets = UIEdgeInsets(
-            top: 4, left: 12, bottom: 4, right: 12)
-        checkUpdateButton.addAction(UIAction { [weak self] _ in
-            self?.checkForUpdates()
-        }, for: .touchUpInside)
-        let dictionaryRow = UIStackView(
-            arrangedSubviews: [dictionaryTitle, dictionaryStatusLabel,
-                               checkUpdateButton])
-        dictionaryRow.axis = .horizontal
-        dictionaryRow.spacing = 10
-        dictionaryRow.alignment = .center
-
-        dictionaryStack.axis = .vertical
-        dictionaryStack.spacing = 6
-
-        let llmTitle = UILabel()
-        llmTitle.text = "大模型联想"
-        llmTitle.font = .systemFont(ofSize: 16, weight: .medium)
-        let llmStatus = UILabel()
-        let llmConfig = LLMConfig.load()
-        llmStatus.text = llmConfig.isReady
-            ? "已开启 · \(llmConfig.model)" : "未开启，在 App 里配置"
-        llmStatus.font = .systemFont(ofSize: 14)
-        llmStatus.textColor = .secondaryLabel
-        llmStatus.textAlignment = .right
-        let llmRow = UIStackView(arrangedSubviews: [llmTitle, llmStatus])
-        llmRow.axis = .horizontal
-        let importButton = UIButton(type: .system)
-        importButton.setTitle("从剪贴板导入大模型配置", for: .normal)
-        importButton.titleLabel?.font = .systemFont(ofSize: 14)
-        importButton.contentHorizontalAlignment = .left
-        importButton.addAction(UIAction { _ in
-            let text = UIPasteboard.general.string ?? ""
-            if LLMConfig.importJSON(text) {
-                // The exported JSON contains the API key; do not leave
-                // it sitting on the system pasteboard after import.
-                if UIPasteboard.general.string == text {
-                    UIPasteboard.general.string = ""
-                }
-                let config = LLMConfig.load()
-                llmStatus.text = config.isReady
-                    ? "已开启 · \(config.model)" : "已导入，未开启"
-            } else {
-                llmStatus.text = "剪贴板里没有配置"
-            }
-        }, for: .touchUpInside)
-
-        let cloudTitle = UILabel()
-        cloudTitle.text = "云端候选"
-        cloudTitle.font = .systemFont(ofSize: 16, weight: .medium)
-        let cloudSwitch = UISwitch()
-        // Default on: only an explicit off disables.
-        cloudSwitch.isOn = UserDefaults.standard
-            .object(forKey: "cloud_candidates") as? Bool ?? true
-        cloudSwitch.addAction(UIAction { [weak self] action in
-            guard let toggle = action.sender as? UISwitch else { return }
-            UserDefaults.standard.set(toggle.isOn,
-                                      forKey: "cloud_candidates")
-            self?.onCloudCandidatesChanged?(toggle.isOn)
-        }, for: .valueChanged)
-        let cloudSpacer = UIView()
-        cloudSpacer.setContentHuggingPriority(.defaultLow,
-                                              for: .horizontal)
-        let cloudRow = UIStackView(
-            arrangedSubviews: [cloudTitle, cloudSpacer, cloudSwitch])
-        cloudRow.axis = .horizontal
-        cloudRow.alignment = .center
-        let cloudHint = UILabel()
-        cloudHint.text = "本地词库没有的词从服务器补，只发送当前拼音码"
-        cloudHint.font = .systemFont(ofSize: 12)
-        cloudHint.textColor = .secondaryLabel
-        cloudHint.numberOfLines = 0
-
-        let rerankTitle = UILabel()
-        rerankTitle.text = "本地模型重排"
-        rerankTitle.font = .systemFont(ofSize: 16, weight: .medium)
-        let rerankSwitch = UISwitch()
-        // Default on: only an explicit off disables.
-        rerankSwitch.isOn = UserDefaults.standard
-            .object(forKey: "local_rerank") as? Bool ?? true
-        rerankSwitch.addAction(UIAction { [weak self] action in
-            guard let toggle = action.sender as? UISwitch else { return }
-            UserDefaults.standard.set(toggle.isOn,
-                                      forKey: "local_rerank")
-            self?.onLocalRerankChanged?(toggle.isOn)
-        }, for: .valueChanged)
-        let rerankSpacer = UIView()
-        rerankSpacer.setContentHuggingPriority(.defaultLow,
-                                               for: .horizontal)
-        let rerankRow = UIStackView(
-            arrangedSubviews: [rerankTitle, rerankSpacer, rerankSwitch])
-        rerankRow.axis = .horizontal
-        rerankRow.alignment = .center
-        let rerankHint = UILabel()
-        rerankHint.text = "本地小模型按上下文调整候选顺序，不发送任何数据"
-        rerankHint.font = .systemFont(ofSize: 12)
-        rerankHint.textColor = .secondaryLabel
-        rerankHint.numberOfLines = 0
-
-        // Download button with the progress bar inside it: the
-        // bar fills the button background as bytes arrive, the
-        // title carries the percentage.
-        let modelButton = UIButton(type: .system)
-        modelButton.titleLabel?.font = .systemFont(
-            ofSize: 15, weight: .medium)
-        modelButton.backgroundColor = .secondarySystemFill
-        modelButton.layer.cornerRadius = 10
-        modelButton.clipsToBounds = true
-        modelButton.heightAnchor.constraint(
-            equalToConstant: 44).isActive = true
-        let modelProgress = UIProgressView(
-            progressViewStyle: .default)
-        modelProgress.progressTintColor =
-            UIColor.systemGreen.withAlphaComponent(0.35)
-        modelProgress.trackTintColor = .clear
-        // The bar covers the whole button; without this it
-        // swallows every tap and retry looks dead.
-        modelProgress.isUserInteractionEnabled = false
-        modelProgress.translatesAutoresizingMaskIntoConstraints = false
-        modelButton.addSubview(modelProgress)
-        NSLayoutConstraint.activate([
-            modelProgress.leadingAnchor.constraint(
-                equalTo: modelButton.leadingAnchor),
-            modelProgress.trailingAnchor.constraint(
-                equalTo: modelButton.trailingAnchor),
-            modelProgress.centerYAnchor.constraint(
-                equalTo: modelButton.centerYAnchor),
-            modelProgress.heightAnchor.constraint(
-                equalTo: modelButton.heightAnchor)
-        ])
-        func renderModelState(_ state: VimeMLReranker.ModelState) {
-            switch state {
-            case .notDownloaded:
-                modelButton.setTitle("下载大模型（约23MB）",
-                                     for: .normal)
-                modelButton.isEnabled = true
-                modelProgress.progress = 0
-            case .updateAvailable:
-                modelButton.setTitle("更新大模型（约23MB）",
-                                     for: .normal)
-                modelButton.isEnabled = true
-                modelProgress.progress = 0
-            case .downloading(let fraction):
-                modelButton.setTitle(
-                    "下载中 \(Int(fraction * 100))%（点此重试）",
-                    for: .normal)
-                modelButton.isEnabled = true
-                modelProgress.progress = Float(fraction)
-            case .installing:
-                modelButton.setTitle("安装中…", for: .normal)
-                modelButton.isEnabled = false
-                modelProgress.progress = 1
-            case .ready:
-                modelButton.setTitle("大模型已就绪", for: .normal)
-                modelButton.isEnabled = false
-                modelProgress.progress = 1
-            case .failed(let message):
-                modelButton.setTitle(
-                    "下载失败，点此重试（\(message.prefix(40))）",
-                    for: .normal)
-                modelButton.isEnabled = true
-                modelProgress.progress = 0
-            }
-        }
-        renderModelState(VimeMLReranker.shared.state)
-        VimeMLReranker.shared.onStateChange = { state in
-            renderModelState(state)
-        }
-        VimeMLReranker.shared.refreshState()
-        modelButton.addAction(UIAction { _ in
-            VimeMLReranker.shared.downloadModel()
-        }, for: .touchUpInside)
-
+        let hint = UILabel()
+        hint.text = "词库更新、大模型、云端候选、落叶等设置在「自然双拼」App 里"
+        hint.font = .systemFont(ofSize: 13)
+        hint.textColor = .secondaryLabel
+        hint.numberOfLines = 0
 
         let perfButton = UIButton(type: .system)
         perfButton.setTitle("复制性能日志", for: .normal)
@@ -1095,84 +911,6 @@ final class SettingsPanelView: UIView {
             UIPasteboard.general.string = PerfLog.summary()
         }, for: .touchUpInside)
 
-        let heightTitle = UILabel()
-        heightTitle.text = "键盘高度"
-        heightTitle.font = .systemFont(ofSize: 16, weight: .medium)
-        let heightSlider = UISlider()
-        heightSlider.minimumValue = 260
-        heightSlider.maximumValue = 360
-        let savedHeight = UserDefaults.standard.double(forKey: "kb_height")
-        heightSlider.value = Float(savedHeight > 0 ? savedHeight : 302)
-        // Live height follows every tick; only the persistence waits
-        // for the finger to lift (one write instead of one per tick).
-        heightSlider.addAction(UIAction { [weak self] action in
-            guard let slider = action.sender as? UISlider else { return }
-            self?.onHeightChanged?(Double(slider.value))
-        }, for: .valueChanged)
-        heightSlider.addAction(UIAction { action in
-            guard let slider = action.sender as? UISlider else { return }
-            UserDefaults.standard.set(Double(slider.value), forKey: "kb_height")
-        }, for: [.touchUpInside, .touchUpOutside, .touchCancel])
-
-        // Bulk import: paste text with one item per line (or separated
-        // by a line of ---), each line becomes a clipboard entry.
-        // Built for migrating a big clipboard from another keyboard:
-        // tap each item into a note there, copy all, import here.
-        let bulkButton = UIButton(type: .system)
-        bulkButton.setTitle("从剪贴板批量导入（每行一条）", for: .normal)
-        bulkButton.titleLabel?.font = .systemFont(ofSize: 14)
-        bulkButton.contentHorizontalAlignment = .left
-        bulkButton.addAction(UIAction { _ in
-            let text = UIPasteboard.general.string ?? ""
-            let separator = text.contains("\n---\n") ? "\n---\n" : "\n"
-            let lines = text.components(separatedBy: separator)
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-            guard !lines.isEmpty else {
-                bulkButton.setTitle("剪贴板是空的", for: .normal)
-                return
-            }
-            ClipboardStore.shared.addMany(lines)
-            bulkButton.setTitle("已导入 \(lines.count) 条", for: .normal)
-        }, for: .touchUpInside)
-
-        let leavesTitle = UILabel()
-        leavesTitle.text = "落叶效果"
-        leavesTitle.font = .systemFont(ofSize: 16, weight: .medium)
-        let leavesSwitch = UISwitch()
-        leavesSwitch.isOn = UserDefaults.standard.bool(forKey: "falling_leaves")
-        // Style picker, only shown while the effect is on.
-        let leavesStyleSegment = UISegmentedControl(
-            items: FallingLeavesStyle.allCases.map(\.title))
-        leavesStyleSegment.selectedSegmentIndex =
-            FallingLeavesStyle.allCases.firstIndex(of: .saved) ?? 0
-        leavesStyleSegment.isHidden = !leavesSwitch.isOn
-        leavesStyleSegment.addAction(UIAction { [weak self] action in
-            guard let segment = action.sender as? UISegmentedControl,
-                  FallingLeavesStyle.allCases.indices
-                    .contains(segment.selectedSegmentIndex) else { return }
-            let style = FallingLeavesStyle
-                .allCases[segment.selectedSegmentIndex]
-            UserDefaults.standard.set(style.rawValue,
-                                      forKey: "falling_leaves_style")
-            self?.onLeavesStyleChanged?(style)
-        }, for: .valueChanged)
-        leavesSwitch.addAction(UIAction { [weak self] action in
-            guard let toggle = action.sender as? UISwitch else { return }
-            UserDefaults.standard.set(toggle.isOn, forKey: "falling_leaves")
-            leavesStyleSegment.isHidden = !toggle.isOn
-            self?.onLeavesChanged?(toggle.isOn)
-        }, for: .valueChanged)
-        let leavesSpacer = UIView()
-        leavesSpacer.setContentHuggingPriority(.defaultLow,
-                                                for: .horizontal)
-        let leavesRow = UIStackView(
-            arrangedSubviews: [leavesTitle, leavesSpacer, leavesSwitch])
-        leavesRow.axis = .horizontal
-        leavesRow.alignment = .center
-
-        // Grouped layout: small spacing inside a group, large
-        // spacing between groups. Order and callbacks unchanged.
         func group(_ name: String, _ views: [UIView]) -> UIStackView {
             let header = UILabel()
             header.text = name
@@ -1194,14 +932,9 @@ final class SettingsPanelView: UIView {
         }
         let stack = UIStackView(arrangedSubviews: [
             group("外观与手感", [heightTitle, heightSlider,
-                                titleRow, slider,
-                                leavesRow, leavesStyleSegment]),
-            group("词库", [dictionaryRow, dictionaryStack]),
-            group("大模型", [llmRow, importButton,
-                             cloudRow, cloudHint,
-                             rerankRow, rerankHint, modelButton]),
-            group("剪贴板", [bulkButton]),
-            group("性能", [perfButton])
+                                titleRow, slider]),
+            group("性能", [perfButton]),
+            hint
         ])
         stack.axis = .vertical
         stack.spacing = 20
@@ -1228,322 +961,20 @@ final class SettingsPanelView: UIView {
                 equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -40)
         ])
         updateValueLabel()
-        // Catalog is only fetched when the user taps 检查更新.
-        dictionaryStatusLabel.text = isUpdatingDictionaries
-            ? "正在导入词库，请稍候"
-            : Engine.shared.hasDictionary ? "" : "未导入"
-        let hint = UILabel()
-        hint.text = "点「检查更新」查看并导入云端词库更新"
-        hint.font = .systemFont(ofSize: 14)
-        hint.textColor = .secondaryLabel
-        dictionaryStack.addArrangedSubview(hint)
     }
 
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
 
     private func updateValueLabel() {
-        valueLabel.text = slider.value <= 0.01 ? "关闭" : "\(Int(slider.value * 100))%"
+        valueLabel.text = slider.value <= 0.01
+            ? "关闭" : "\(Int(slider.value * 100))%"
     }
 
     @objc private func sliderChanged() {
         updateValueLabel()
         onIntensityChanged?(Double(slider.value))
-    }
-
-    // MARK: Dictionary import
-
-    /// Manual update check: fetch the catalog, then sequentially
-    /// import/merge everything with a newer version — base
-    /// dictionaries first, then addon packs. With no base
-    /// dictionary yet (first install), the base is imported first
-    /// in the same run so addons have something to merge into;
-    /// one tap sets everything up.
-    private func checkForUpdates() {
-        guard hasFullAccess else {
-            dictionaryStatusLabel.text = "需开启完全访问"
-            return
-        }
-        guard !isUpdatingDictionaries else {
-            dictionaryStatusLabel.text = "正在导入词库，请稍候"
-            return
-        }
-        isUpdatingDictionaries = true
-        checkUpdateButton.isEnabled = false
-        checkUpdateButton.setTitle("检查中…", for: .normal)
-        dictionaryStatusLabel.text = ""
-        Engine.shared.fetchCatalog { [weak self] result in
-            guard let self else {
-                // Panel left before the catalog arrived; no import
-                // was started, so release the shared flag.
-                Self.dictionaryUpdateInFlight = false
-                return
-            }
-            switch result {
-            case .failure(let error):
-                self.isUpdatingDictionaries = false
-                self.checkUpdateButton.isEnabled = true
-                self.checkUpdateButton.setTitle("检查更新", for: .normal)
-                self.dictionaryStatusLabel.text =
-                    "读取失败：\(error.localizedDescription)。请检查网络后重试"
-            case .success(let dictionaries):
-                self.catalog = dictionaries
-                let needsBase = !Engine.shared.hasDictionary
-                // First install: prefer a base already on disk at
-                // the catalog version (reused, or re-downloaded by
-                // Engine if the file is corrupt), else the first
-                // base in the catalog. Other bases are not pulled
-                // in behind the user's back.
-                let baseToInstall = needsBase
-                    ? (dictionaries.first {
-                           !$0.isAddon
-                               && Engine.shared.importedVersion($0)
-                                   == $0.version
-                       } ?? dictionaries.first { !$0.isAddon })
-                    : nil
-                let pendingBases = needsBase
-                    ? (baseToInstall.map { [$0] } ?? [])
-                    : dictionaries.filter {
-                        !$0.isAddon
-                            && Engine.shared.importedVersion($0) != nil
-                            && Engine.shared.importedVersion($0) != $0.version
-                    }
-                let pendingAddons = dictionaries.filter {
-                    $0.isAddon
-                        && Engine.shared.importedVersion($0) != $0.version
-                }
-                var pending = pendingBases + pendingAddons
-                self.reloadDictionaryRows()
-                // Catalog has addons but no base and none is
-                // installed: the addons would all be skipped in
-                // the queue below and the run would report a fake
-                // "已更新 0 个词库". Say what is actually wrong.
-                guard !(needsBase && baseToInstall == nil) else {
-                    self.isUpdatingDictionaries = false
-                    self.checkUpdateButton.isEnabled = true
-                    self.checkUpdateButton.setTitle("检查更新", for: .normal)
-                    self.dictionaryStatusLabel.text =
-                        "未找到基础词库，请稍后重试"
-                    return
-                }
-                guard !pending.isEmpty else {
-                    self.isUpdatingDictionaries = false
-                    self.checkUpdateButton.isEnabled = true
-                    self.checkUpdateButton.setTitle("检查更新", for: .normal)
-                    self.reloadDictionaryRows()
-                    self.dictionaryStatusLabel.text = needsBase
-                        ? "未找到基础词库，请稍后重试"
-                        : "已是最新"
-                    return
-                }
-                var updated = 0
-                var firstError: Error?
-                var attemptedAddons: Set<String> = []
-                func step(_ index: Int) {
-                    if index == pending.count {
-                        // A base update in this run can make an addon
-                        // pending that was current when the queue was
-                        // built (legacy installs without overlay
-                        // state). Pick those up in the same run
-                        // instead of waiting for the next manual
-                        // check; attempted addons are not retried.
-                        let newlyPending = dictionaries.filter {
-                            $0.isAddon
-                                && !attemptedAddons.contains($0.id)
-                                && Engine.shared.hasDictionary
-                                && Engine.shared.importedVersion($0)
-                                    != $0.version
-                        }
-                        if !newlyPending.isEmpty {
-                            pending += newlyPending
-                            step(index)
-                            return
-                        }
-                    }
-                    guard index < pending.count else {
-                        self.isUpdatingDictionaries = false
-                        self.checkUpdateButton.isEnabled = true
-                        self.checkUpdateButton.setTitle("检查更新", for: .normal)
-                        self.reloadDictionaryRows()
-                        if let firstError,
-                           (firstError as? Engine.EngineError) == .importBusy {
-                            // Another import is still running (e.g.
-                            // started before this panel existed);
-                            // that is not a failure or a network
-                            // problem.
-                            self.dictionaryStatusLabel.text =
-                                "正在导入词库，请稍候"
-                        } else {
-                            self.dictionaryStatusLabel.text = firstError.map {
-                                "更新失败：\($0.localizedDescription)。可稍后重试"
-                            } ?? "已更新 \(updated) 个词库"
-                        }
-                        return
-                    }
-                    // The base import ahead of this addon failed:
-                    // merging now could only fail the same way, so
-                    // skip it and keep the base error as the report.
-                    if pending[index].isAddon,
-                       !Engine.shared.hasDictionary {
-                        step(index + 1)
-                        return
-                    }
-                    if pending[index].isAddon {
-                        attemptedAddons.insert(pending[index].id)
-                    }
-                    self.dictionaryStatusLabel.text =
-                        "更新中 \(index + 1)/\(pending.count)…"
-                    Engine.shared.importDictionary(pending[index]) { result in
-                        switch result {
-                        case .success: updated += 1
-                        case .failure(let error):
-                            if firstError == nil { firstError = error }
-                        }
-                        step(index + 1)
-                    }
-                }
-                step(0)
-            }
-        }
-    }
-
-    private func reloadDictionaryRows() {
-        dictionaryStatusLabel.text = Engine.shared.hasDictionary ? "" : "未导入"
-        dictionaryStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        for dictionary in catalog {
-            let nameLabel = UILabel()
-            nameLabel.text = dictionary.name
-            nameLabel.font = .systemFont(ofSize: 15)
-            let detailLabel = UILabel()
-            let sizeText = dictionary.bytes < 1_048_576
-                ? "\(dictionary.bytes / 1024)KB"
-                : String(format: "%.0fMB",
-                         Double(dictionary.bytes) / 1_048_576)
-            detailLabel.text = String(
-                format: "%@ · %@ · %d 条",
-                dictionary.version, sizeText, dictionary.entries)
-            detailLabel.font = .systemFont(ofSize: 12)
-            detailLabel.textColor = .secondaryLabel
-            let labels = UIStackView(arrangedSubviews: [nameLabel, detailLabel])
-            labels.axis = .vertical
-            labels.spacing = 1
-
-            let button = UIButton(type: .system)
-            let imported = Engine.shared.importedVersion(dictionary)
-            // Addon packs take effect by merging into the base DB, so
-            // "merged at this version" counts as active for them.
-            let isActive = dictionary.isAddon
-                ? (imported == dictionary.version
-                   && Engine.shared.hasDictionary)
-                : (Engine.shared.activeDictionaryID == dictionary.id
-                   && Engine.shared.hasDictionary)
-            if isActive && imported == dictionary.version {
-                button.setTitle("已最新", for: .normal)
-                button.isEnabled = false
-            } else if isUpdatingDictionaries {
-                // An import run is in flight; row taps would only
-                // bounce off Engine's one-at-a-time guard.
-                button.setTitle(imported == nil ? "一键导入"
-                                : imported == dictionary.version ? "使用"
-                                : "云更新", for: .normal)
-                button.isEnabled = false
-            } else if imported == dictionary.version {
-                button.setTitle("使用", for: .normal)
-            } else if imported != nil {
-                button.setTitle("云更新", for: .normal)
-            } else {
-                button.setTitle("一键导入", for: .normal)
-            }
-            button.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
-            button.setTitleColor(.white, for: .normal)
-            button.setTitleColor(.white, for: .disabled)
-            button.backgroundColor = button.isEnabled
-                ? .systemGreen : .systemGray
-            button.layer.cornerRadius = 14
-            button.contentEdgeInsets = UIEdgeInsets(
-                top: 6, left: 14, bottom: 6, right: 14)
-            // Equal width for every row state （一键导入/云更新/
-            // 已最新/使用/导入中…), so the column lines up.
-            button.widthAnchor.constraint(
-                equalToConstant: 96).isActive = true
-            button.setContentHuggingPriority(
-                .required, for: .horizontal)
-            button.setContentCompressionResistancePriority(
-                .required, for: .horizontal)
-            button.addAction(UIAction { [weak self] _ in
-                self?.importDictionary(dictionary, button: button)
-            }, for: .touchUpInside)
-
-            let row = UIStackView(arrangedSubviews: [labels, button])
-            row.axis = .horizontal
-            row.alignment = .center
-            row.spacing = 10
-            dictionaryStack.addArrangedSubview(row)
-        }
-    }
-
-    private func importDictionary(_ dictionary: CloudDictionary, button: UIButton) {
-        guard !isUpdatingDictionaries else {
-            dictionaryStatusLabel.text = "正在导入词库，请稍候"
-            return
-        }
-        // An addon merges into the base DB; with no base yet,
-        // import the base first in the same tap instead of
-        // failing with "请先导入基础词库".
-        var queue = [dictionary]
-        if dictionary.isAddon, !Engine.shared.hasDictionary {
-            guard let base = catalog.first(where: {
-                !$0.isAddon
-                    && Engine.shared.importedVersion($0) == $0.version
-            }) ?? catalog.first(where: { !$0.isAddon }) else {
-                dictionaryStatusLabel.text =
-                    "请先点「检查更新」导入基础词库"
-                return
-            }
-            queue = [base, dictionary]
-        }
-        isUpdatingDictionaries = true
-        button.isEnabled = false
-        button.backgroundColor = .systemGray
-        func step(_ index: Int) {
-            guard index < queue.count else {
-                self.isUpdatingDictionaries = false
-                self.reloadDictionaryRows()
-                return
-            }
-            button.setTitle(queue[index].isAddon ? "导入中…"
-                            : "导入基础词库中…", for: .normal)
-            Engine.shared.importDictionary(queue[index]) { [weak self] result in
-                guard let self else {
-                    // Panel is gone; this import just finished and
-                    // the queue stops here, so release the flag.
-                    Self.dictionaryUpdateInFlight = false
-                    return
-                }
-                switch result {
-                case .success:
-                    step(index + 1)
-                case .failure(let error):
-                    // Stop the queue: an addon after a failed base
-                    // import could only fail again.
-                    self.isUpdatingDictionaries = false
-                    if (error as? Engine.EngineError) == .importBusy {
-                        // Another import is still running; not a
-                        // network problem. Rebuild the rows so the
-                        // button state matches reality.
-                        self.reloadDictionaryRows()
-                        self.dictionaryStatusLabel.text =
-                            "正在导入词库，请稍候"
-                    } else {
-                        button.isEnabled = true
-                        button.backgroundColor = .systemGreen
-                        button.setTitle("重试", for: .normal)
-                        self.dictionaryStatusLabel.text =
-                            "\(error.localizedDescription)。请检查网络后重试"
-                    }
-                }
-            }
-        }
-        step(0)
     }
 }
 

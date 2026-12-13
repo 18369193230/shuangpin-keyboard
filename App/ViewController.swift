@@ -32,6 +32,11 @@ private struct HomeView: View {
     @State private var testText = ""
     @State private var promptAlert: String?
     @State private var promptCopyStatus = ""
+    @State private var cloudCandidates = Settings.cloudCandidates
+    @State private var localRerank = Settings.localRerank
+    @State private var fallingLeaves = Settings.fallingLeaves
+    @State private var leavesStyle = Settings.fallingLeavesStyle
+    @State private var requestStatus = ""
 
     private var pageBackground: Color {
         colorScheme == .dark
@@ -83,6 +88,13 @@ private struct HomeView: View {
                                  title: "大模型提示词",
                                  subtitle: promptsCustomized
                                      ? "已自定义" : "默认")
+                        }
+                        NavigationLink {
+                            keyboardSettingsPage
+                        } label: {
+                            card(icon: "slider.horizontal.3",
+                                 title: "键盘设置",
+                                 subtitle: "词库、云端、落叶")
                         }
                         NavigationLink {
                             aboutPage
@@ -199,7 +211,7 @@ private struct HomeView: View {
                       systemImage: "keyboard")
                 Label("剪贴板、词库导入和大模型联想需要开启「完全访问」",
                       systemImage: "lock.open")
-                Label("安装包不带词库，打开键盘点齿轮一键导入",
+                Label("安装包不带词库，在「键盘设置」里点检查词库更新",
                       systemImage: "books.vertical")
             }
             .font(.subheadline)
@@ -362,6 +374,91 @@ private struct HomeView: View {
             } message: {
                 Text(promptAlert ?? "")
             }
+    }
+
+    private var keyboardSettingsPage: some View {
+        Form {
+            Section {
+                Button("检查词库更新") {
+                    Settings.pendingDictionaryUpdate = true
+                    requestStatus = "已记录，下次打开键盘时自动检查并导入"
+                }
+                Button("下载 / 更新本地大模型（约23MB）") {
+                    Settings.pendingModelDownload = true
+                    requestStatus = "已记录，下次打开键盘时自动下载"
+                }
+                Button("从剪贴板批量导入到剪贴板历史（每行一条）") {
+                    let text = UIPasteboard.general.string ?? ""
+                    let separator = text.contains("\n---\n")
+                        ? "\n---\n" : "\n"
+                    let lines = text.components(separatedBy: separator)
+                        .map { $0.trimmingCharacters(
+                            in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                    if lines.isEmpty {
+                        requestStatus = "剪贴板是空的"
+                    } else {
+                        Settings.pendingBulkImport = lines
+                        requestStatus = "已记录 \(lines.count) 条，下次打开键盘时导入"
+                    }
+                }
+                if !requestStatus.isEmpty {
+                    Text(requestStatus)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("词库与模型")
+            } footer: {
+                Text("词库和模型文件保存在键盘里，这里点完下次打开键盘自动执行。")
+            }
+            Section {
+                Toggle("云端候选", isOn: $cloudCandidates)
+                    .onChange(of: cloudCandidates) { value in
+                        Settings.cloudCandidates = value
+                    }
+                Toggle("本地模型重排", isOn: $localRerank)
+                    .onChange(of: localRerank) { value in
+                        Settings.localRerank = value
+                    }
+            } header: {
+                Text("候选")
+            } footer: {
+                Text("云端候选只发送当前拼音码；本地重排不发送任何数据。")
+            }
+            Section {
+                Toggle("落叶效果", isOn: $fallingLeaves)
+                    .onChange(of: fallingLeaves) { value in
+                        Settings.fallingLeaves = value
+                    }
+                if fallingLeaves {
+                    Picker("样式", selection: $leavesStyle) {
+                        Text("枫叶").tag("maple")
+                        Text("银杏").tag("ginkgo")
+                        Text("樱花").tag("sakura")
+                        Text("雪花").tag("snow")
+                        Text("柳叶").tag("willow")
+                        Text("混合").tag("mixed")
+                    }
+                    .onChange(of: leavesStyle) { value in
+                        Settings.fallingLeavesStyle = value
+                    }
+                }
+            } header: {
+                Text("外观")
+            } footer: {
+                Text("键盘高度和震动强度在键盘齿轮里调。")
+            }
+        }
+        .navigationTitle("键盘设置")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            Settings.refresh()
+            cloudCandidates = Settings.cloudCandidates
+            localRerank = Settings.localRerank
+            fallingLeaves = Settings.fallingLeaves
+            leavesStyle = Settings.fallingLeavesStyle
+        }
     }
 
     private var aboutPage: some View {

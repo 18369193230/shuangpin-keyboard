@@ -30,7 +30,7 @@ enum FallingLeavesStyle: String, CaseIterable {
 
     /// Style persisted by the settings panel; maple is the default.
     static var saved: FallingLeavesStyle {
-        let raw = UserDefaults.standard.string(forKey: "falling_leaves_style")
+        let raw: String? = Settings.fallingLeavesStyle
         return raw.flatMap(FallingLeavesStyle.init(rawValue:)) ?? .maple
     }
 
