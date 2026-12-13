@@ -164,6 +164,14 @@ enum PerfLog {
     /// Segmentation samples: buffer -> top candidates, so
     /// word-splitting patterns are visible in the same log.
     static var segSamples: [String] = []
+    static var stages: [String: [Double]] = [:]
+    static func recordStage(_ name: String, _ t0: CFAbsoluteTime) {
+        var list = stages[name] ?? []
+        record(&list, t0)
+        stages[name] = list
+    }
+    static var queryCount = 0
+    static var queryMs = 0.0
     static func recordSeg(buffer: String, top: [String]) {
         guard buffer.count >= 8, !top.isEmpty else { return }
         let line = "\(buffer) -> \(top.prefix(3).joined(separator: " / "))"
@@ -192,6 +200,9 @@ enum PerfLog {
                 line("compute<=24", compute[2]),
                 line("compute>24", compute[3])]
             .joined(separator: "\n")
+            + "\n" + stages.keys.sorted().map { line($0, stages[$0] ?? []) }
+                .joined(separator: "\n")
+            + String(format: "\nquery: n=%d total=%.1f ms", queryCount, queryMs)
             + "\n--- seg ---\n" + segSamples.joined(separator: "\n")
     }
 }

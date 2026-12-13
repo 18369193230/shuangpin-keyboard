@@ -1811,6 +1811,11 @@ final class Engine {
     }
 
     private func query(sql: String, bind: String, limit: Int) -> [(String, Int)] {
+        let perfT0 = CFAbsoluteTimeGetCurrent()
+        defer {
+            PerfLog.queryCount += 1
+            PerfLog.queryMs += (CFAbsoluteTimeGetCurrent() - perfT0) * 1000
+        }
         guard let db else { return [] }
         let stmt: OpaquePointer?
         if let cached = stmtCache[sql] {
@@ -2225,6 +2230,7 @@ final class Engine {
             // only re-rank fetched rows, so a learned word ranked
             // below the fetch limit by raw score never resurfaces.
             // 90 rows sorted per keystroke is noise next to beam.
+            var stageT0 = CFAbsoluteTimeGetCurrent()
             let exactRows = Array(boostedExact(exact(buffer, limit: 90)).prefix(30))
             // Adjacent-key typo correction (nihj / nihl -> 你好). Fuzzy
             // rows get NO personal-frequency boost and are capped below
@@ -2234,6 +2240,7 @@ final class Engine {
             if let bestExact = exactRows.first?.1 {
                 fuzzyRows = fuzzyRows.map { ($0.0, min($0.1, bestExact - 1)) }
             }
+            PerfLog.recordStage("exact+fuzzy", stageT0)
             if exactRows.count >= 5 { exactFifth = exactRows[4] }
             protectedTexts.formUnion(exactRows.map { $0.0 })
             // One beam pass: clean and corrected paths share the
@@ -2241,12 +2248,15 @@ final class Engine {
             // two passes re-ran the clean dp inside the correcting
             // beam, ~2.6x the clean expansions per keystroke; the
             // unified beam measures 1.60x (eval_rank.py --inject).
+            stageT0 = CFAbsoluteTimeGetCurrent()
             let beamResult: (clean: [(String, Int)],
                              corrected: [(String, Int)]) =
                 syllables >= 3
                 ? beamSentences(buffer, allowCorrection: true)
                 : (clean: syllables >= 2 ? bestSentences(buffer) : [],
                    corrected: [])
+            PerfLog.recordStage("beam", stageT0)
+            stageT0 = CFAbsoluteTimeGetCurrent()
             let sentences = beamResult.clean
             correctedSentences = beamResult.corrected
             cleanSentenceBest = sentences.first?.1
@@ -2314,6 +2324,7 @@ final class Engine {
                 for row in fuzzyRows { add(row.0, buffer.count, row.1) }
             }
             // Partial words: choose the first word, keep the rest composing.
+            stageT0 = CFAbsoluteTimeGetCurrent()
             if syllables >= 2 {
                 for length in stride(from: min(4, syllables - 1), through: 1, by: -1) {
                     let code = String(buffer.prefix(length * 2))
@@ -2340,6 +2351,7 @@ final class Engine {
                     }
                 }
             }
+            PerfLog.recordStage("partial", stageT0)
         }
         // Odd length: one letter into the next syllable. Candidates for
         // the completed part must still show (long sentences went blank
