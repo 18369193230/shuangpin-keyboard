@@ -351,7 +351,7 @@ private var rerankWork: DispatchWorkItem?
     /// measurement: double-pinyin is two keys a character, and
     /// ~200 characters a minute is about 150ms between keys.
     /// 140ms is that order of magnitude.
-    private static let stripDeferWindow: TimeInterval = 0.14
+    private static let stripDeferWindow: TimeInterval = 0.06
     private var lastKeyAt = Date.distantPast
     private var stripRefreshTimer: Timer?
     /// Candidate search runs here. The main thread only updates

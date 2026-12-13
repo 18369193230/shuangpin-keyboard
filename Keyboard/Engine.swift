@@ -2287,7 +2287,7 @@ final class Engine {
             // below the fetch limit by raw score never resurfaces.
             // 90 rows sorted per keystroke is noise next to beam.
             var stageT0 = CFAbsoluteTimeGetCurrent()
-            let exactRows = Array(boostedExact(exact(buffer, limit: 90)).prefix(30))
+            let exactRows = Array(boostedExact(exact(buffer, limit: 50)).prefix(30))
             // Adjacent-key typo correction (nihj / nihl -> 你好). Fuzzy
             // rows get NO personal-frequency boost and are capped below
             // the best exact match: a frequently picked 和 (he) must
