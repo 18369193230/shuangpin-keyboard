@@ -2887,7 +2887,8 @@ final class KeyboardViewController: UIInputViewController {
             guard let self else { return }
             self.commitBuffer()
             self.textDocumentProxy.insertText(text)
-            ClipboardStore.shared.add(text)
+            // No ClipboardStore.add here: picking an existing
+            // entry must not move it to the top of the history.
         }
         panelView.onPickWord = { [weak self] text in
             guard let self else { return }
