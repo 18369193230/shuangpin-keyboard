@@ -25,6 +25,12 @@ enum PerfLog {
     }
     static var queryCount = 0
     static var queryMs = 0.0
+    // Clipboard history size, published by ClipboardStore
+    // (keyboard only; the host app never sets these). Count
+    // and bytes are last-known when unloaded.
+    static var clipboardCount = 0
+    static var clipboardTextBytes = 0
+    static var clipboardLoaded = false
     static func recordSeg(buffer: String, top: [String]) {
         guard buffer.count >= 8, !top.isEmpty else { return }
         let line = "\(buffer) -> \(top.prefix(3).joined(separator: " / "))"
@@ -91,6 +97,12 @@ enum PerfLog {
         }
         return [appGroupLine,
                 String(format: "mem: %.1f MB", footprint),
+                String(format: "clipboard: items=%d textKB=%.0f "
+                    + "fileKB=%.0f loaded=%d",
+                    clipboardCount,
+                    Double(clipboardTextBytes) / 1024,
+                    Double(ClipboardHistory.fileSize) / 1024,
+                    clipboardLoaded ? 1 : 0),
                 line("key", key), line("strip", strip),
                 line("flush", flush), line("rerank", rerank),
                 line("compute<=8", compute[0]),

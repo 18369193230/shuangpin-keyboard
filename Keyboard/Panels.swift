@@ -263,7 +263,9 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
         // full access — still refreshes the empty-state label.
         let signature: String
         if showingPhrases {
-            signature = "p" + phrases.joined(separator: "\u{1}")
+            let list = phrases
+            signature = "p\(list.count)-\(list.first?.hashValue ?? 0)"
+                + "-\(list.last?.hashValue ?? 0)"
         } else if ClipboardStore.shared.items.isEmpty {
             signature = hasFullAccess ? "c-empty" : "c-noaccess"
         } else {
@@ -290,16 +292,20 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
     // sections several times per cell. Compute the split once per
     // (history revision, calendar day) and reuse it; the "N days ago"
     // title is still evaluated on every read, as before.
-    private var groupsCache: (today: [ClipboardItem],
-                              yesterday: [ClipboardItem],
-                              earlier: [ClipboardItem]) = ([], [], [])
+    // Index arrays into ClipboardStore.items, not copies of
+    // the items themselves: the strings are shared either
+    // way, but 5000 structs + three array buffers per panel
+    // open is pointless churn in a memory-capped extension.
+    private var groupsCache: (today: [Int],
+                              yesterday: [Int],
+                              earlier: [Int]) = ([], [], [])
     private var groupsCacheRevision = -1
     private var groupsCacheDayStart = Date.distantFuture
     private var groupsCacheDayEnd = Date.distantPast
 
-    private var sectionGroups: (today: [ClipboardItem],
-                                yesterday: [ClipboardItem],
-                                earlier: [ClipboardItem]) {
+    private var sectionGroups: (today: [Int],
+                                yesterday: [Int],
+                                earlier: [Int]) {
         let now = Date()
         let revision = ClipboardStore.shared.revision
         if revision == groupsCacheRevision,
@@ -307,13 +313,14 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
             return groupsCache
         }
         let calendar = Calendar.current
-        var today: [ClipboardItem] = []
-        var yesterday: [ClipboardItem] = []
-        var earlier: [ClipboardItem] = []
-        for item in ClipboardStore.shared.items {
-            if calendar.isDateInToday(item.date) { today.append(item) }
-            else if calendar.isDateInYesterday(item.date) { yesterday.append(item) }
-            else { earlier.append(item) }
+        var today: [Int] = []
+        var yesterday: [Int] = []
+        var earlier: [Int] = []
+        for (index, item) in ClipboardStore.shared.items.enumerated() {
+            if calendar.isDateInToday(item.date) { today.append(index) }
+            else if calendar.isDateInYesterday(item.date) {
+                yesterday.append(index)
+            } else { earlier.append(index) }
         }
         groupsCache = (today, yesterday, earlier)
         groupsCacheRevision = revision
@@ -328,18 +335,27 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
         return groupsCache
     }
 
-    private var sections: [(title: String, items: [ClipboardItem])] {
+    private var sections: [(title: String, indices: [Int])] {
         let calendar = Calendar.current
         let groups = sectionGroups
-        var result: [(String, [ClipboardItem])] = []
+        var result: [(String, [Int])] = []
         if !groups.today.isEmpty { result.append(("今天", groups.today)) }
-        if !groups.yesterday.isEmpty { result.append(("昨天", groups.yesterday)) }
+        if !groups.yesterday.isEmpty {
+            result.append(("昨天", groups.yesterday))
+        }
         if !groups.earlier.isEmpty {
+            let firstEarlier = ClipboardStore.shared
+                .items[groups.earlier[0]]
             let days = max(1, calendar.dateComponents(
-                [.day], from: groups.earlier[0].date, to: Date()).day ?? 1)
+                [.day], from: firstEarlier.date, to: Date()).day ?? 1)
             result.append(("以下为 \(days) 天前的内容", groups.earlier))
         }
         return result
+    }
+
+    private func itemText(section: Int, row: Int) -> String {
+        let index = sections[section].indices[row]
+        return ClipboardStore.shared.items[index].text
     }
 
     func numberOfSections(in tableView: UITableView) -> Int {
@@ -355,14 +371,14 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
            !earlierExpanded {
             return 1
         }
-        return sections[section].items.count
+        return sections[section].indices.count
     }
 
     private func isFoldedStack(_ indexPath: IndexPath) -> Bool {
         !showingPhrases && !earlierExpanded
             && indexPath.section == sections.count - 1
             && sections[indexPath.section].title.hasPrefix("以下为")
-            && sections[indexPath.section].items.count > 1
+            && sections[indexPath.section].indices.count > 1
     }
 
     func tableView(_ tableView: UITableView,
@@ -421,7 +437,8 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
         cell.selectionStyle = .none
 
         let text = showingPhrases ? phrases[indexPath.row]
-            : sections[indexPath.section].items[indexPath.row].text
+            : itemText(section: indexPath.section,
+                       row: indexPath.row)
 
         if isFoldedStack(indexPath) {
             for offset in [10, 5] as [CGFloat] {
@@ -518,7 +535,12 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
         }
 
         let label = UILabel()
-        label.text = text.replacingOccurrences(of: "\n", with: " ")
+        // Preview only: handing UILabel a multi-KB log makes
+        // CoreText lay out the whole string for a one-line
+        // truncated label, per visible cell. The full text
+        // is untouched in the store and onPick inserts it.
+        label.text = String(text.prefix(120))
+            .replacingOccurrences(of: "\n", with: " ")
         label.font = .systemFont(ofSize: 16)
         label.numberOfLines = 1
         label.lineBreakMode = .byTruncatingTail
@@ -587,7 +609,8 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
             return
         }
         let text = showingPhrases ? phrases[indexPath.row]
-            : sections[indexPath.section].items[indexPath.row].text
+            : itemText(section: indexPath.section,
+                       row: indexPath.row)
         onPick?(text)
     }
     // Swipe-left on a card: +常用语 / 选词 / 删除, WeChat style.

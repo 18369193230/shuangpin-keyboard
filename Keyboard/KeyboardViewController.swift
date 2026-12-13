@@ -442,13 +442,13 @@ private var rerankWork: DispatchWorkItem?
         runPendingRequests()
         applyLeavesSetting()
         hapticGenerator.prepare()
-        // History is decoded off the main thread; captures made before
-        // it lands are queued inside the store and applied afterwards.
-        ClipboardStore.shared.loadIfNeeded { [weak self] in
-            guard let self, self.panel == .clipboard else { return }
-            self.clipboardPanel?.hasFullAccess = self.hasFullAccess
-            self.clipboardPanel?.reload()
-        }
+        // Clipboard history is NOT decoded on appear (it was
+        // resident for the process lifetime and every capture
+        // re-encoded it whole). Captures journal-append; the
+        // history decodes when the panel opens and is dropped
+        // when it closes. Here we only notice host-app
+        // compaction/clear of the shared file.
+        ClipboardStore.shared.checkExternalRevision()
         ClipboardStore.shared.captureIfChanged(hasFullAccess: hasFullAccess)
         checkPendingPaste()
         clipboardTimer?.invalidate()
@@ -469,6 +469,9 @@ private var rerankWork: DispatchWorkItem?
         llmCache.removeAll()
         Engine.shared.clearCaches()
         VimeMLReranker.shared.release()
+        if panel != .clipboard {
+            ClipboardStore.shared.unload()
+        }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -477,6 +480,7 @@ private var rerankWork: DispatchWorkItem?
         llmTask?.cancel()
         sentenceTask?.cancel()
         Engine.shared.flushLearning()
+        ClipboardStore.shared.unload()
         pendingPaste = nil
         dismissResetPopup()
         super.viewWillDisappear(animated)
@@ -1732,6 +1736,9 @@ private var rerankWork: DispatchWorkItem?
     }
 
     private func showPanel(_ newPanel: Panel) {
+        if panel == .clipboard, newPanel != .clipboard {
+            ClipboardStore.shared.unload()
+        }
         if newPanel != .letters { clearLLMSuggestions() }
         if newPanel != .letters {
             commitBuffer(clearCalc: newPanel != .numbers && newPanel != .symbols)
@@ -2870,6 +2877,11 @@ private var rerankWork: DispatchWorkItem?
         panelView.onBack = { [weak self] in self?.showPanel(.letters) }
         clipboardPanel = panelView
         panelView.reload()
+        ClipboardStore.shared.loadIfNeeded { [weak self] in
+            guard let self, self.panel == .clipboard else { return }
+            self.clipboardPanel?.hasFullAccess = self.hasFullAccess
+            self.clipboardPanel?.reload()
+        }
         return panelView
     }
 

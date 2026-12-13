@@ -7,6 +7,9 @@ import Foundation
 ///   dicts/    dictionary DBs, addon state JSON, overlay index
 ///   model/    compiled VimeML model (.mlmodelc) + vocab
 ///   learning/ learning JSON tables
+///   clipboard/ clipboard history + capture journal
+///              (ClipboardHistory; capture stays in the
+///              keyboard, management in the host app)
 ///
 /// The host app owns dictionary updates and model downloads
 /// and writes here; the keyboard only reads (plus its own
@@ -94,8 +97,10 @@ enum SharedContainer {
     /// - Documents/dicts/            (DBs, addon JSON, index)
     /// - Application Support/vimeml/ (model + vocab)
     /// - Documents/user_*.json       (learning tables)
-    /// Clipboard history (Documents/clipboard.json) is NOT
-    /// part of this move and must not be deleted.
+    /// Clipboard history legacy copy
+    /// (Documents/clipboard_history.json) is NOT deleted
+    /// here either; ClipboardHistory copied it into the
+    /// shared container and the legacy file stays as backup.
     static var legacyCleanupPaths: [URL] {
         [legacyDictsURL, legacyModelURL]
             + learningFileNames.map {
