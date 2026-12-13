@@ -362,6 +362,8 @@ final class Engine {
                 // already have computed (and memoized) against
                 // the pre-overlay dictionary in the first moments.
                 candidateCache.removeAll()
+                segmentRowsCache.removeAll()
+                correctedRowsCache.removeAll()
                 queryCache.removeAll()
                 shortPrefixCache.removeAll()
                 fuzzyCache.removeAll()
@@ -628,6 +630,8 @@ final class Engine {
         for stmt in stmtCache.values { sqlite3_finalize(stmt) }
         stmtCache.removeAll()
         candidateCache.removeAll()
+        segmentRowsCache.removeAll()
+        correctedRowsCache.removeAll()
         queryCache.removeAll()
         fuzzyCache.removeAll()
         fuzzyVariantCache.removeAll()
@@ -635,6 +639,8 @@ final class Engine {
         pairFreqCache.removeAll()
         shortPrefixCache.removeAll()
         assocCache.removeAll()
+        segmentRowsCache.removeAll()
+        correctedRowsCache.removeAll()
         if let db { sqlite3_close(db) }
         db = nil
         let path = dictionaryURL(id: id).path
@@ -1695,6 +1701,8 @@ final class Engine {
             for stmt in stmtCache.values { sqlite3_finalize(stmt) }
             stmtCache.removeAll()
             candidateCache.removeAll()
+            segmentRowsCache.removeAll()
+            correctedRowsCache.removeAll()
             queryCache.removeAll()
             fuzzyCache.removeAll()
             fuzzyVariantCache.removeAll()
@@ -1753,6 +1761,8 @@ final class Engine {
                 shortPrefixCache.removeAll()
                 queryCache.removeAll()
                 candidateCache.removeAll()
+                segmentRowsCache.removeAll()
+                correctedRowsCache.removeAll()
                 dictionaryGenerationValue &+= 1
                 outcome = .success(())
             } catch {
@@ -1787,6 +1797,8 @@ final class Engine {
         accessLock.lock()
         defer { accessLock.unlock() }
         candidateCache.removeAll()
+        segmentRowsCache.removeAll()
+        correctedRowsCache.removeAll()
         queryCache.removeAll()
         fuzzyCache.removeAll()
         fuzzyVariantCache.removeAll()
@@ -1800,7 +1812,15 @@ final class Engine {
     /// Raw dictionary rows (pre user-boost) memoized by query: the beam
     /// search and fuzzy correction re-ask for the same codes many times
     /// per keystroke, and prefix scans sort thousands of rows.
-    private var queryCache = HalfEvictingCache<[(String, Int)]>(limit: 800)
+    private var queryCache = HalfEvictingCache<[(String, Int)]>(limit: 4000)
+
+    /// Beam segment rows (kept 6, boosted) memoized by code:
+    /// typing a sentence re-asks the same segment codes every
+    /// keystroke as the buffer grows. Cleared wherever
+    /// candidateCache is cleared wholesale (learn, dictionary
+    /// swap, memory warning) since rows carry personal boost.
+    private var segmentRowsCache = HalfEvictingCache<[(String, Int)]>(limit: 3000)
+    private var correctedRowsCache = HalfEvictingCache<[(String, Int)]>(limit: 3000)
 
     private func cachedRows(_ key: String,
                             _ fetch: () -> [(String, Int)]) -> [(String, Int)] {
@@ -2171,6 +2191,8 @@ final class Engine {
         }
         userCounts = [:]
         candidateCache.removeAll()
+        segmentRowsCache.removeAll()
+        correctedRowsCache.removeAll()
         schedulePersist()
     }
 
@@ -2734,7 +2756,7 @@ final class Engine {
         pairWordCache[word] = score > 0
         return score
     }
-    private var pairFreqCache = HalfEvictingCache<Int>(limit: 4000)
+    private var pairFreqCache = HalfEvictingCache<Int>(limit: 12000)
 
 
     private func bestSentences(_ buffer: String) -> [(String, Int)] {
@@ -2783,6 +2805,14 @@ final class Engine {
             var corrByLength: [Int: [(String, Int)]] = [:]
             for length in 1...4 where i + length <= syllables {
                 let code = String(chars[(i * 2)..<((i + length) * 2)])
+                if let hit = segmentRowsCache[code] {
+                    rowsByLength[length] = hit
+                    if allowCorrection, length <= 2 {
+                        corrByLength[length] = correctedSegmentRows(
+                            code, penalty: Self.correctionPenalty)
+                    }
+                    continue
+                }
                 // Boost once per row, not once per beam path per row.
                 // Fetch 40 and merge phrases learned for this
                 // segment code, then keep the same 8 rows per
@@ -2805,6 +2835,7 @@ final class Engine {
                     kept.append(row)
                 }
                 rowsByLength[length] = kept
+                segmentRowsCache[code] = kept
                 if allowCorrection, length <= 2 {
                     corrByLength[length] = correctedSegmentRows(
                         code, penalty: Self.correctionPenalty)
@@ -2923,6 +2954,7 @@ final class Engine {
     private func correctedSegmentRows(
         _ code: String, penalty: Int
     ) -> [(String, Int)] {
+        if let hit = correctedRowsCache[code] { return hit }
         let chars = Array(code)
         var best: [String: Int] = [:]
         for index in chars.indices {
@@ -2939,8 +2971,10 @@ final class Engine {
                 }
             }
         }
-        return best.map { ($0.key, $0.value) }
+        let rows = best.map { ($0.key, $0.value) }
             .sorted { $0.1 > $1.1 }.prefix(4).map { $0 }
+        correctedRowsCache[code] = rows
+        return rows
     }
 
 
@@ -2984,6 +3018,8 @@ final class Engine {
                     .prefix(1800).map { ($0.key, $0.value) })
             // Many rows dropped at once: forget everything derived.
             candidateCache.removeAll()
+            segmentRowsCache.removeAll()
+            correctedRowsCache.removeAll()
             assocCache.removeAll()
         }
         schedulePersist()
@@ -3174,6 +3210,8 @@ final class Engine {
             }
         }
         candidateCache.removeAll()
+        segmentRowsCache.removeAll()
+        correctedRowsCache.removeAll()
         assocCache.removeAll()
         persistNowUnlocked()
     }
@@ -3295,6 +3333,8 @@ final class Engine {
             // Pruned words lose their boost: cached results
             // are stale.
             candidateCache.removeAll()
+        segmentRowsCache.removeAll()
+        correctedRowsCache.removeAll()
         }
     }
 
@@ -3377,6 +3417,7 @@ final class Engine {
         candidateCache.removeAll {
             $0.words.contains(wordHash) || $0.codes.contains(codeHash)
         }
+        segmentRowsCache[code] = nil
         schedulePersist()
     }
 
@@ -3428,6 +3469,7 @@ final class Engine {
         // Only results that consulted this code's phrases can change.
         let codeHash = code.hashValue
         candidateCache.removeAll { $0.codes.contains(codeHash) }
+        segmentRowsCache[code] = nil
         schedulePersist()
     }
 
