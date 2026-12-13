@@ -398,6 +398,7 @@ final class KeyboardViewController: UIInputViewController {
     private var stripTrailingToClear: NSLayoutConstraint?
     private var stripTrailingToEdge: NSLayoutConstraint?
     private var stripSignature = ""
+    private var lastVisibleSignature = ""
     private var stripResetWork: DispatchWorkItem?
     private var chevronDownImage: UIImage?
     private var chevronUpImage: UIImage?
@@ -1345,6 +1346,7 @@ final class KeyboardViewController: UIInputViewController {
         let perfT0 = CFAbsoluteTimeGetCurrent()
         defer { PerfLog.record(&PerfLog.strip, perfT0) }
         if buffer.isEmpty {
+            lastVisibleSignature = ""
             candidateExpanded = false
             if !previewLabel.isHidden { previewLabel.isHidden = true }
         }
@@ -1466,6 +1468,18 @@ final class KeyboardViewController: UIInputViewController {
             }
             return
         }
+        // Rerank/cloud/LLM refreshes often land with the same
+        // visible candidates; rebuilding 20 buttons then is pure
+        // main-thread cost (strip p95 spike source). Same text +
+        // consumed = same tap behaviour, skip the rebuild.
+        let visibleSignature = candidates.prefix(20)
+            .map { "\($0.text)\u{2}\($0.consumed)" }
+            .joined(separator: "\u{1}")
+        if visibleSignature == lastVisibleSignature,
+           !candidateScroll.isHidden {
+            return
+        }
+        lastVisibleSignature = visibleSignature
         setStrip(count: min(candidates.count, 20)) { button, index in
             let candidate = candidates[index]
             styleStripButton(button, title: candidate.text,
