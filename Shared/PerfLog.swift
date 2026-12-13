@@ -111,10 +111,9 @@ enum PerfLog {
         func mb(_ v: UInt64) -> Double { Double(v) / 1_048_576 }
         let memLine = String(
             format: "mem: %.1f MB internal=%.1f external=%.1f "
-                + "compressed=%.1f purgeable=%.1f resident=%.1f",
+                + "compressed=%.1f resident=%.1f",
             footprint, mb(info.internal), mb(info.external),
-            mb(info.compressed),
-            mb(info.purgeable_nonvolatile), mb(info.resident_size))
+            mb(info.compressed), mb(info.resident_size))
         return [appGroupLine, memLine,
                 String(format: "clipboard: items=%d textKB=%.0f "
                     + "fileKB=%.0f loaded=%d",
