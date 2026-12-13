@@ -662,6 +662,8 @@ final class Engine {
         UserDefaults.standard.set(id, forKey: "active_dict_id")
         if reloadOverlay { reloadAddonKeys() }
         dictionaryGenerationValue &+= 1
+        buildWordFreqIndex(path: path,
+                           generation: dictionaryGenerationValue)
         return true
     }
 
@@ -2744,7 +2746,71 @@ final class Engine {
     /// The query returns (code, score) pairs so an addon row
     /// contributes its shadow/floor frequency, never its stored
     /// source-priority score.
+    /// In-memory word -> frequency index (sorted stable hashes
+    /// + capped scores, ~6MB): collocation checks ask for up to
+    /// ~100 unique word pairs per beam, and each SQL lookup
+    /// averaged 0.15ms -- that was the beam-expand spike.
+    /// Built in the background after dictionary open; until it
+    /// lands, dictionaryFrequency falls back to SQL.
+    private var wordFreqHashes: [Int] = []
+    private var wordFreqScores: [Int32] = []
+
+    private func buildWordFreqIndex(path: String, generation: Int) {
+        wordFreqHashes = []
+        wordFreqScores = []
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            var handle: OpaquePointer?
+            guard sqlite3_open_v2(path, &handle,
+                                  SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
+                  let handle else { return }
+            defer { sqlite3_close(handle) }
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(
+                handle, "SELECT word, score FROM entries",
+                -1, &stmt, nil) == SQLITE_OK else { return }
+            defer { sqlite3_finalize(stmt) }
+            var best: [Int: Int32] = [:]
+            best.reserveCapacity(300_000)
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let cText = sqlite3_column_text(stmt, 0)
+                else { continue }
+                let word = String(cString: cText)
+                if word.count > 4 { continue }
+                let hash = Self.stableHash(word)
+                let score = Int32(min(Int(sqlite3_column_int(stmt, 1)),
+                                      7000))
+                if score > (best[hash] ?? 0) { best[hash] = score }
+            }
+            let sorted = best.sorted { $0.key < $1.key }
+            DispatchQueue.main.async { [weak self] in
+                guard let self,
+                      self.dictionaryGenerationValue == generation
+                else { return }
+                self.accessLock.lock()
+                self.wordFreqHashes = sorted.map { $0.key }
+                self.wordFreqScores = sorted.map { $0.value }
+                self.accessLock.unlock()
+            }
+        }
+    }
+
     private func dictionaryFrequency(_ word: String) -> Int {
+        if !wordFreqHashes.isEmpty {
+            let hash = Self.stableHash(word)
+            var lo = 0
+            var hi = wordFreqHashes.count - 1
+            while lo <= hi {
+                let mid = (lo + hi) / 2
+                if wordFreqHashes[mid] == hash {
+                    return Int(wordFreqScores[mid])
+                } else if wordFreqHashes[mid] < hash {
+                    lo = mid + 1
+                } else {
+                    hi = mid - 1
+                }
+            }
+            return 0
+        }
         if let hit = pairFreqCache[word] { return hit }
         let rows = query(
             sql: "SELECT code, score FROM entries "
