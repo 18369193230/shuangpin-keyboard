@@ -27,6 +27,19 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             build
 
+      # CODE_SIGNING_ALLOWED=NO strips entitlements from the
+      # binaries, so BariStore cannot see that the app needs an
+      # App Group. Ad-hoc sign with the generated entitlements
+      # so the group is embedded; BariStore re-signs on install
+      # and registers the group under the user's team.
+      - name: Embed entitlements (ad-hoc sign)
+        run: |
+          APP=build/Build/Products/Release-iphoneos/Shuangpin.app
+          codesign -f -s - --entitlements Keyboard/ShuangpinKeyboard.entitlements \
+            "$APP/PlugIns/ShuangpinKeyboard.appex"
+          codesign -f -s - --entitlements App/Shuangpin.entitlements "$APP"
+          codesign -d --entitlements - "$APP" || true
+
       - name: Package IPA
         run: |
           mkdir -p Payload
