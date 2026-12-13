@@ -766,7 +766,7 @@ private struct HomeView: View {
                 feature("自然码双拼连打选词，拼音在输入框以全拼展示", "textformat")
                 feature("整个键盘滑动移光标，删除键左滑删、右滑恢复", "cursorarrow.motionlines")
                 feature("剪贴板历史、表情、符号多分类", "doc.on.clipboard")
-                feature("数字键盘输算式，候选栏直接出结果", "calculator")
+                feature("数字键盘输算式，候选栏直接出结果", "plus.forwardslash.minus")
                 feature("震动强度可调，无键盘音效", "waveform")
             }
             .font(.subheadline)
