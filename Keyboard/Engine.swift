@@ -466,11 +466,9 @@ final class Engine {
                 segmentRowsCache.removeAll()
                 lastBeam = nil
                 correctedRowsCache.removeAll()
-                queryCache.removeAll()
                 shortPrefixCache.removeAll()
                 fuzzyCache.removeAll()
                 fuzzyVariantCache.removeAll()
-                pairWordCache.removeAll()
                 pairFreqCache.removeAll()
                 assocCache.removeAll()
                 dictionaryGenerationValue &+= 1
@@ -738,10 +736,8 @@ final class Engine {
         segmentRowsCache.removeAll()
                 lastBeam = nil
         correctedRowsCache.removeAll()
-        queryCache.removeAll()
         fuzzyCache.removeAll()
         fuzzyVariantCache.removeAll()
-        pairWordCache.removeAll()
         pairFreqCache.removeAll()
         shortPrefixCache.removeAll()
         assocCache.removeAll()
@@ -760,12 +756,16 @@ final class Engine {
             return false
         }
         db = handle
-        // Pin SQLite page cache at its default 2000 KiB
-        // (cache_size = -2000 is the SQLite default, not a
-        // reduction below it): stated explicitly so a future
-        // change is a deliberate memory/latency trade, given
-        // the extension memory ceiling.
-        sqlite3_exec(handle, "PRAGMA cache_size = -2000", nil, nil, nil)
+        // Root-cause memory shape: the dictionary file is
+        // memory-mapped (OS page cache, clean pages are
+        // purgeable and not heap footprint) and SQLite's own
+        // heap page cache is cut to 512 KiB. The old shape
+        // paid three times for the same rows: SQLite page
+        // cache + heap memo caches of row lists + arena.
+        // Covering indexes (idx_code_word / idx_word) make
+        // exact/word lookups index-only, ~0.02ms locally.
+        sqlite3_exec(handle, "PRAGMA mmap_size = 67108864", nil, nil, nil)
+        sqlite3_exec(handle, "PRAGMA cache_size = -512", nil, nil, nil)
         Settings.defaults.set(id, forKey: "active_dict_id")
         if reloadOverlay { reloadAddonKeys() }
         dictionaryGenerationValue &+= 1
@@ -1821,11 +1821,9 @@ final class Engine {
             segmentRowsCache.removeAll()
                 lastBeam = nil
             correctedRowsCache.removeAll()
-            queryCache.removeAll()
-            fuzzyCache.removeAll()
+                fuzzyCache.removeAll()
             fuzzyVariantCache.removeAll()
-            pairWordCache.removeAll()
-            shortPrefixCache.removeAll()
+                shortPrefixCache.removeAll()
             assocCache.removeAll()
             if let db { sqlite3_close(db) }
             db = nil
@@ -1879,7 +1877,6 @@ final class Engine {
                 // after import without a restart.
                 reloadAddonKeys()
                 shortPrefixCache.removeAll()
-                queryCache.removeAll()
                 candidateCache.removeAll()
                 segmentRowsCache.removeAll()
                 lastBeam = nil
@@ -1924,19 +1921,17 @@ final class Engine {
         segmentRowsCache.removeAll()
                 lastBeam = nil
         correctedRowsCache.removeAll()
-        queryCache.removeAll()
         fuzzyCache.removeAll()
         fuzzyVariantCache.removeAll()
-        pairWordCache.removeAll()
         pairFreqCache.removeAll()
         shortPrefixCache.removeAll()
         assocCache.removeAll()
-        // ~6MB word-frequency index: release under memory
-        // pressure; dictionaryFrequency falls back to SQL
-        // (pairFreqCache) until the next dictionary open
-        // rebuilds it in the background.
-        wordFreqHashes = []
-        wordFreqScores = []
+        // Mapped word-frequency index: drop the mapping under
+        // memory pressure; dictionaryFrequency falls back to
+        // SQL (pairFreqCache) until the next dictionary open
+        // re-mmaps it.
+        wordFreqData = nil
+        wordFreqCount = 0
     }
 
     /// Keyboard hide: drop the oldest half of every memo
@@ -1952,10 +1947,8 @@ final class Engine {
         candidateCache.trimHalf()
         segmentRowsCache.trimHalf()
         correctedRowsCache.trimHalf()
-        queryCache.trimHalf()
         fuzzyCache.trimHalf()
         fuzzyVariantCache.trimHalf()
-        pairWordCache.trimHalf()
         pairFreqCache.trimHalf()
         assocCache.trimHalf()
         lastBeam = nil
@@ -1968,22 +1961,25 @@ final class Engine {
         accessLock.lock()
         defer { accessLock.unlock() }
         func kb(_ cost: Int) -> Int { cost / 1024 }
-        return "caches: query \(queryCache.count)/\(kb(queryCache.totalCost))KB"
-            + " seg \(segmentRowsCache.count)/\(kb(segmentRowsCache.totalCost))KB"
+        return "caches: seg \(segmentRowsCache.count)/\(kb(segmentRowsCache.totalCost))KB"
             + " corr \(correctedRowsCache.count)/\(kb(correctedRowsCache.totalCost))KB"
             + " cand \(candidateCache.count)/\(kb(candidateCache.totalCost))KB"
             + " fuzzyV \(fuzzyVariantCache.count)/\(kb(fuzzyVariantCache.totalCost))KB"
             + " pair \(pairFreqCache.count)/\(kb(pairFreqCache.totalCost))KB"
             + " assoc \(assocCache.count)/\(kb(assocCache.totalCost))KB"
-            + " shortPrefix \(shortPrefixCache.count)"
-            + " wordFreq \(wordFreqHashes.count)"
+            + " shortPrefix \(shortPrefixCache.count)/\(kb(shortPrefixCache.totalCost))KB"
+            + " wordFreq \(wordFreqCount)"
     }
 
     private var stmtCache: [String: OpaquePointer] = [:]
-    /// Raw dictionary rows (pre user-boost) memoized by query: the beam
-    /// search and fuzzy correction re-ask for the same codes many times
-    /// per keystroke, and prefix scans sort thousands of rows.
-    private var queryCache = HalfEvictingCache<[(String, Int)]>(limit: 1500, byteLimit: 3_000_000, costOf: { rows in rows.reduce(48) { $0 + 48 + $1.0.utf8.count } })
+    // No heap memo of raw dictionary rows: exact/word lookups
+    // are covering-index-only against the mmap'd DB (~0.02ms
+    // locally, prepared statements reused via stmtCache), so
+    // caching [(String, Int)] copies only duplicated SQLite's
+    // page cache on the heap -- the 26->68MB typing growth.
+    // Remaining caches hold derived/boosted results only
+    // (segment top-4/5, corrected top-4, candidate lists),
+    // each byte-capped.
 
     /// Beam segment rows (kept 6, boosted) memoized by code:
     /// typing a sentence re-asks the same segment codes every
@@ -1997,14 +1993,6 @@ final class Engine {
     private var lastBeam: (buffer: String, correction: Bool,
                            dp: [[(Int, String, String, Int, Bool)]])?
     private var correctedRowsCache = HalfEvictingCache<[(String, Int)]>(limit: 1000, byteLimit: 1_500_000, costOf: { rows in rows.reduce(48) { $0 + 48 + $1.0.utf8.count } })
-
-    private func cachedRows(_ key: String,
-                            _ fetch: () -> [(String, Int)]) -> [(String, Int)] {
-        if let hit = queryCache[key] { return hit }
-        let rows = fetch()
-        queryCache[key] = rows
-        return rows
-    }
 
     private func query(sql: String, bind: String, limit: Int) -> [(String, Int)] {
         let perfT0 = CFAbsoluteTimeGetCurrent()
@@ -2077,20 +2065,17 @@ final class Engine {
     }
 
     private func exact(_ code: String, limit: Int) -> [(String, Int)] {
-        cachedRows("e|\(code)|\(limit)") {
-            query(sql: "SELECT word, score FROM entries WHERE code = ? ORDER BY score DESC LIMIT ?",
-                  bind: code, limit: limit)
-        }
+        query(sql: "SELECT word, score FROM entries WHERE code = ? ORDER BY score DESC LIMIT ?",
+              bind: code, limit: limit)
     }
 
-    /// Prefix scans for 1-2 letter codes touch the largest slices of the
-    /// dictionary (every code starting with 'n', 'ni', ...) and are the
-    /// most expensive queries, hit by the first letters of every new
-    /// composition. There are at most a few hundred distinct keys and the
-    /// rows are raw dictionary rows (no personal boost), so they are kept
-    /// outside the bounded caches. clearCaches() (memory warning) and
-    /// dictionary changes drop them; nothing else does.
-    private var shortPrefixCache: [String: [(String, Int)]] = [:]
+    /// Prefix scans for 1-2 letter codes are the one raw-row
+    /// result worth memoizing: ORDER BY score over a code
+    /// range needs a temp B-tree sort of the whole slice
+    /// (~0.26ms locally vs 0.02ms exact). Key space is a few
+    /// hundred codes; byte-capped like every other cache
+    /// (it used to be an unbounded dictionary).
+    private var shortPrefixCache = HalfEvictingCache<[(String, Int)]>(limit: 800, byteLimit: 1_000_000, costOf: { rows in rows.reduce(48) { $0 + 48 + $1.0.utf8.count } })
 
     private func prefix(_ code: String, limit: Int,
                         singleCharacterOnly: Bool = false) -> [(String, Int)] {
@@ -2102,10 +2087,8 @@ final class Engine {
             shortPrefixCache[key] = rows
             return rows
         }
-        return cachedRows("p|\(code)|\(limit)|\(singleCharacterOnly)") {
-            prefixUncached(code, limit: limit,
-                           singleCharacterOnly: singleCharacterOnly)
-        }
+        return prefixUncached(code, limit: limit,
+                              singleCharacterOnly: singleCharacterOnly)
     }
 
     private func prefixUncached(_ code: String, limit: Int,
@@ -2818,12 +2801,9 @@ final class Engine {
         return result
     }
 
-    /// Rows for one fuzzy variant code. Must NOT go through
-    /// queryCache (via exact): a long buffer generates hundreds
-    /// of variant codes, most with no dictionary entry, and
-    /// caching those misses in the shared 800-entry cache evicted
-    /// the exact-code rows beam and partial candidates need --
-    /// the same flooding pairWordCache was split out for.
+    /// Rows for one fuzzy variant code, memoized separately:
+    /// a long buffer generates hundreds of variant codes, most
+    /// with no dictionary entry.
     /// Empty results ARE cached here: segment correction re-asks
     /// the same length-1/2 variant codes on every keystroke
     /// (~24 variant lookups per syllable), and most variants of
@@ -2910,39 +2890,70 @@ final class Engine {
     /// (白日依山尽 beats 百日一闪进 only as a whole).
     /// Is `word` a dictionary entry? Beam context bonus asks this
     /// for adjacent word pairs -- up to ~1000 pair checks per
-    /// keystroke across beam paths. It must NOT go through
-    /// queryCache: pair entries flooded that 800-entry cache,
-    /// evicting the exact-code rows the beam itself needs, so
-    /// every keystroke re-ran SQL for both (typing lag since the
-    /// pair bonus landed). Separate bounded cache instead.
-    private var pairWordCache = HalfEvictingCache<Bool>(limit: 4000, byteLimit: 500_000, costOf: { _ in 16 })
+    /// keystroke across beam paths; answered by the mapped
+    /// word-frequency index, not SQL.
     private func isDictionaryWord(_ word: String) -> Bool {
         dictionaryFrequency(word) > 0
     }
 
     /// Best frequency-lane score for `word`, 0 if it is not an
     /// entry. Used as collocation evidence, not as a flat bonus.
-    /// The query returns (code, score) pairs so an addon row
-    /// contributes its shadow/floor frequency, never its stored
-    /// source-priority score.
-    /// In-memory word -> frequency index (sorted stable hashes
-    /// + frequency-lane scores, ~6MB): collocation checks ask for up to
-    /// ~100 unique word pairs per beam, and each SQL lookup
-    /// averaged 0.15ms -- that was the beam-expand spike.
-    /// Built in the background after dictionary open; until it
-    /// lands, dictionaryFrequency falls back to SQL.
-    private var wordFreqHashes: [Int] = []
-    private var wordFreqScores: [Int32] = []
+    /// Word -> frequency index as a memory-mapped binary file
+    /// (sorted stable hashes + frequency-lane scores, 16B per
+    /// entry): collocation checks ask for up to ~100 unique
+    /// word pairs per beam, and each SQL lookup averaged
+    /// 0.15ms -- that was the beam-expand spike. It used to be
+    /// two heap arrays (~6MB resident forever); mapped clean
+    /// pages are OS-managed and purgeable, binary search reads
+    /// them in place. Built in the background after dictionary
+    /// open (or mmap'd instantly when the on-disk fingerprint
+    /// matches); until it lands, dictionaryFrequency falls
+    /// back to SQL. Fingerprint = overlayFingerprint (active
+    /// base + versions + addon state files), the same inputs
+    /// the index content depends on.
+    private var wordFreqData: Data?
+    private var wordFreqCount = 0
+    private var wordFreqURL: URL {
+        dictsURL.appendingPathComponent("wordfreq.bin")
+    }
+
+    private func loadWordFreqIndex(fingerprint: UInt64) -> Bool {
+        guard let data = try? Data(contentsOf: wordFreqURL,
+                                   options: .mappedIfSafe),
+              data.count >= 24 else { return false }
+        func u32(_ offset: Int) -> UInt32 {
+            data.withUnsafeBytes {
+                $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self)
+            }.littleEndian
+        }
+        func u64(_ offset: Int) -> UInt64 {
+            data.withUnsafeBytes {
+                $0.loadUnaligned(fromByteOffset: offset, as: UInt64.self)
+            }.littleEndian
+        }
+        let count = Int(u32(16))
+        guard u32(0) == 0x3151_4657,  // magic, LE bytes "WFQ1"
+              u32(4) == 1,
+              u64(8) == fingerprint,
+              count > 0,
+              data.count == 24 + count * 16 else { return false }
+        wordFreqData = data
+        wordFreqCount = count
+        return true
+    }
 
     /// Caller must hold accessLock (init's overlay completion
     /// and the dictionary swap do; openDictionaryUnlocked's
     /// callers do): the overlay snapshot below is taken under
     /// that lock, so the background build never races a reload.
     private func buildWordFreqIndex(path: String, generation: Int) {
-        wordFreqHashes = []
-        wordFreqScores = []
+        wordFreqData = nil
+        wordFreqCount = 0
+        let fingerprint = overlayFingerprint()
+        if loadWordFreqIndex(fingerprint: fingerprint) { return }
         let overlayHashes = addonHashes
         let overlayFrequency = addonFrequency
+        let outURL = wordFreqURL
         DispatchQueue.global(qos: .utility).async { [weak self] in
             var handle: OpaquePointer?
             guard sqlite3_open_v2(path, &handle,
@@ -2978,14 +2989,35 @@ final class Engine {
                 if score > (best[hash] ?? 0) { best[hash] = score }
             }
             let sorted = best.sorted { $0.key < $1.key }
+            var data = Data()
+            data.reserveCapacity(24 + sorted.count * 16)
+            func append32(_ value: UInt32) {
+                var v = value.littleEndian
+                withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
+            }
+            func append64(_ value: UInt64) {
+                var v = value.littleEndian
+                withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
+            }
+            append32(0x3151_4657)
+            append32(1)
+            append64(fingerprint)
+            append32(UInt32(sorted.count))
+            append32(0)
+            for entry in sorted {
+                append64(UInt64(bitPattern: Int64(entry.key)))
+                append32(UInt32(bitPattern: entry.value))
+                append32(0)
+            }
+            try? data.write(to: outURL, options: .atomic)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.accessLock.lock()
                 // Generation check inside the lock: a dictionary
                 // swap must not let a stale index land.
                 if self.dictionaryGenerationValue == generation {
-                    self.wordFreqHashes = sorted.map { $0.key }
-                    self.wordFreqScores = sorted.map { $0.value }
+                    _ = self.loadWordFreqIndex(
+                        fingerprint: fingerprint)
                 }
                 self.accessLock.unlock()
             }
@@ -2993,21 +3025,31 @@ final class Engine {
     }
 
     private func dictionaryFrequency(_ word: String) -> Int {
-        if !wordFreqHashes.isEmpty {
+        if let data = wordFreqData, wordFreqCount > 0 {
             let hash = Self.stableHash(word)
-            var lo = 0
-            var hi = wordFreqHashes.count - 1
-            while lo <= hi {
-                let mid = (lo + hi) / 2
-                if wordFreqHashes[mid] == hash {
-                    return Int(wordFreqScores[mid])
-                } else if wordFreqHashes[mid] < hash {
-                    lo = mid + 1
-                } else {
-                    hi = mid - 1
+            return data.withUnsafeBytes { raw in
+                var lo = 0
+                var hi = wordFreqCount - 1
+                while lo <= hi {
+                    let mid = (lo + hi) / 2
+                    let offset = 24 + mid * 16
+                    let entryHash = Int(bitPattern: UInt(
+                        raw.loadUnaligned(
+                            fromByteOffset: offset,
+                            as: UInt64.self).littleEndian))
+                    if entryHash == hash {
+                        return Int(Int32(bitPattern:
+                            raw.loadUnaligned(
+                                fromByteOffset: offset + 8,
+                                as: UInt32.self).littleEndian))
+                    } else if entryHash < hash {
+                        lo = mid + 1
+                    } else {
+                        hi = mid - 1
+                    }
                 }
+                return 0
             }
-            return 0
         }
         if let hit = pairFreqCache[word] { return hit }
         let rows = query(
@@ -3017,7 +3059,6 @@ final class Engine {
         let score = rows.map { frequencyScore($0.0, word, $0.1) }
             .max() ?? 0
         pairFreqCache[word] = score
-        pairWordCache[word] = score > 0
         return score
     }
     private var pairFreqCache = HalfEvictingCache<Int>(limit: 4000, byteLimit: 500_000, costOf: { _ in 16 })
@@ -3249,7 +3290,7 @@ final class Engine {
     }
 
     /// Adjacent-key rows for one segment, penalised. Does not use
-    /// queryCache: variant codes are mostly misses and would evict
+    /// variant codes are mostly misses and would evict
     /// the exact rows the clean beam needs. Top 4, same width the
     /// eval recovered with; 8 did not recover more.
     private func correctedSegmentRows(
@@ -3673,12 +3714,10 @@ final class Engine {
             var matched: String?
             for length in stride(from: min(4, chars.count - i), through: 2, by: -1) {
                 let word = String(chars[i..<(i + length)])
-                let rows = cachedRows("w|\(word)") {
-                    query(
-                        sql: "SELECT word, score FROM entries "
-                            + "WHERE word = ? LIMIT ?",
-                        bind: word, limit: 1)
-                }
+                let rows = query(
+                    sql: "SELECT word, score FROM entries "
+                        + "WHERE word = ? LIMIT ?",
+                    bind: word, limit: 1)
                 if !rows.isEmpty { matched = word; break }
             }
             if let matched {

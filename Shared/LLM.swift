@@ -51,20 +51,6 @@ struct LLMConfig {
         UserDefaults(suiteName: groupID) ?? .standard
     }
 
-    /// Clipboard transfer fallback if the App Group still does not meet:
-    /// app copies this JSON, keyboard imports it from the pasteboard.
-    func exportJSON() -> String {
-        let object: [String: Any] = [
-            "shuangpin_llm_config": 1, "enabled": enabled,
-            "baseURL": baseURL, "apiKey": apiKey, "model": model,
-            "associationPrompt": associationPrompt,
-            "correctionPrompt": correctionPrompt,
-            "sentencePrompt": sentencePrompt]
-        guard let data = try? JSONSerialization.data(withJSONObject: object),
-              let text = String(data: data, encoding: .utf8) else { return "" }
-        return text
-    }
-
     /// True for our own exported config JSON. It contains the API key,
     /// so clipboard history and paste candidates must never retain it.
     static func isExportedConfig(_ text: String) -> Bool {

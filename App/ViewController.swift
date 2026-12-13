@@ -31,7 +31,6 @@ private struct HomeView: View {
     @State private var modelStatus = ""
     @State private var testText = ""
     @State private var promptAlert: String?
-    @State private var promptCopyStatus = ""
     @State private var cloudCandidates = Settings.cloudCandidates
     @State private var localRerank = Settings.localRerank
     @State private var fallingLeaves = Settings.fallingLeaves
@@ -286,20 +285,7 @@ private struct HomeView: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .frame(maxWidth: .infinity)
                     .disabled(testing)
-                    Button {
-                        save()
-                        // Plain string on purpose: this is the proven
-                        // transfer path when App Group does not meet.
-                        // The keyboard excludes this JSON from clipboard
-                        // history and clears it after a successful import.
-                        UIPasteboard.general.string = config.exportJSON()
-                        testStatus = "配置已复制，去键盘齿轮里点「从剪贴板导入大模型配置」"
-                    } label: {
-                        Text("复制配置到键盘（App Group 不通时用）")
-                    }
-                    .buttonStyle(.bordered)
                     if !testStatus.isEmpty {
                         Text(testStatus)
                             .font(.footnote)
@@ -338,7 +324,7 @@ private struct HomeView: View {
                         promptAlert = "保存失败：提示词不能为空。"
                     } else {
                         save()
-                        promptAlert = "已保存。App Group 不通时，点下面「复制配置到键盘」，再在键盘齿轮里导入。"
+                        promptAlert = "已保存，键盘通过 App Group 读取。"
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -353,26 +339,10 @@ private struct HomeView: View {
                     promptAlert = "已恢复默认并保存。"
                 }
                 .foregroundStyle(.secondary)
-                // Prompts live on their own page now, so the copy
-                // action must be reachable here too, not only on
-                // the 大模型 page.
-                Button {
-                    save()
-                    UIPasteboard.general.string = config.exportJSON()
-                    promptCopyStatus = "配置已复制，去键盘齿轮里点「从剪贴板导入大模型配置」"
-                } label: {
-                    Text("复制配置到键盘（App Group 不通时用）")
-                }
-                .buttonStyle(.bordered)
-                if !promptCopyStatus.isEmpty {
-                    Text(promptCopyStatus)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
             } header: {
                 Text("大模型提示词")
             } footer: {
-                Text("改完保存即可，调优不用更新 App。输出格式的硬性限定内置在键盘里，改提示词不会破坏它。App Group 不通时，改完点「复制配置到键盘」，再在键盘齿轮里导入。")
+                Text("改完保存即可，调优不用更新 App。输出格式的硬性限定内置在键盘里，改提示词不会破坏它。")
             }
         }
         .navigationTitle("大模型提示词")
