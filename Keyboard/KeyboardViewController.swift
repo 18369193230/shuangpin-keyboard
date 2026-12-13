@@ -3278,7 +3278,7 @@ final class KeyboardViewController: UIInputViewController {
                 self.dismissResetPopup()
                 self.candidates = result
                 PerfLog.recordSeg(buffer: snapshot,
-                                  top: result.map(\.word))
+                                  top: result.map(\.text))
                 self.candidatesBuffer = snapshot
                 self.candidatesDictGeneration = dictGeneration
                 self.mergeCloudCandidates(refresh: false)
