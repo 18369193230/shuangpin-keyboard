@@ -161,6 +161,16 @@ enum PerfLog {
         list.append((CFAbsoluteTimeGetCurrent() - t0) * 1000)
         if list.count > 600 { list.removeFirst(list.count - 600) }
     }
+    /// Segmentation samples: buffer -> top candidates, so
+    /// word-splitting patterns are visible in the same log.
+    static var segSamples: [String] = []
+    static func recordSeg(buffer: String, top: [String]) {
+        guard buffer.count >= 8, !top.isEmpty else { return }
+        let line = "\(buffer) -> \(top.prefix(3).joined(separator: " / "))"
+        if segSamples.last == line { return }
+        segSamples.append(line)
+        if segSamples.count > 60 { segSamples.removeFirst(segSamples.count - 60) }
+    }
     static func recordCompute(_ t0: CFAbsoluteTime, bufferCount: Int) {
         let bucket = bufferCount <= 8 ? 0
             : bufferCount <= 16 ? 1 : bufferCount <= 24 ? 2 : 3
@@ -182,6 +192,7 @@ enum PerfLog {
                 line("compute<=24", compute[2]),
                 line("compute>24", compute[3])]
             .joined(separator: "\n")
+            + "\n--- seg ---\n" + segSamples.joined(separator: "\n")
     }
 }
 
@@ -3266,6 +3277,8 @@ final class KeyboardViewController: UIInputViewController {
                 self.candidateRefreshScheduled = false
                 self.dismissResetPopup()
                 self.candidates = result
+                PerfLog.recordSeg(buffer: snapshot,
+                                  top: result.map(\.word))
                 self.candidatesBuffer = snapshot
                 self.candidatesDictGeneration = dictGeneration
                 self.mergeCloudCandidates(refresh: false)
