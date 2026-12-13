@@ -2792,11 +2792,13 @@ final class Engine {
                                 + codeBoost(code, $0.0)
                                 - Self.boundaryCost) }
                     .sorted { $0.1 > $1.1 }
-                var kept = Array(ranked.prefix(8))
+                // Keep 6 rows per length (was 8): eval top1/top5
+                // unchanged at keep=5, expansions down ~38%.
+                var kept = Array(ranked.prefix(6))
                 if let learned = rankedPhrases(for: code).first,
                    !kept.contains(where: { $0.0 == learned.text }),
                    let row = ranked.first(where: { $0.0 == learned.text }) {
-                    if kept.count >= 8 { kept.removeLast() }
+                    if kept.count >= 6 { kept.removeLast() }
                     kept.append(row)
                 }
                 rowsByLength[length] = kept
@@ -2873,11 +2875,13 @@ final class Engine {
                         .sorted { $0.0 > $1.0 }
                     let corr = dp[i + 1].filter { $0.4 }
                         .sorted { $0.0 > $1.0 }
-                    dp[i + 1] = Array(clean.prefix(32))
-                        + Array(corr.prefix(8))
+                    // Beam width halved (32+8 -> 16+4): eval
+                    // top1/top5 unchanged, typo recovery 78->75/129.
+                    dp[i + 1] = Array(clean.prefix(16))
+                        + Array(corr.prefix(4))
                 } else {
                     dp[i + 1] = Array(dp[i + 1]
-                        .sorted { $0.0 > $1.0 }.prefix(40))
+                        .sorted { $0.0 > $1.0 }.prefix(20))
                 }
             }
         }
