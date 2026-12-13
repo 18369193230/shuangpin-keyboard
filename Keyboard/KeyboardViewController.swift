@@ -205,7 +205,16 @@ enum PerfLog {
             }
         } == KERN_SUCCESS
             ? Double(info.phys_footprint) / 1_048_576 : -1
-        return [String(format: "mem: %.1f MB", footprint),
+        let group = "group.com.bianyuan.shuangpin"
+        let container = FileManager.default
+            .containerURL(forSecurityApplicationGroupIdentifier: group)
+        let probe = UserDefaults(suiteName: group)?
+            .string(forKey: "appgroup_probe")
+        let appGroupLine = container == nil
+            ? "appgroup: nil"
+            : "appgroup: ok " + (probe ?? "no-probe")
+        return [appGroupLine,
+                String(format: "mem: %.1f MB", footprint),
                 line("key", key), line("strip", strip),
                 line("flush", flush), line("rerank", rerank),
                 line("compute<=8", compute[0]),
