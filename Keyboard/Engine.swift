@@ -2880,8 +2880,14 @@ final class Engine {
                                 // per boundary. It recovers a close
                                 // call; it cannot pay for an extra
                                 // split (boundaryCost derivation).
-                                let pairFreq = dictionaryFrequency(
-                                    current.2 + row.0)
+                                // A collocation entry longer than
+                                // 4 characters barely exists;
+                                // querying it is a guaranteed SQL
+                                // miss per unique pair, and unique
+                                // pairs are the beam-expand cost.
+                                let pairFreq = current.2.count + row.0.count <= 4
+                                    ? dictionaryFrequency(current.2 + row.0)
+                                    : 0
                                 if pairFreq > 0 {
                                     bonus += min(pairFreq / 4,
                                                  Self.collocationCap)
@@ -2902,6 +2908,13 @@ final class Engine {
                                       current.1 + row.0, row.0,
                                       current.3 + bonus,
                                       current.4 || row.2))
+                        // Cap intermediate states: dp[j] otherwise
+                        // accumulates every path from every earlier
+                        // position before its prune turn.
+                        if dp[j].count > 240 {
+                            dp[j] = Array(dp[j].sorted { $0.0 > $1.0 }
+                                .prefix(60))
+                        }
                     }
                 }
             }
