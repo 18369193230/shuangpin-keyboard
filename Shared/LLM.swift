@@ -131,6 +131,18 @@ enum LLMError: LocalizedError {
 }
 
 enum LLMClient {
+    /// Ephemeral, cacheless session: association/sentence
+    /// responses are per-context and never reusable, so the
+    /// shared URLCache only accumulated them in the
+    /// extension for the process lifetime. No disk cache,
+    /// no cookie/credential storage either.
+    static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
+    }()
+
     /// Role lock: the model is an input-method association engine, not a
     /// chat assistant. Short, strict output keeps it fast and on-task.
     // Few-shot examples are load-bearing, not decoration: with a
@@ -182,7 +194,7 @@ enum LLMClient {
         if !key.isEmpty {
             request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         }
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await Self.session.data(for: request)
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
             let text = String(data: data, encoding: .utf8) ?? ""
             throw LLMError.http(http.statusCode, String(text.prefix(120)))
@@ -229,7 +241,7 @@ enum LLMClient {
                 body["safety_identifier"] = safetyIdentifier()
             }
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
-            return try await URLSession.shared.data(for: request)
+            return try await Self.session.data(for: request)
         }
         // Kado requires a stable anonymous safety_identifier on every
         // request; other providers get it only if they ask for it.
@@ -288,7 +300,7 @@ enum LLMClient {
             body["safety_identifier"] = safetyIdentifier()
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await Self.session.data(for: request)
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
             throw LLMError.http(http.statusCode, "")
         }
@@ -351,7 +363,7 @@ enum LLMClient {
             body["safety_identifier"] = safetyIdentifier()
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await Self.session.data(for: request)
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
             throw LLMError.http(http.statusCode, "")
         }
@@ -415,7 +427,7 @@ enum LLMClient {
             body["safety_identifier"] = safetyIdentifier()
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        let (bytes, response) = try await Self.session.bytes(for: request)
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
             // 400 = provider rejected stream/no-think params: plain
             // fallback. Other errors would just fail twice, slower.

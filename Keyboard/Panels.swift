@@ -881,6 +881,7 @@ enum Calculator {
 
 final class SettingsPanelView: UIView {
     var onIntensityChanged: ((Double) -> Void)?
+    var onCopyPerfLog: (() -> Void)?
     var onHeightChanged: ((Double) -> Void)?
 
     private let slider = UISlider()
@@ -952,7 +953,8 @@ final class SettingsPanelView: UIView {
         perfButton.setTitle("复制性能日志", for: .normal)
         perfButton.titleLabel?.font = .systemFont(ofSize: 14)
         perfButton.contentHorizontalAlignment = .left
-        perfButton.addAction(UIAction { _ in
+        perfButton.addAction(UIAction { [weak self] _ in
+            self?.onCopyPerfLog?()
             PerfLog.cacheLine = Engine.shared.cacheStats()
             UIPasteboard.general.string = PerfLog.summary()
         }, for: .touchUpInside)

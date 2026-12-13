@@ -34,6 +34,9 @@ enum PerfLog {
     // Engine cache occupancy, published by the gear panel
     // right before summary() (Engine is keyboard/app only).
     static var cacheLine = ""
+    // Subsystem occupancy (LLM/cloud caches, model state),
+    // published by the gear panel before summary().
+    static var subsystemLine = ""
     static func recordSeg(buffer: String, top: [String]) {
         guard buffer.count >= 8, !top.isEmpty else { return }
         let line = "\(buffer) -> \(top.prefix(3).joined(separator: " / "))"
@@ -98,8 +101,21 @@ enum PerfLog {
                 break
             }
         }
-        return [appGroupLine,
-                String(format: "mem: %.1f MB", footprint),
+        // phys_footprint decomposition: internal = dirty
+        // anonymous heap (the part that can jetsam us),
+        // external = file-backed/mmap resident (clean pages
+        // the OS can purge), compressed = swapped-out dirty.
+        // A high footprint with low internal is mostly
+        // purgeable mmap (dictionary/model/wordfreq), not a
+        // heap leak; internal tracking footprint is heap.
+        func mb(_ v: UInt64) -> Double { Double(v) / 1_048_576 }
+        let memLine = String(
+            format: "mem: %.1f MB internal=%.1f external=%.1f "
+                + "compressed=%.1f purgeable=%.1f resident=%.1f",
+            footprint, mb(info.internal), mb(info.external),
+            mb(info.compressed),
+            mb(info.purgeable_nonvolatile), mb(info.resident_size))
+        return [appGroupLine, memLine,
                 String(format: "clipboard: items=%d textKB=%.0f "
                     + "fileKB=%.0f loaded=%d",
                     clipboardCount,
@@ -107,6 +123,8 @@ enum PerfLog {
                     Double(ClipboardHistory.fileSize) / 1024,
                     clipboardLoaded ? 1 : 0),
                 cacheLine.isEmpty ? "caches: n/a" : cacheLine,
+                subsystemLine.isEmpty
+                    ? "subsys: n/a" : subsystemLine,
                 line("key", key), line("strip", strip),
                 line("flush", flush), line("rerank", rerank),
                 line("compute<=8", compute[0]),

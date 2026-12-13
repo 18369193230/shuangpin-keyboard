@@ -197,6 +197,15 @@ final class KeyboardViewController: UIInputViewController {
     /// local list so a local refresh landing after the cloud
     /// response re-merges instead of wiping the cloud words.
     private var cloudTask: Task<Void, Never>?
+    /// Cacheless session for cloud candidates: responses are
+    /// per-buffer and never reusable; URLSession.shared's
+    /// URLCache accumulated them for the process lifetime.
+    private static let cloudSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
+    }()
     private var cloudGeneration = 0
     private var cloudBuffer: String?
     private var cloudCandidates: [Candidate] = []
@@ -468,6 +477,10 @@ private var rerankWork: DispatchWorkItem?
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
         llmCache.removeAll()
+        llmSentenceCache.removeAll()
+        cloudTask?.cancel()
+        cloudCandidates = []
+        cloudBuffer = nil
         Engine.shared.clearCaches()
         VimeMLReranker.shared.release()
         malloc_zone_pressure_relief(nil, 0)
@@ -476,11 +489,45 @@ private var rerankWork: DispatchWorkItem?
         }
     }
 
+    /// Occupancy line for PerfLog, published by the gear
+    /// panel before copying. Byte estimates are UTF-8 of
+    /// keys+values; these caches are capped at 61 entries
+    /// each, so anything beyond a few KB here means the
+    /// cap logic broke, not normal growth.
+    func publishSubsystemStats() {
+        let llmBytes = llmCache.reduce(0) {
+            $0 + $1.key.utf8.count
+                + $1.value.reduce(0) { $0 + $1.utf8.count }
+        }
+        let sentenceBytes = llmSentenceCache.reduce(0) {
+            $0 + $1.key.utf8.count + $1.value.utf8.count
+        }
+        let cloudBytes = cloudCandidates.reduce(0) {
+            $0 + $1.text.utf8.count
+        }
+        PerfLog.subsystemLine =
+            "subsys: llm \(llmCache.count)/\(llmBytes / 1024)KB"
+            + " sentence \(llmSentenceCache.count)/\(sentenceBytes / 1024)KB"
+            + " cloud \(cloudCandidates.count)/\(cloudBytes / 1024)KB"
+            + " stripWidth \(stripWidthCache.count)"
+            + " model \(VimeMLReranker.shared.debugState)"
+            + " urlCacheMem \(URLCache.shared.currentMemoryUsage / 1024)KB"
+    }
+
     override func viewWillDisappear(_ animated: Bool) {
         leavesView.stop()
         llmCache.removeAll()
+        llmSentenceCache.removeAll()
         llmTask?.cancel()
         sentenceTask?.cancel()
+        // Cloud task was the one in-flight request not
+        // cancelled on hide: it kept its response and the
+        // session buffers alive in the background.
+        cloudTask?.cancel()
+        cloudTask = nil
+        cloudCandidates = []
+        cloudBuffer = nil
+        VimeMLReranker.shared.trimPrefill()
         Engine.shared.flushLearning()
         Engine.shared.trimCaches()
         ClipboardStore.shared.unload()
@@ -2977,6 +3024,9 @@ private var rerankWork: DispatchWorkItem?
 
     private func makeSettingsPanel() -> UIView {
         let panelView = SettingsPanelView(intensity: hapticIntensity, hasFullAccess: hasFullAccess)
+        panelView.onCopyPerfLog = { [weak self] in
+            self?.publishSubsystemStats()
+        }
         panelView.onIntensityChanged = { [weak self] value in
             guard let self else { return }
             self.hapticIntensity = value
@@ -3447,8 +3497,8 @@ private var rerankWork: DispatchWorkItem?
                 let score: Int
                 let consumed: Int
             }
-            guard let (data, response) = try? await URLSession
-                    .shared.data(for: request),
+            guard let (data, response) = try? await Self
+                    .cloudSession.data(for: request),
                   (response as? HTTPURLResponse)?.statusCode == 200,
                   let words = try? JSONDecoder().decode(
                       [CloudWord].self, from: data)

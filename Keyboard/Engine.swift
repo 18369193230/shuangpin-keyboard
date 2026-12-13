@@ -1969,6 +1969,9 @@ final class Engine {
             + " assoc \(assocCache.count)/\(kb(assocCache.totalCost))KB"
             + " shortPrefix \(shortPrefixCache.count)/\(kb(shortPrefixCache.totalCost))KB"
             + " wordFreq \(wordFreqCount)"
+            + " overlay \(addonHashes.count)/\(addonFrequency.count)"
+            + " learn \(userCounts.count)+\(codeCounts.count)"
+            + "+\(userPhrases.count)"
     }
 
     private var stmtCache: [String: OpaquePointer] = [:]

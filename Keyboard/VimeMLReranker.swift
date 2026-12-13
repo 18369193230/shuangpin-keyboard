@@ -170,6 +170,19 @@ final class VimeMLReranker {
     /// Drop the loaded model and tokenizer (settings off, memory
     /// warning). The compiled model stays on disk; next use
     /// reloads it.
+    /// Keyboard hide: drop only the cached prefill KV
+    /// (up to ~2.6MB of float32 at 96 tokens); the model
+    /// itself stays loaded so reappear reranks instantly.
+    func trimPrefill() {
+        queue.async { [weak self] in
+            self?.cachedPrefill = nil
+        }
+    }
+
+    var debugState: String {
+        model != nil ? "loaded" : "unloaded"
+    }
+
     func release() {
         queue.async { [weak self] in
             self?.model = nil
