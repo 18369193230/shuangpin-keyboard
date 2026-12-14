@@ -386,6 +386,32 @@ private var rerankWork: DispatchWorkItem?
     private var expandPanMomentumUntil = Date.distantPast
     private var stripWidthCache: [String: CGFloat] = [:]
     private var countedLive = false
+    /// View-tree teardown state (1.1.13 device log:
+    /// live vc=36 keys=1188 mem=112MB -- the system
+    /// retains one controller per host-app input
+    /// session and deinit rarely runs, so each retained
+    /// VC must shed its view tree on disappear and
+    /// rebuild it on appear; closures are all weak and
+    /// timers/observers already cleaned, there is no
+    /// retain cycle to break). The `let` skeleton views
+    /// below survive teardown empty; everything with a
+    /// subtree (panels, keys, strip buttons, toolbar
+    /// and expand children) is released.
+    private var viewTreeBuilt = false
+    private var isOnScreen = false
+    /// Actions on the two persistent `let` controls
+    /// (clearAssocButton, expandSegment) install once;
+    /// setupTopBar re-runs on every rebuild and
+    /// UIAction has no remove-all API.
+    private var persistentActionsInstalled = false
+    /// Weak registry of every live controller, so a
+    /// memory-pressure event can tear down idle
+    /// (off-screen) controllers' view trees, not just
+    /// the one that received the event.
+    private struct WeakController {
+        weak var vc: KeyboardViewController?
+    }
+    private static var controllerRegistry: [WeakController] = []
     private var memoryPressureSource:
         DispatchSourceMemoryPressure?
     private var stripTrailingToExpand: NSLayoutConstraint?
@@ -424,22 +450,58 @@ private var rerankWork: DispatchWorkItem?
         super.viewDidLoad()
         countedLive = true
         PerfLog.liveControllers += 1
+        Self.controllerRegistry.removeAll { $0.vc == nil }
+        Self.controllerRegistry.append(WeakController(vc: self))
         startMemoryPressureMonitor()
+        buildViewTreeIfNeeded()
+        // Engine loads the addon overlay asynchronously at init;
+        // candidates already shown were computed without it.
+        // Recompute the current buffer when it lands instead of
+        // waiting for the next keystroke/flush/tap (the
+        // dictionaryGeneration bump alone does not refresh the
+        // strip).
+        overlayObserver = NotificationCenter.default.addObserver(
+            forName: .dictionaryOverlayLoaded, object: nil,
+            queue: .main) { [weak self] _ in
+            guard let self, !self.buffer.isEmpty else { return }
+            self.scheduleCandidateRefresh()
+        }
+        PerfLog.recordLifecycle("viewDidLoad")
+        PerfLog.recordStageDelta("vcLoad",
+                                 beforeMB: loadBeforeMB)
+    }
+
+    /// Idempotent view-tree build: viewDidLoad first,
+    /// then every viewWillAppear after a teardown.
+    /// Restores the panel the controller was left on
+    /// (restoring skips showPanel's commit/clear side
+    /// effects, so a retained buffer survives).
+    private func buildViewTreeIfNeeded() {
+        guard !viewTreeBuilt else { return }
+        viewTreeBuilt = true
         view.backgroundColor = UIColor(white: 0, alpha: 0.01)
         view.isMultipleTouchEnabled = true
         let savedHeight = Settings.keyboardHeight
         let clamped = savedHeight > 0 ? min(max(savedHeight, 260), 360) : 302
-        let height = view.heightAnchor.constraint(equalToConstant: clamped)
-        heightConstraint = height
-        height.priority = UILayoutPriority(999)
-        height.isActive = true
-        // Hard cap: panels' intrinsic heights must never stretch the
-        // keyboard past the user's chosen height.
-        let cap = view.heightAnchor.constraint(
-            lessThanOrEqualToConstant: clamped)
-        cap.priority = .required
-        cap.isActive = true
-        maxHeightConstraint = cap
+        if let heightConstraint, let maxHeightConstraint {
+            // Height constraints live on the root view
+            // and survive teardown; only the value can
+            // have changed (host-app setting).
+            heightConstraint.constant = clamped
+            maxHeightConstraint.constant = clamped
+        } else {
+            let height = view.heightAnchor.constraint(equalToConstant: clamped)
+            heightConstraint = height
+            height.priority = UILayoutPriority(999)
+            height.isActive = true
+            // Hard cap: panels' intrinsic heights must never stretch the
+            // keyboard past the user's chosen height.
+            let cap = view.heightAnchor.constraint(
+                lessThanOrEqualToConstant: clamped)
+            cap.priority = .required
+            cap.isActive = true
+            maxHeightConstraint = cap
+        }
         leavesView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(leavesView)
         NSLayoutConstraint.activate([
@@ -458,23 +520,89 @@ private var rerankWork: DispatchWorkItem?
         gapPan.delegate = self
         view.addGestureRecognizer(gapPan)
         setupOverlays()
-        showPanel(.letters)
+        showPanel(panel, restoring: true)
         refreshTopBar()
-        // Engine loads the addon overlay asynchronously at init;
-        // candidates already shown were computed without it.
-        // Recompute the current buffer when it lands instead of
-        // waiting for the next keystroke/flush/tap (the
-        // dictionaryGeneration bump alone does not refresh the
-        // strip).
-        overlayObserver = NotificationCenter.default.addObserver(
-            forName: .dictionaryOverlayLoaded, object: nil,
-            queue: .main) { [weak self] _ in
-            guard let self, !self.buffer.isEmpty else { return }
-            self.scheduleCandidateRefresh()
+    }
+
+    /// Shed the whole view tree while off-screen (see
+    /// viewTreeBuilt note). Lightweight state (buffer,
+    /// candidates, panel, shift, learning) stays on
+    /// the controller; the next appear rebuilds.
+    /// Main-thread only (lifecycle / pressure source
+    /// on .main).
+    private func tearDownViewTree() {
+        guard viewTreeBuilt, viewIfLoaded != nil else { return }
+        viewTreeBuilt = false
+        candidateExpanded = false
+        expandSignature = ""
+        stripSignature = ""
+        lastVisibleSignature = ""
+        dismissResetPopup()
+        leavesView.stop()
+        leavesView.subviews.forEach { $0.removeFromSuperview() }
+        // Panels and their keys (the bulk: ~33 glass
+        // keys per cached panel).
+        lettersPanel?.removeFromSuperview()
+        lettersPanel = nil
+        numbersPanel?.removeFromSuperview()
+        numbersPanel = nil
+        heavyPanelView?.removeFromSuperview()
+        heavyPanelView = nil
+        shiftButton = nil
+        toggleButton = nil
+        spaceButton = nil
+        returnButton = nil
+        lettersShiftButton = nil
+        lettersToggleButton = nil
+        lettersSpaceButton = nil
+        lettersReturnButton = nil
+        numbersReturnButton = nil
+        clipboardPanel = nil
+        numberSymbolScroll = nil
+        settingsButton = nil
+        // Candidate strip buttons and expand grid.
+        stripButtons.forEach { $0.removeFromSuperview() }
+        stripButtons = []
+        expandStack.arrangedSubviews.forEach {
+            $0.removeFromSuperview()
         }
-        PerfLog.recordLifecycle("viewDidLoad")
-        PerfLog.recordStageDelta("vcLoad",
-                                 beforeMB: loadBeforeMB)
+        expandSidebar.subviews.forEach { $0.removeFromSuperview() }
+        // Toolbar / punctuation children (recreated by
+        // setupTopBar on rebuild).
+        toolbarStack.arrangedSubviews.forEach {
+            $0.removeFromSuperview()
+        }
+        numberPunctuationStack.arrangedSubviews.forEach {
+            $0.removeFromSuperview()
+        }
+        // Gestures re-added on rebuild (strip pan,
+        // expand pan/tap, gap pan); removing all also
+        // drops any recognizer a panel left on root.
+        candidateScroll.gestureRecognizers?.forEach {
+            candidateScroll.removeGestureRecognizer($0)
+        }
+        expandScroll.gestureRecognizers?.forEach {
+            expandScroll.removeGestureRecognizer($0)
+        }
+        view.gestureRecognizers?.forEach {
+            view.removeGestureRecognizer($0)
+        }
+        expandTapRecognizer = nil
+        // Empty the persistent skeleton containers and
+        // detach everything from the root view. The
+        // `let` views themselves stay, subtree-free.
+        candidateScroll.subviews.forEach { $0.removeFromSuperview() }
+        candidateContainer.subviews.forEach { $0.removeFromSuperview() }
+        expandOverlay.subviews.forEach { $0.removeFromSuperview() }
+        topBar.subviews.forEach { $0.removeFromSuperview() }
+        contentView.subviews.forEach { $0.removeFromSuperview() }
+        view.subviews.forEach { $0.removeFromSuperview() }
+        chevronDownImage = nil
+        chevronUpImage = nil
+        stripTrailingToExpand = nil
+        stripTrailingToClear = nil
+        stripTrailingToEdge = nil
+        contentTopConstraint = nil
     }
 
     deinit {
@@ -511,6 +639,11 @@ private var rerankWork: DispatchWorkItem?
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        isOnScreen = true
+        // Rebuild after an off-screen teardown before
+        // anything below touches views (leaves, paste
+        // check, return-key title).
+        buildViewTreeIfNeeded()
         // A touch lost across hide/panel switch must not leave the
         // touch-down count stuck > 0.
         pendingTouchDownCount = 0
@@ -622,6 +755,16 @@ private var rerankWork: DispatchWorkItem?
                 numbersPanel = nil
                 numbersReturnButton = nil
             }
+            // Retained idle controllers (other host
+            // apps' sessions) hold whole view trees;
+            // pressure is exactly when to shed them.
+            // The on-screen controller is untouched.
+            Self.controllerRegistry.removeAll { $0.vc == nil }
+            for entry in Self.controllerRegistry {
+                guard let vc = entry.vc, vc !== self,
+                      !vc.isOnScreen else { continue }
+                vc.tearDownViewTree()
+            }
         } else {
             Engine.shared.trimCaches()
             VimeMLReranker.shared.trimPrefill()
@@ -681,6 +824,14 @@ private var rerankWork: DispatchWorkItem?
                 pasteboardObserver)
             self.pasteboardObserver = nil
         }
+        // The system may retain this controller for the
+        // host app's next session instead of deiniting
+        // it; shed the view tree now, rebuild on the
+        // next appear. Done last so every cleanup
+        // above still sees the built tree.
+        isOnScreen = false
+        tearDownViewTree()
+        malloc_zone_pressure_relief(nil, 0)
     }
 
     /// Same work the clipboard timer tick did before.
@@ -805,15 +956,17 @@ private var rerankWork: DispatchWorkItem?
             for: .normal)
         clearAssocButton.tintColor = .tertiaryLabel
         clearAssocButton.isHidden = true
-        clearAssocButton.addAction(UIAction { [weak self] _ in
-            guard let self else { return }
-            if self.pendingPaste != nil {
-                self.pendingPaste = nil
-                self.refreshTopBar()
-            } else {
-                self.clearLLMSuggestions()
-            }
-        }, for: .touchUpInside)
+        if !persistentActionsInstalled {
+            clearAssocButton.addAction(UIAction { [weak self] _ in
+                guard let self else { return }
+                if self.pendingPaste != nil {
+                    self.pendingPaste = nil
+                    self.refreshTopBar()
+                } else {
+                    self.clearLLMSuggestions()
+                }
+            }, for: .touchUpInside)
+        }
         candidateContainer.bringSubviewToFront(expandButton)
         topBar.addSubview(candidateContainer)
         stripTrailingToExpand = candidateScroll.trailingAnchor.constraint(
@@ -991,13 +1144,18 @@ private var rerankWork: DispatchWorkItem?
         expandCodeLabel.lineBreakMode = .byTruncatingTail
         expandCodeLabel.translatesAutoresizingMaskIntoConstraints = false
         expandOverlay.addSubview(expandCodeLabel)
-        expandSegment.selectedSegmentIndex = 0
+        // Restore (not reset) on rebuild: the segment
+        // control itself survives teardown.
+        expandSegment.selectedSegmentIndex = expandSingleOnly ? 1 : 0
         expandSegment.translatesAutoresizingMaskIntoConstraints = false
-        expandSegment.addAction(UIAction { [weak self] _ in
-            guard let self else { return }
-            self.expandSingleOnly = self.expandSegment.selectedSegmentIndex == 1
-            self.refreshTopBar()
-        }, for: .valueChanged)
+        if !persistentActionsInstalled {
+            expandSegment.addAction(UIAction { [weak self] _ in
+                guard let self else { return }
+                self.expandSingleOnly = self.expandSegment.selectedSegmentIndex == 1
+                self.refreshTopBar()
+            }, for: .valueChanged)
+            persistentActionsInstalled = true
+        }
         expandOverlay.addSubview(expandSegment)
         let collapse = UIButton(type: .system)
         collapse.setImage(UIImage(systemName: "chevron.up"), for: .normal)
@@ -1986,7 +2144,8 @@ private var rerankWork: DispatchWorkItem?
         }
     }
 
-    private func showPanel(_ newPanel: Panel) {
+    private func showPanel(_ newPanel: Panel,
+                           restoring: Bool = false) {
         // Footprint snapshot only: recursively counting
         // views twice per switch (and a pressure-relief
         // sweep after every switch) put diagnostic cost on
@@ -2009,8 +2168,10 @@ private var rerankWork: DispatchWorkItem?
         if closingClipboard {
             ClipboardStore.shared.unload()
         }
-        if newPanel != .letters { clearLLMSuggestions() }
-        if newPanel != .letters {
+        // Restoring after teardown is not a user panel
+        // switch: keep buffer/LLM state as it was.
+        if !restoring, newPanel != .letters { clearLLMSuggestions() }
+        if !restoring, newPanel != .letters {
             commitBuffer(clearCalc: newPanel != .numbers && newPanel != .symbols)
         }
         panel = newPanel
