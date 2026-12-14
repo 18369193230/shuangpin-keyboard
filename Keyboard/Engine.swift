@@ -3562,6 +3562,15 @@ final class Engine {
               data.count == 24 + count * 16 else { return false }
         wordFreqData = data
         wordFreqCount = count
+        // Readahead the index: pair checks binary-search
+        // it at hash-scattered offsets, and cold page
+        // faults there land inside beam-expand. Clean
+        // pages, kernel-side, no resident heap growth.
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            madvise(UnsafeMutableRawPointer(mutating: base),
+                    raw.count, MADV_WILLNEED)
+        }
         return true
     }
 
@@ -3669,9 +3678,18 @@ final class Engine {
     }
 
     private func dictionaryFrequency(_ word: String) -> Int {
+        // Cache first even with the mapped index: a
+        // binary search is ~19 hash-scattered page
+        // touches in wordfreq.bin, and incremental
+        // typing re-asks the same pairs every key
+        // (pairMemo only bounds one beam call). The
+        // bounded pair cache (4000 / 250KB quota) turns
+        // repeats into a dictionary hit. Caller holds
+        // accessLock, same as every cache here.
+        if let hit = pairFreqCache[word] { return hit }
         if let data = wordFreqData, wordFreqCount > 0 {
             let hash = Self.stableHash(word)
-            return data.withUnsafeBytes { raw in
+            let score = data.withUnsafeBytes { raw in
                 var lo = 0
                 var hi = wordFreqCount - 1
                 while lo <= hi {
@@ -3694,8 +3712,9 @@ final class Engine {
                 }
                 return 0
             }
+            pairFreqCache[word] = score
+            return score
         }
-        if let hit = pairFreqCache[word] { return hit }
         let rows = query(
             sql: "SELECT code, score FROM entries "
                 + "WHERE word = ? LIMIT ?",
@@ -3895,8 +3914,16 @@ final class Engine {
                                 // querying it is a guaranteed SQL
                                 // miss per unique pair, and unique
                                 // pairs are the beam-expand cost.
-                                let pairFreq = current.last.count + row.0.count <= 4
-                                    ? dictionaryFrequency(current.last + row.0)
+                                // Joined once, reused by the
+                                // gram probe below: this was
+                                // concatenated twice per
+                                // unique pair per keystroke.
+                                let joinedCount =
+                                    current.last.count + row.0.count
+                                let joined = joinedCount <= 4
+                                    ? current.last + row.0 : ""
+                                let pairFreq = joinedCount <= 4
+                                    ? dictionaryFrequency(joined)
                                     : 0
                                 if pairFreq > 0 {
                                     bonus += min(pairFreq / 4,
@@ -3934,9 +3961,8 @@ final class Engine {
                                     }
                                 }
                                 if bonus == 0 {
-                                    let joined = current.last + row.0
-                                    if joined.count == 3
-                                        || joined.count == 4,
+                                    if joinedCount == 3
+                                        || joinedCount == 4,
                                        let gram = GramModel.shared
                                            .fragmentScore(joined) {
                                         bonus = gram > 0

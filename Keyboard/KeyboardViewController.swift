@@ -736,6 +736,10 @@ private var rerankWork: DispatchWorkItem?
         }
         VimeMLReranker.shared.reloadIfModelChanged()
         GramModel.shared.reloadIfChanged()
+        // Readahead the gram table before the first
+        // keystroke's beam probes fault its pages one
+        // by one (1.1.25 expand p95 50ms cold).
+        GramModel.shared.prewarm()
         // User approved deleting legacy container backups;
         // deleteLegacyFiles refuses until dicts/model/
         // learning all exist in the shared container.
@@ -810,6 +814,7 @@ private var rerankWork: DispatchWorkItem?
         cloudDictCandidates = []
         cloudDictBuffer = nil
         stripWidthCache.removeAll()
+        GramModel.shared.trimFragmentCache(full: full)
         if full {
             Engine.shared.clearCaches()
             // Pressure release: no immediate reload (its
@@ -846,30 +851,7 @@ private var rerankWork: DispatchWorkItem?
         } else {
             Engine.shared.trimCaches()
             VimeMLReranker.shared.trimPrefill()
-            // Expand pools are reuse, not a warehouse: a
-            // full-set grid (yi: 155 cells) grows the pool
-            // to its peak and it then sits resident through
-            // every later session. Cap what hide retains
-            // (MEMORY-MANAGEMENT.md quota); the next
-            // expansion re-pools the rest on demand.
-            if !candidateExpanded {
-                if expandButtonPool.count > 96 {
-                    expandButtonPool.removeLast(
-                        expandButtonPool.count - 96)
-                }
-                if expandRowPool.count > 32 {
-                    expandRowPool.removeLast(
-                        expandRowPool.count - 32)
-                }
-                if expandSeparatorPool.count > 32 {
-                    expandSeparatorPool.removeLast(
-                        expandSeparatorPool.count - 32)
-                }
-                if expandSidebarPool.count > 16 {
-                    expandSidebarPool.removeLast(
-                        expandSidebarPool.count - 16)
-                }
-            }
+            trimExpandPoolsToQuota()
         }
         if !full || panel != .clipboard {
             ClipboardStore.shared.unload()
@@ -882,6 +864,33 @@ private var rerankWork: DispatchWorkItem?
     /// keys+values; these caches are capped at 61 entries
     /// each, so anything beyond a few KB here means the
     /// cap logic broke, not normal growth.
+    /// Expand pools are reuse, not a warehouse: a
+    /// full-set grid (yi: 155 cells) grows the pool to
+    /// its peak and it then sits resident (device
+    /// candBtn 149 / views 640 after one expansion).
+    /// Cap what stays pooled (MEMORY-MANAGEMENT.md
+    /// quota) on hide AND on expand close, not just
+    /// hide; the next expansion re-pools on demand.
+    private func trimExpandPoolsToQuota() {
+        guard !candidateExpanded else { return }
+        if expandButtonPool.count > 96 {
+            expandButtonPool.removeLast(
+                expandButtonPool.count - 96)
+        }
+        if expandRowPool.count > 32 {
+            expandRowPool.removeLast(
+                expandRowPool.count - 32)
+        }
+        if expandSeparatorPool.count > 32 {
+            expandSeparatorPool.removeLast(
+                expandSeparatorPool.count - 32)
+        }
+        if expandSidebarPool.count > 16 {
+            expandSidebarPool.removeLast(
+                expandSidebarPool.count - 16)
+        }
+    }
+
     func publishSubsystemStats() {
         PerfLog.currentViewCount = viewCount(view)
         let llmBytes = llmCache.reduce(0) {
@@ -1287,6 +1296,7 @@ private var rerankWork: DispatchWorkItem?
         collapse.translatesAutoresizingMaskIntoConstraints = false
         collapse.addAction(UIAction { [weak self] _ in
             self?.candidateExpanded = false
+            self?.trimExpandPoolsToQuota()
             self?.refreshTopBar()
         }, for: .touchUpInside)
         expandOverlay.addSubview(collapse)

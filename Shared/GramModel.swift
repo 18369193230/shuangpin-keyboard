@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 /// Wanxiang grammar model (RIME-LMDG by amzxyz, CC BY 4.0),
@@ -270,6 +271,22 @@ final class GramModel {
     private let snapshotLock = NSLock()
     private var snapshot: (Data, UInt64)?
     private var loadKicked = false
+    /// Cross-keystroke fragment cache (guarded by
+    /// snapshotLock, probed/stored outside the mmap
+    /// read). pairMemo only bounds probes within one
+    /// beam call; incremental typing re-expands the
+    /// last positions every key, so the same joined
+    /// pairs were re-probed -- each a hash-scattered
+    /// random page in the 55MB table. Cold, that was
+    /// the beam-expand spike (device 1.1.25:
+    /// expand p95 50ms, gram line 14.92ms early,
+    /// 0.04ms once hot). Bounded: 8192 entries,
+    /// half-evicted when full, ~0.4MB worst case
+    /// (MEMORY-MANAGEMENT.md quota). Misses (0) are
+    /// cached too; "unavailable" (nil) never is.
+    private var fragmentCache: [String: Double] = [:]
+    private static let fragmentCacheLimit = 8192
+    private var prewarmedVersion: Int?
 
     private init() {}
 
@@ -298,9 +315,60 @@ final class GramModel {
                 self.snapshotLock.lock()
                 self.snapshot = nil
                 self.loadKicked = false
+                self.fragmentCache = [:]
+                self.prewarmedVersion = nil
                 self.snapshotLock.unlock()
             }
         }
+    }
+
+    /// Warm the table before the first keystroke pays
+    /// for it: load the mapping and ask the kernel to
+    /// readahead the whole file (MADV_WILLNEED) on the
+    /// gram queue. Hash-scattered probes fault random
+    /// pages; readahead puts them in the page cache
+    /// without CPU touches on any typing path and
+    /// without dirty resident growth (clean file
+    /// pages stay reclaimable). Once per installed
+    /// version per process; called on keyboard appear,
+    /// enqueued after reloadIfChanged on the same
+    /// serial queue so ordering is preserved. Beam
+    /// probes use the snapshot directly and never wait
+    /// behind this; only score() shares the queue, and
+    /// it is debounced rerank work, not per-key.
+    func prewarm() {
+        queue.async { [weak self] in
+            guard let self,
+                  self.prewarmedVersion
+                      != GramInstaller.installedVersion,
+                  self.ensureLoaded(), let data = self.data
+            else { return }
+            self.prewarmedVersion =
+                GramInstaller.installedVersion
+            data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                madvise(UnsafeMutableRawPointer(
+                            mutating: base),
+                        raw.count, MADV_WILLNEED)
+            }
+        }
+    }
+
+    /// Memory-pressure / hide trim for the fragment
+    /// cache (the mapping itself is clean pages and
+    /// stays). Full drops it; half keeps the warm set.
+    func trimFragmentCache(full: Bool) {
+        snapshotLock.lock()
+        if full {
+            fragmentCache = [:]
+        } else if fragmentCache.count
+                      > Self.fragmentCacheLimit / 2 {
+            let drop = fragmentCache.count / 2
+            for key in Array(fragmentCache.keys.prefix(drop)) {
+                fragmentCache[key] = nil
+            }
+        }
+        snapshotLock.unlock()
     }
 
     /// Per-candidate gram scores in [0, 2], or [] when the
@@ -341,6 +409,10 @@ final class GramModel {
         let length = fragment.count
         guard length == 3 || length == 4 else { return nil }
         snapshotLock.lock()
+        if let hit = fragmentCache[fragment] {
+            snapshotLock.unlock()
+            return hit
+        }
         let snap = snapshot
         let kick = snap == nil && !loadKicked
         if kick { loadKicked = true }
@@ -353,8 +425,8 @@ final class GramModel {
             }
             return nil
         }
-        return mapped.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return nil }
+        let score: Double = mapped.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return 0 }
             guard let value = Self.lookup(
                 fragment: fragment,
                 bytes: base.assumingMemoryBound(
@@ -363,6 +435,16 @@ final class GramModel {
             else { return 0 }
             return min(max(value - Self.baseline(length), 0), 2)
         }
+        snapshotLock.lock()
+        if fragmentCache.count >= Self.fragmentCacheLimit {
+            let drop = fragmentCache.count / 2
+            for key in Array(fragmentCache.keys.prefix(drop)) {
+                fragmentCache[key] = nil
+            }
+        }
+        fragmentCache[fragment] = score
+        snapshotLock.unlock()
+        return score
     }
 
     private func scoreLocked(

@@ -113,3 +113,15 @@ key p95 ≤1.5ms、strip p95 ≤4ms。超线先查档位（tier 行）与池（c
    avail 门 56→64MB，依据 large 常驻 +26MB、frag +19
    实测与 28MB 加载门；真机复测为验证点（看 tier/loadMs/
    mem/peak/frag），阈值只决定是否升级 large，不砍功能。
+10. gram/wordfreq 冷页 fault 治理（2026-12-15，1.1.25 真机
+    compute p95 61ms / beam-expand p95 50ms）：beam 每键
+    gram 探针离线实测 96–970 次/句（erbldowjtcde 970），
+    哈希散布在 55MB 表上逐页 fault；pairMemo 只 bound
+    单次 beam，增量打字每键重探同批词对。落地：gram
+    片段跨键缓存（8192 条上限、半淘汰、最坏约 0.4MB，
+    配额计入缓存总账，hide 半裁/压力全清）、键盘出现时
+    MADV_WILLNEED 预读 gram 表、wordfreq 索引加载后同样
+    预读、pair 词频缓存对 mmap 索引常开（原只 SQL
+    fallback 用）、joined 字符串只拼一次、展开池关闭
+    展开层时即裁到配额（原只 hide 裁，candBtn 149/
+    views 640 常驻）。排序行为不变（纯缓存/预读/池）。
