@@ -377,7 +377,7 @@ class AneRunner:
             for r, h in enumerate(rows[:len(hyps)]):
                 logp = logits[r] - lse[r]
                 top = np.argpartition(
-                    -logp[[i for i, _ in hanzi]], 32)[:32]
+                    -logp[[i - 8 for i, _ in hanzi]], 32)[:32]
                 for t in top:
                     tid, piece = hanzi[t]
                     text = h[1] + piece
