@@ -313,6 +313,9 @@ final class VimeMLReranker {
                 aneModels = [:]
                 aneTierSmall = nil
                 do {
+                    guard #available(iOS 18, *) else {
+                        return nil
+                    }
                     try loadLegacy(
                         dir: cacheDirectory,
                         vocab: cacheDirectory
@@ -583,6 +586,10 @@ final class VimeMLReranker {
             }
         }
         do {
+            guard #available(iOS 18, *) else {
+                setState(.failed("needs iOS 18"))
+                return false
+            }
             try loadLegacy(dir: dir, vocab: vocab)
             return true
         } catch {
