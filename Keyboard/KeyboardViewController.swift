@@ -3685,8 +3685,10 @@ private var rerankWork: DispatchWorkItem?
     /// and the buffer is still the same. Only order changes;
     /// no candidate is added or removed. Single syllables are
     /// skipped: with two letters the dictionary order and the
-    /// user's learning already decide, and the model earns its
-    /// latency on words and sentences.
+    /// user's learning already decide. Two syllables (four
+    /// letters) already rerank: same-sound word ambiguity is
+    /// exactly where the model earns its latency, and most
+    /// typing is short words that never reached six letters.
     private func requestRerank() {
         // Debounce: model inference is ~20ms of CPU competing
         // with candidate computation on every keystroke, and
@@ -3721,7 +3723,7 @@ private var rerankWork: DispatchWorkItem?
         let thermal = ProcessInfo.processInfo.thermalState
         guard localRerankEnabled, hasFullAccess,
               thermal != .serious, thermal != .critical,
-              snapshot.count >= 6, candidatesBuffer == snapshot,
+              snapshot.count >= 4, candidatesBuffer == snapshot,
               candidates.count > 1 else { return }
         let head = Array(candidates.prefix(10))
         // Prefer the cached context; only read the host once
