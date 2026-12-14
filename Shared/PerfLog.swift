@@ -49,6 +49,21 @@ enum PerfLog {
     /// copied (counting recursively per panel switch put
     /// diagnostic cost on the switch hot path).
     static var currentViewCount = -1
+    // ANE diagnostics (diagnosis only, no behaviour):
+    // compute-plan summary cached as one string after
+    // model load, rerank error count + last error text,
+    // available memory recorded before model load, and
+    // total rerank calls for a per-minute rate.
+    static var aneLine = ""
+    static var rerankErrorCount = 0
+    static var rerankLastError = ""
+    static var availMemBeforeLoadMB = -1.0
+    static var rerankTotal = 0
+    static let processStart = Date()
+    static func recordRerankError(_ error: Error) {
+        rerankErrorCount += 1
+        rerankLastError = String(describing: error)
+    }
     static func footprintMB() -> Double {
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(
@@ -165,6 +180,19 @@ enum PerfLog {
                     : panelSnapshots.joined(separator: " | "))
                     + " viewsNow=\(currentViewCount)"
                     + " vcDeinit=\(controllerDeinitCount)",
+                aneLine.isEmpty ? "ane: n/a" : aneLine,
+                String(format: "rerankErr: n=%d last=%@",
+                       rerankErrorCount,
+                       rerankLastError.isEmpty
+                           ? "none" : rerankLastError),
+                String(format: "thermal: %@ rerankPerMin=%.1f "
+                           + "availMemBeforeLoad=%.1fMB",
+                       String(describing:
+                           ProcessInfo.processInfo.thermalState),
+                       Double(rerankTotal) / max(1.0 / 60.0,
+                           Date().timeIntervalSince(processStart)
+                               / 60.0),
+                       availMemBeforeLoadMB),
                 line("key", key), line("strip", strip),
                 line("flush", flush), line("rerank", rerank),
                 line("compute<=8", compute[0]),

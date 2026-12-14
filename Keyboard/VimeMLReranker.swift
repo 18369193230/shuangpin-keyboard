@@ -1,4 +1,5 @@
 import CoreML
+import Darwin
 import Foundation
 
 /// On-device candidate reranking with VimeML vimeml-zh-v2-20m
@@ -201,6 +202,7 @@ final class VimeMLReranker {
             return nil
         }
         let perfT0 = CFAbsoluteTimeGetCurrent()
+        PerfLog.rerankTotal += 1
         defer { PerfLog.record(&PerfLog.rerank, perfT0) }
 
         // Joint encoding, as the official scorer: encode
@@ -320,6 +322,7 @@ final class VimeMLReranker {
             }
             return scores
         } catch {
+            PerfLog.recordRerankError(error)
             return nil
         }
     }
@@ -394,6 +397,8 @@ final class VimeMLReranker {
             guard #available(iOS 18, *) else {
                 throw CocoaError(.featureUnsupported)
             }
+            PerfLog.availMemBeforeLoadMB =
+                Double(os_proc_available_memory()) / 1_048_576
             let scoreConfig = MLModelConfiguration()
             scoreConfig.computeUnits = .cpuAndNeuralEngine
             scoreConfig.functionName = "score"
@@ -407,8 +412,10 @@ final class VimeMLReranker {
             tokenizer = try VimeMLTokenizer(vocabURL: vocab)
             loadedVersion = installedVersion
             setState(.ready)
+            diagnoseComputePlan(compiled: compiled)
             return true
         } catch {
+            PerfLog.recordRerankError(error)
             // Silent backoff, same as cloud candidates: a dead
             // network or a corrupt cache must not retry per key.
             // The error text goes to the panel button so a
@@ -421,6 +428,87 @@ final class VimeMLReranker {
             setState(.failed(String(describing: error)))
             return false
         }
+    }
+
+    /// Diagnosis only: ask Core ML where score/prefix
+    /// operators will actually run (ANE vs CPU fallback)
+    /// and cache one summary string for PerfLog. Runs
+    /// off the scoring queue at utility priority, one
+    /// function at a time, plan released after each.
+    private func diagnoseComputePlan(compiled: URL) {
+        guard #available(iOS 17.4, *) else {
+            PerfLog.aneLine = "ane: needs iOS 17.4+"
+            return
+        }
+        Task.detached(priority: .utility) {
+            var parts: [String] = []
+            for name in ["score", "prefix"] {
+                let config = MLModelConfiguration()
+                config.computeUnits = .cpuAndNeuralEngine
+                config.functionName = name
+                do {
+                    let plan = try await MLComputePlan.load(
+                        contentsOf: compiled,
+                        configuration: config)
+                    parts.append(
+                        Self.summarize(plan: plan, name: name))
+                } catch {
+                    parts.append("\(name): plan failed "
+                        + String(describing: error))
+                }
+            }
+            PerfLog.aneLine = "ane: "
+                + parts.joined(separator: " | ")
+        }
+    }
+
+    @available(iOS 17.4, *)
+    private static func summarize(
+        plan: MLComputePlan, name: String
+    ) -> String {
+        guard case let .program(program) = plan.modelStructure
+        else { return "\(name): not a program" }
+        var costByDevice: [String: Double] = [:]
+        var countByDevice: [String: Int] = [:]
+        var nonANE: [String: Double] = [:]
+        var totalCost = 0.0
+        var totalOps = 0
+        for function in program.functions.values {
+            for op in function.block.operations {
+                let device = plan.deviceUsage(for: op)
+                    .map { String(describing: $0.preferred) }
+                    ?? "unknown"
+                let cost = plan.estimatedCost(of: op)?.weight
+                    ?? 0
+                costByDevice[device, default: 0] += cost
+                countByDevice[device, default: 0] += 1
+                totalCost += cost
+                totalOps += 1
+                if device != "neuralEngine" {
+                    nonANE[op.operatorName, default: 0] += cost
+                }
+            }
+        }
+        func pct(_ device: String) -> String {
+            let share = totalCost > 0
+                ? (costByDevice[device] ?? 0) / totalCost * 100
+                : 0
+            return String(format: "%.1f%%/%dops", share,
+                          countByDevice[device] ?? 0)
+        }
+        let top = nonANE.sorted { $0.value > $1.value }
+            .prefix(5)
+            .map { entry in
+                String(format: "%@ %.1f%%", entry.key,
+                       totalCost > 0
+                           ? entry.value / totalCost * 100 : 0)
+            }
+            .joined(separator: ",")
+        return String(
+            format: "%@ ops=%d ane=%@ cpu=%@ gpu=%@ "
+                + "topNonANE=[%@]",
+            name, totalOps, pct("neuralEngine"), pct("cpu"),
+            pct("gpu"), top)
     }
 
 }
