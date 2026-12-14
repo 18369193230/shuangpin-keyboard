@@ -91,6 +91,15 @@ enum ModelInstaller {
         hasANEFiles && installedVersion == modelVersion
     }
 
+    /// ANE package usable for reranking (v3+). Gating
+    /// rerank on == modelVersion silently dropped v3
+    /// installs to the legacy CPU package after the v4
+    /// bump (loadMs legacy on device); only association
+    /// needs v4 (hasStepModel).
+    static var hasANEModel: Bool {
+        hasANEFiles && installedVersion >= 3
+    }
+
     enum Progress {
         case downloading(Double)
         case installing

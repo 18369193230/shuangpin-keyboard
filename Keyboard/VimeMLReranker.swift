@@ -359,7 +359,10 @@ final class VimeMLReranker {
                 prefixValue = zero
             } else if let hit = cachedPrefill,
                       hit.tokens == prefillTokens,
-                      hit.key.shape[3].intValue == slots {
+                      hit.key.shape.count == 5,
+                      hit.value.shape.count == 5,
+                      hit.key.shape[3].intValue == slots,
+                      hit.value.shape[3].intValue == slots {
                 prefixKey = hit.key
                 prefixValue = hit.value
             } else {
@@ -382,8 +385,10 @@ final class VimeMLReranker {
                 shape: [12280], dataType: .int32)
             let allowedPtr = allowed.dataPointer
                 .assumingMemoryBound(to: Int32.self)
+            let allowedStride = allowed.strides.first?
+                .intValue ?? 1
             for i in 0..<12280 {
-                allowedPtr[i] = Int32(i + 8)
+                allowedPtr[i * allowedStride] = Int32(i + 8)
             }
             let prefixLength = try MLMultiArray(
                 shape: [1], dataType: .int32)
@@ -422,6 +427,11 @@ final class VimeMLReranker {
                         shape: [9, 16, 6, 8, 64].map {
                             NSNumber(value: $0)
                         }, dataType: .float32)
+                    // Stride-aware writes: MLMultiArray
+                    // storage is not guaranteed contiguous
+                    // (ANE-backed arrays may pad rows), and
+                    // raw contiguous indexing past a padded
+                    // row reads/writes out of bounds.
                     let idPtr = inputIDs.dataPointer
                         .assumingMemoryBound(to: Int32.self)
                     let posPtr = position.dataPointer
@@ -430,22 +440,46 @@ final class VimeMLReranker {
                         .assumingMemoryBound(to: Float.self)
                     let vcPtr = valueCache.dataPointer
                         .assumingMemoryBound(to: Float.self)
+                    let idStride = inputIDs.strides.first?
+                        .intValue ?? 1
+                    let posStride = position.strides.first?
+                        .intValue ?? 1
+                    let kcStrides = keyCache.strides.map(
+                        \.intValue)
+                    let vcStrides = valueCache.strides.map(
+                        \.intValue)
+                    guard kcStrides.count == 5,
+                          vcStrides.count == 5 else {
+                        throw CocoaError(.featureUnsupported)
+                    }
                     for (row, hyp) in rows.enumerated() {
-                        idPtr[row] = hyp.fedToken
-                        posPtr[row] = Int32(hyp.position)
+                        idPtr[row * idStride] = hyp.fedToken
+                        posPtr[row * posStride] =
+                            Int32(hyp.position)
                         // [layer][head][slot][64] ->
                         // [layer][row][head][slot][64]
                         for layer in 0..<9 {
                             for head in 0..<6 {
                                 let src = (layer * 6 + head)
                                     * 8 * 64
-                                let dst = ((layer * 16 + row)
-                                    * 6 + head) * 8 * 64
-                                for i in 0..<(8 * 64) {
-                                    kcPtr[dst + i] =
-                                        hyp.keyCache[src + i]
-                                    vcPtr[dst + i] =
-                                        hyp.valueCache[src + i]
+                                let kcDst = layer * kcStrides[0]
+                                    + row * kcStrides[1]
+                                    + head * kcStrides[2]
+                                let vcDst = layer * vcStrides[0]
+                                    + row * vcStrides[1]
+                                    + head * vcStrides[2]
+                                for slot in 0..<8 {
+                                    for d in 0..<64 {
+                                        let i = slot * 64 + d
+                                        kcPtr[kcDst
+                                            + slot * kcStrides[3]
+                                            + d * kcStrides[4]] =
+                                            hyp.keyCache[src + i]
+                                        vcPtr[vcDst
+                                            + slot * vcStrides[3]
+                                            + d * vcStrides[4]] =
+                                            hyp.valueCache[src + i]
+                                    }
                                 }
                             }
                         }
@@ -484,6 +518,37 @@ final class VimeMLReranker {
                     stepOut = (logits, lse, newKey, newValue)
                 }
                 guard let stepOut else { return nil }
+                // Validate shape/dtype before any raw
+                // pointer read. ANE outputs may carry
+                // padded strides; assuming contiguous
+                // [16,12280] logits (or [9,16,6,1,64]
+                // new KV) walks off the allocation on
+                // later rows -- the suspected inference
+                // crash. Fail closed to local association
+                // on any mismatch instead.
+                func shapeOK(_ a: MLMultiArray,
+                             _ dims: [Int]) -> Bool {
+                    a.dataType == .float32
+                        && a.shape.map(\.intValue) == dims
+                        && a.strides.count == dims.count
+                }
+                guard shapeOK(stepOut.logits, [16, 12280]),
+                      stepOut.lse.dataType == .float32,
+                      stepOut.lse.shape.first?.intValue == 16,
+                      !stepOut.lse.strides.isEmpty,
+                      stepOut.newKey.dataType == .float32,
+                      stepOut.newValue.dataType == .float32,
+                      stepOut.newKey.shape.count == 5,
+                      stepOut.newValue.shape.count == 5,
+                      stepOut.newKey.shape[0].intValue == 9,
+                      stepOut.newKey.shape[1].intValue == 16,
+                      stepOut.newKey.shape[2].intValue == 6,
+                      stepOut.newKey.shape[4].intValue == 64,
+                      stepOut.newValue.shape.map(\.intValue)
+                          == stepOut.newKey.shape.map(\.intValue),
+                      stepOut.newKey.strides.count == 5,
+                      stepOut.newValue.strides.count == 5
+                else { return nil }
                 let logitsPtr = stepOut.logits.dataPointer
                     .assumingMemoryBound(to: Float.self)
                 let lsePtr = stepOut.lse.dataPointer
@@ -492,6 +557,14 @@ final class VimeMLReranker {
                     .assumingMemoryBound(to: Float.self)
                 let nvPtr = stepOut.newValue.dataPointer
                     .assumingMemoryBound(to: Float.self)
+                let logitStrides = stepOut.logits.strides
+                    .map(\.intValue)
+                let lseStride = stepOut.lse.strides[0]
+                    .intValue
+                let nkStrides = stepOut.newKey.strides
+                    .map(\.intValue)
+                let nvStrides = stepOut.newValue.strides
+                    .map(\.intValue)
                 var candidates: [PhraseHyp] = []
                 for (row, hyp) in hyps.enumerated() {
                     // Top-32 hanzi expansions per row by
@@ -500,13 +573,17 @@ final class VimeMLReranker {
                     var top: [(score: Double, id: Int32,
                                text: String, chars: Int)] = []
                     top.reserveCapacity(33)
-                    let base = row * 12280
-                    let lse = Double(lsePtr[row])
+                    let base = row * logitStrides[0]
+                    let lse = Double(
+                        lsePtr[row * lseStride])
                     for token in tokenizer.hanziTokens
-                    where hyp.text.count + token.chars <= 6 {
+                    where hyp.text.count + token.chars <= 6
+                        && token.id >= 8
+                        && token.id < 12288 {
                         let score = hyp.score
-                            + Double(logitsPtr[
-                                base + Int(token.id) - 8]) - lse
+                            + Double(logitsPtr[base
+                                + (Int(token.id) - 8)
+                                    * logitStrides[1]]) - lse
                         if top.count < 32
                             || score > top[top.count - 1].score {
                             top.append((score, token.id,
@@ -522,15 +599,24 @@ final class VimeMLReranker {
                         var valueCache = hyp.valueCache
                         for layer in 0..<9 {
                             for head in 0..<6 {
-                                let src = ((layer * 16 + row)
-                                    * 6 + head) * 64
+                                // new KV slot 0 only
+                                // (export validation:
+                                // nk[:, row, :, 0]).
+                                let nkSrc = layer * nkStrides[0]
+                                    + row * nkStrides[1]
+                                    + head * nkStrides[2]
+                                let nvSrc = layer * nvStrides[0]
+                                    + row * nvStrides[1]
+                                    + head * nvStrides[2]
                                 let dst = ((layer * 6 + head)
                                     * 8 + hyp.position) * 64
-                                for i in 0..<64 {
-                                    keyCache[dst + i] =
-                                        nkPtr[src + i]
-                                    valueCache[dst + i] =
-                                        nvPtr[src + i]
+                                for d in 0..<64 {
+                                    keyCache[dst + d] =
+                                        nkPtr[nkSrc
+                                            + d * nkStrides[4]]
+                                    valueCache[dst + d] =
+                                        nvPtr[nvSrc
+                                            + d * nvStrides[4]]
                                 }
                             }
                         }
@@ -1026,17 +1112,38 @@ final class VimeMLReranker {
                 .map { NSNumber(value: $0) },
             dataType: .float32)
         let copy = min(have, slots)
-        // Contiguous float32 both sides (model outputs and
-        // our own arrays); copy per (layer,head) slab.
+        // Stride-aware both sides: model-output KV may
+        // carry padded strides, so contiguous slab math
+        // can read out of bounds. Fail closed on any
+        // unexpected shape/dtype.
+        guard kv.dataType == .float32,
+              kv.shape.count == 5,
+              kv.shape[0].intValue == 9,
+              kv.shape[1].intValue == 1,
+              kv.shape[2].intValue == 6,
+              kv.shape[4].intValue == 64,
+              kv.strides.count == 5,
+              out.strides.count == 5
+        else { throw CocoaError(.featureUnsupported) }
         let src = kv.dataPointer
             .assumingMemoryBound(to: Float.self)
         let dst = out.dataPointer
             .assumingMemoryBound(to: Float.self)
-        for slab in 0..<(9 * 6) {
-            for t in 0..<copy {
-                for d in 0..<64 {
-                    dst[(slab * slots + t) * 64 + d] =
-                        src[(slab * have + t) * 64 + d]
+        let sStrides = kv.strides.map(\.intValue)
+        let dStrides = out.strides.map(\.intValue)
+        for layer in 0..<9 {
+            for head in 0..<6 {
+                for t in 0..<copy {
+                    let sBase = layer * sStrides[0]
+                        + head * sStrides[2]
+                        + t * sStrides[3]
+                    let dBase = layer * dStrides[0]
+                        + head * dStrides[2]
+                        + t * dStrides[3]
+                    for d in 0..<64 {
+                        dst[dBase + d * dStrides[4]] =
+                            src[sBase + d * sStrides[4]]
+                    }
                 }
             }
         }
@@ -1077,7 +1184,7 @@ final class VimeMLReranker {
         // package in the same call (old model never
         // deleted by the installer). Mem snapshots around
         // load go to PerfLog via availMem + ane line.
-        if ModelInstaller.isANEInstalled {
+        if ModelInstaller.hasANEModel {
             // Select ANE package only; MLModels load lazily
             // per tier in ensureANETier on first rerank, so
             // keyboard appear pays no model peak at all.
