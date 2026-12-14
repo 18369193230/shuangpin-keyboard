@@ -311,7 +311,7 @@ final class Engine {
     /// One word boundary in beam scoring (frequency - boundary
     /// per word). This is a fitted constant, not a derived
     /// bound: a split path (f1+f2-boundary+bonuses, where each
-    /// word can also carry up to +3400 codeBoost and up to
+    /// word can also carry up to +2000 codeBoost and up to
     /// 2600 of collocation/bigram bonus) competes against a
     /// long-word path whose frequency can be as low as the
     /// 4000 floor, so no single value makes splitting "never
@@ -2626,10 +2626,23 @@ final class Engine {
         // learned phrases for this code and exact whole words
         // (an adult-package word typed in full included).
         var protectedTexts = Set<String>()
+        // Only a phrase picked at least twice (decayed) earns
+        // the front lane. A single pick used to pin its text
+        // first for this code forever (score 100000), so one
+        // accidental or context-specific pick (出显的/出线的
+        // for iuxmde) buried the common 出现的, whose beam
+        // score leads by ~3650. Weak phrases are inserted
+        // after the top two below, still visible, and a
+        // second pick promotes them to the front lane.
+        var weakPhrases: [(text: String, effective: Double)] = []
         for phrase in rankedPhrases(for: buffer).prefix(3) {
             protectedTexts.insert(phrase.text)
-            add(phrase.text, buffer.count,
-                100_000 + Int(phrase.effective * 100))
+            if phrase.effective >= 2 {
+                add(phrase.text, buffer.count,
+                    100_000 + Int(phrase.effective * 100))
+            } else {
+                weakPhrases.append((phrase.text, phrase.effective))
+            }
         }
 
         let syllables = buffer.count / 2
@@ -2908,6 +2921,22 @@ final class Engine {
                     result[slot] = row
                 }
             }
+        }
+        // Weak learned phrases (single pick): visible after
+        // the top two, never ahead of the common word the
+        // engine/model rank first. Score stays on the normal
+        // scale so rerank blending treats it as a candidate,
+        // not a pin.
+        for phrase in weakPhrases.reversed()
+        where !result.contains(where: {
+            $0.text == phrase.text && $0.consumed == buffer.count
+        }) {
+            result.insert(
+                Candidate(text: phrase.text,
+                          consumed: buffer.count,
+                          score: 6000 + Int(phrase.effective * 100),
+                          source: .exact),
+                at: min(2, result.count))
         }
         // Dedupe before the guarantee, so the guarantee counts
         // the list the user actually sees.
@@ -3487,7 +3516,7 @@ final class Engine {
                                 }
                                 trackPrevs.insert(current.2.hashValue)
                                 if let count = bigrams[current.2]?[row.0] {
-                                    bonus += min(count, 4) * 400
+                                    bonus += min(count, 4) * 200
                                 }
                                 pairMemo[current.2, default: [:]][row.0] = bonus
                             }
@@ -3747,7 +3776,7 @@ final class Engine {
     }
 
     /// Personal boost for a word picked under this code.
-    /// Capped at 3*800+5*200 = 3400 so a few picks cannot
+    /// Capped at 3*500+5*100 = 2000 so a few picks cannot
     /// bury a common word, and it never crosses readings.
     /// Decays on the same 7/30-day brackets as userBoost, so
     /// an accidental pick fades instead of pinning forever;
@@ -3760,7 +3789,7 @@ final class Engine {
         }
         let count = min(codeCounts[code]?[word] ?? 0, 8)
         guard count > 0 else { return 0 }
-        let base = min(count, 3) * 800 + max(0, count - 3) * 200
+        let base = min(count, 3) * 500 + max(0, count - 3) * 100
         let last = codeCountTimes[code]?[word] ?? 0
         guard last > 0 else { return Int(Double(base) * 0.6) }
         let ageDays = (boostNow - last) / 86400

@@ -4165,7 +4165,7 @@ private var rerankWork: DispatchWorkItem?
         let boosts = Engine.shared.learnedBoosts(
             code: snapshot, words: head.map(\.text))
         let pinned = head.filter {
-            (boosts[$0.text] ?? 0) >= 1600
+            (boosts[$0.text] ?? 0) >= 1000
         }.map(\.text)
         VimeMLReranker.shared.score(
             context: context,
@@ -4414,6 +4414,8 @@ private var rerankWork: DispatchWorkItem?
         if let oldTop = candidates.first?.text,
            let newTop = reordered.first?.text,
            oldTop != newTop,
+           (candidates.first?.score ?? 0) < 100_000,
+           (reordered.first?.score ?? 0) < 100_000,
            !newTop.hasPrefix(oldTop), !oldTop.hasPrefix(newTop) {
             rerankCarry = (buffer, newTop, oldTop, Date())
         }
