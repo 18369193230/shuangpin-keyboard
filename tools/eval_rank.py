@@ -17,7 +17,7 @@ Not simulated, and why it does not change this file's top-1:
   code is decided by.
 - user bigram (min(count,4)*400): empty offline.
 
-Simulated and aligned: fetch 40 per segment, keep 8, boundary 9750,
+Simulated and aligned: fetch 40 per segment, keep 8, boundary 9500,
 collocation min(pairFreq/4, 1000), sentence bonus cap 2000, lane
 order exact-top-5 then 5 beam sentences for 3+ syllables. Segment
 correction (beam_corrected) mirrors the engine's unified beam
@@ -47,7 +47,7 @@ Usage:
   python3 tools/eval_rank.py --db /tmp/dictcheck/natural-standard.db \
       --generate tools/eval/samples.jsonl
   python3 tools/eval_rank.py --db /tmp/dictcheck/merged.db \
-      --samples tools/eval/samples.jsonl --boundary 9750
+      --samples tools/eval/samples.jsonl --boundary 9500
 """
 import argparse
 import json
@@ -55,7 +55,7 @@ import os
 import sqlite3
 from collections import defaultdict
 
-NEUTRAL = 4000
+NEUTRAL = 3300
 COLLOCATION_CAP = 1000
 SENTENCE_BONUS_CAP = 2000
 

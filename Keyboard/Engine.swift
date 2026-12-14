@@ -304,17 +304,28 @@ final class Engine {
     }
     private var overlay = OverlayIndex()
     /// Neutral frequency for an addon word with no base row.
-    /// Daily words cluster at 4200–5700; 4000 sits just under that
-    /// floor so a new addon word can still appear, but does not
-    /// outrank 记不住 (4218) on prefix or beam.
-    private static let neutralFrequency = 4000
+    /// Measured on the merged dictionary (base 2026.12.14.1 +
+    /// adult/poetry/adult-plus/expand, 163583 overlay keys,
+    /// only 12851 with a base shadow): base 2-syllable rows
+    /// have median score 3925 and per-code top-1 median 4115,
+    /// so the old 4000 floor sat above the common word for
+    /// 42% of 2-syllable codes -- an addon-only word the user
+    /// never picked ranked first for 1323 codes (2.35%) and
+    /// in the exact top 5 for 7.4%. At 3300 addon-first drops
+    /// to 0.31% of codes, the addon word still shows in the
+    /// top 10 for 97.9% of codes that have one (typed in full
+    /// it stays findable; one pick then learns it up), and
+    /// the merged-dictionary eval improves top1 169->171,
+    /// top5 215->216 of 235. Addon packs supplement; they do
+    /// not outrank daily words.
+    private static let neutralFrequency = 3300
     /// One word boundary in beam scoring (frequency - boundary
     /// per word). This is a fitted constant, not a derived
     /// bound: a split path (f1+f2-boundary+bonuses, where each
     /// word can also carry up to +2000 codeBoost and up to
     /// 2600 of collocation/bigram bonus) competes against a
     /// long-word path whose frequency can be as low as the
-    /// 4000 floor, so no single value makes splitting "never
+    /// 3300 floor, so no single value makes splitting "never
     /// pay". 9750 (raised from 9500, 2026-12-14): blind
     /// sentence set composed from dictionary words (736
     /// samples, no user examples) top1 377->384, top5
@@ -1177,7 +1188,22 @@ final class Engine {
     /// call this.
     private func frequencyScore(_ code: String, _ word: String, _ stored: Int) -> Int {
         let hash = rowHash(code, word)
-        guard overlay.contains(hash) else { return stored }
+        guard overlay.contains(hash) else {
+            // Stored score above the daily ceiling on a
+            // multi-syllable code is addon source priority
+            // (8100-9200), not frequency. It reaches here
+            // only when the overlay index has not landed yet
+            // (first moments after launch) or its state was
+            // lost while the rows stayed merged; either way
+            // it must not outrank every daily word. The base
+            // dictionary has exactly two such rows, both
+            // 5-syllable proper names, and single characters
+            // (code.count == 2, 的 7886) are exempt.
+            if code.count > 2, stored > Self.dailyScoreCeiling {
+                return Self.neutralFrequency
+            }
+            return stored
+        }
         return overlay.frequency(hash) ?? Self.neutralFrequency
     }
 
@@ -2292,8 +2318,31 @@ final class Engine {
     }
 
     private func exact(_ code: String, limit: Int) -> [(String, Int)] {
-        query(sql: "SELECT word, score FROM entries WHERE code = ? ORDER BY score DESC LIMIT ?",
-              bind: code, limit: limit)
+        let rows = query(
+            sql: "SELECT word, score FROM entries WHERE code = ? ORDER BY score DESC LIMIT ?",
+            bind: code, limit: limit)
+        // Fetch-window guard, same shape as prefix's two
+        // pages: ORDER BY stored score lets addon rows
+        // (8100-9200) fill the whole LIMIT and push daily
+        // rows out before frequencyScore ever sees them.
+        // Measured on the merged dictionary this is rare
+        // today (codes are sparse; no 2-4 syllable code
+        // loses its base top-1 at limit 50, fuzzy variants
+        // at limit 3 lose it for 0.2% of 2-syllable codes),
+        // but it grows with every addon pack. Only pay the
+        // second query when the page came back full with
+        // addon-band scores in it; callers re-rank by
+        // frequency and cut to their own keep count.
+        guard rows.count == limit,
+              rows.contains(where: { $0.1 > Self.dailyScoreCeiling })
+        else { return rows }
+        let daily = query(
+            sql: "SELECT word, score FROM entries WHERE code = ? "
+                + "AND score <= \(Self.dailyScoreCeiling) "
+                + "ORDER BY score DESC LIMIT ?",
+            bind: code, limit: limit)
+        var seen = Set(rows.map { $0.0 })
+        return rows + daily.filter { seen.insert($0.0).inserted }
     }
 
     /// Prefix scans for 1-2 letter codes are the one raw-row
@@ -3093,10 +3142,10 @@ final class Engine {
 
     private func fuzzyVariantRows(_ code: String) -> [(String, Int)] {
         if let hit = fuzzyVariantCache[code] { return hit }
-        let rows = query(
-            sql: "SELECT word, score FROM entries WHERE code = ? "
-                + "ORDER BY score DESC LIMIT ?",
-            bind: code, limit: 3)
+        // exact() carries the daily-band second page: at
+        // limit 3 a variant code with three addon rows
+        // otherwise never fetches its common word at all.
+        let rows = exact(code, limit: 3)
         fuzzyVariantCache[code] = rows
         return rows
     }
@@ -3207,7 +3256,9 @@ final class Engine {
         }
         let count = Int(u32(16))
         guard u32(0) == 0x3151_4657,  // magic, LE bytes "WFQ1"
-              u32(4) == 1,
+              // v2: neutralFrequency 4000 -> 3300 is baked
+              // into addon-only entries; v1 files rebuild.
+              u32(4) == 2,
               u64(8) == fingerprint,
               count > 0,
               data.count == 24 + count * 16 else { return false }
@@ -3290,7 +3341,7 @@ final class Engine {
                 withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
             }
             append32(0x3151_4657)
-            append32(1)
+            append32(2)
             append64(fingerprint)
             append32(UInt32(uniqueCount))
             append32(0)
