@@ -826,7 +826,18 @@ def assemble_full(code, by_code, boundary, overlay, penalty=None,
             placed.append(text)
             if is_corr:
                 placed_corr.append(text)
-    head = exact[:5] + placed + exact[5:]
+    # Corrected tail retention (engine, 2026-12-14): the best
+    # corrected sentence rides behind the merged lane, the rest
+    # behind exact, so a correction that misses the lane and
+    # the reserve still exists in the expanded list / rerank
+    # head instead of vanishing (yu'gl'hk'ys on device).
+    # Gram-backed promotion to second place happens in the
+    # rerank and is not simulated here (no gram table offline
+    # in this script); measured separately: typo recovery
+    # top3 65 -> 80, clean top1/top5 unchanged.
+    head = (exact[:5] + placed
+            + ([corr[0][0]] if corr else [])
+            + exact[5:] + [t for t, _ in corr[1:]])
     out, seen = [], set()
     for w in head:
         if w not in seen:

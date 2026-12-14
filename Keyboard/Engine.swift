@@ -28,6 +28,14 @@ struct Candidate {
         case beamClean
         case fuzzy
         case corrected
+        /// Cloud dictionary candidate (云端词库候选):
+        /// queried from the server lexicon and merged
+        /// into the strip. Not cloud LLM association
+        /// (green star) and not local model association
+        /// (blue diamond); the yellow cloud marker in
+        /// the UI keys off this case, so provenance
+        /// must survive every merge/reorder.
+        case cloudDict
         var isCorrection: Bool {
             self == .fuzzy || self == .corrected
         }
@@ -2886,8 +2894,32 @@ final class Engine {
                             source: sentence.2)
                     }
                 }
+                // The best corrected sentence rides right
+                // behind the merged lane even when it did
+                // not place there. It used to exist only
+                // inside the lane or the position-5
+                // reserve; when learning/context boosts
+                // pushed five clean variants ahead of it
+                // and the reserve found no disposable slot
+                // (top 5 all full-coverage, no exact #5),
+                // the correction vanished from the list
+                // entirely -- yu'gl'hk'ys on device showed
+                // no 应该好用 in the expanded panel at all,
+                // while offline it ranked 3rd. Behind the
+                // lane it stays out of the top 5, but the
+                // expanded panel and the rerank head (top
+                // 16) always see it, so gram evidence can
+                // still promote it (see runRerank).
+                if let bestCorrected = corrected.first {
+                    add(bestCorrected.0, buffer.count,
+                        bestCorrected.1, source: .corrected)
+                }
                 for row in exactRows.dropFirst(5) {
                     add(row.0, buffer.count, row.1)
+                }
+                for row in corrected.dropFirst() {
+                    add(row.0, buffer.count, row.1,
+                        source: .corrected)
                 }
                 // Beam sentences past the merged lane ride
                 // the tail: exact order is untouched, but

@@ -476,7 +476,7 @@ private struct HomeView: View {
                 }
             }
             Section {
-                Toggle("云端候选", isOn: $cloudCandidates)
+                Toggle("云端词库候选", isOn: $cloudCandidates)
                     .onChange(of: cloudCandidates) { value in
                         Settings.cloudCandidates = value
                     }

@@ -217,25 +217,25 @@ final class KeyboardViewController: UIInputViewController {
     private var assocLearnedCount = 0
     private var llmTask: Task<Void, Never>?
     private var sentenceTask: Task<Void, Never>?
-    /// Cloud candidates for `cloudBuffer`, kept apart from the
+    /// Cloud-dictionary candidates for `cloudDictBuffer`, kept apart from the
     /// local list so a local refresh landing after the cloud
-    /// response re-merges instead of wiping the cloud words.
-    private var cloudTask: Task<Void, Never>?
+    /// response re-merges instead of wiping the cloud-dictionary words.
+    private var cloudDictTask: Task<Void, Never>?
     /// Cacheless session for cloud candidates: responses are
     /// per-buffer and never reusable; URLSession.shared's
     /// URLCache accumulated them for the process lifetime.
-    private static let cloudSession: URLSession = {
+    private static let cloudDictSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: config)
     }()
-    private var cloudGeneration = 0
-    private var cloudBuffer: String?
-    private var cloudCandidates: [Candidate] = []
+    private var cloudDictGeneration = 0
+    private var cloudDictBuffer: String?
+    private var cloudDictCandidates: [Candidate] = []
     /// After a failed lookup, stay quiet briefly instead of
     /// retrying on every keystroke against a dead network.
-    private var cloudRetryAfter = Date.distantPast
+    private var cloudDictRetryAfter = Date.distantPast
     /// Local-model rerank state: generation drops stale results,
     /// pending order waits out the fast-type window like cloud
     /// and LLM extras.
@@ -805,10 +805,10 @@ private var rerankWork: DispatchWorkItem?
         llmSentenceCache.removeAll()
         llmTask?.cancel()
         sentenceTask?.cancel()
-        cloudTask?.cancel()
-        cloudTask = nil
-        cloudCandidates = []
-        cloudBuffer = nil
+        cloudDictTask?.cancel()
+        cloudDictTask = nil
+        cloudDictCandidates = []
+        cloudDictBuffer = nil
         stripWidthCache.removeAll()
         if full {
             Engine.shared.clearCaches()
@@ -867,13 +867,13 @@ private var rerankWork: DispatchWorkItem?
         let sentenceBytes = llmSentenceCache.reduce(0) {
             $0 + $1.key.utf8.count + $1.value.utf8.count
         }
-        let cloudBytes = cloudCandidates.reduce(0) {
+        let cloudBytes = cloudDictCandidates.reduce(0) {
             $0 + $1.text.utf8.count
         }
         PerfLog.subsystemLine =
             "subsys: llm \(llmCache.count)/\(llmBytes / 1024)KB"
             + " sentence \(llmSentenceCache.count)/\(sentenceBytes / 1024)KB"
-            + " cloud \(cloudCandidates.count)/\(cloudBytes / 1024)KB"
+            + " cloud \(cloudDictCandidates.count)/\(cloudBytes / 1024)KB"
             + " stripWidth \(stripWidthCache.count)"
             + " model \(VimeMLReranker.shared.debugState)"
             + " urlCacheMem \(URLCache.shared.currentMemoryUsage / 1024)KB"
@@ -926,6 +926,24 @@ private var rerankWork: DispatchWorkItem?
         super.textDidChange(textInput)
         // Cursor may have moved; the cached context is stale.
         cachedContextBefore = nil
+        // Message sent / field cleared: the association bar
+        // belongs to the text that was there. Without this
+        // it kept showing continuations of a sent sentence
+        // over an empty input (device: after sending
+        // "...不能是一个东西啊" the bar still offered
+        // 到底/显/彼此间的距离◆/间隔的距离). Our own commits
+        // leave non-empty context, so they never trip this.
+        if buffer.isEmpty, !assocSuggestions.isEmpty,
+           (textDocumentProxy.documentContextBeforeInput
+                ?? "").isEmpty {
+            assocSuggestions = []
+            llmMarkedWords = []
+            modelMarkedWords = []
+            assocLearnedCount = 0
+            lastCommittedWord = ""
+            invalidateLLMPrediction()
+            if viewTreeBuilt { refreshTopBar() }
+        }
         // May fire before first appear (tree not built);
         // returnButton is nil then, title set on appear.
         guard viewTreeBuilt else { return }
@@ -1670,7 +1688,9 @@ private var rerankWork: DispatchWorkItem?
             // 14pt padding each side; a small minimum keeps
             // single-character cells comfortably tappable.
             let cellWidth = min(
-                gridWidth, max(52, ceil(textWidth) + 28))
+                gridWidth, max(52, ceil(textWidth) + 28
+                    + (candidate.source == .cloudDict
+                        ? 14 : 0)))
             if currentRow != nil, usedWidth + cellWidth > gridWidth {
                 flushRow()
             }
@@ -1702,6 +1722,14 @@ private var rerankWork: DispatchWorkItem?
                 textWidth > gridWidth - 28
             if offset == 0, !expandSingleOnly {
                 button.setTitleColor(UIColor.systemGreen, for: .normal)
+            }
+            if candidate.source == .cloudDict {
+                button.setAttributedTitle(
+                    cloudDictAttributedTitle(
+                        candidate.text, font: font,
+                        color: offset == 0 && !expandSingleOnly
+                            ? .systemGreen : .label),
+                    for: .normal)
             }
             // Same touch contract as the strip: tap a cell,
             // select exactly that cell's candidate. No
@@ -2011,7 +2039,7 @@ private var rerankWork: DispatchWorkItem?
         // main-thread cost (strip p95 spike source). Same text +
         // consumed = same tap behaviour, skip the rebuild.
         let visibleSignature = candidates.prefix(20)
-            .map { "\($0.text)\u{2}\($0.consumed)" }
+            .map { "\($0.text)\u{2}\($0.consumed)\u{2}\($0.source)" }
             .joined(separator: "\u{1}")
         if visibleSignature == lastVisibleSignature,
            !candidateScroll.isHidden {
@@ -2022,6 +2050,17 @@ private var rerankWork: DispatchWorkItem?
             let candidate = candidates[index]
             styleStripButton(button, title: candidate.text,
                              green: index == 0, semibold: index == 0)
+            if candidate.source == .cloudDict {
+                button.setAttributedTitle(
+                    cloudDictAttributedTitle(
+                        candidate.text,
+                        font: index == 0
+                            ? Self.stripFontSemibold
+                            : Self.stripFont,
+                        color: index == 0
+                            ? .systemGreen : .label),
+                    for: .normal)
+            }
             button.resetWord = candidate.text
             button.tag = index
             // Capture the candidate value, not button.tag: a
@@ -2254,6 +2293,44 @@ private var rerankWork: DispatchWorkItem?
         if button.titleLabel?.lineBreakMode != lineBreakMode {
             button.titleLabel?.lineBreakMode = lineBreakMode
         }
+    }
+
+    /// Yellow cloud marker for cloud-dictionary
+    /// candidates (云端词库候选), as a small superscript
+    /// SF Symbol attachment after the word. Distinct
+    /// from cloud LLM association (green star) and
+    /// local model association (blue diamond). The
+    /// attachment is ~13pt wide, so the button grows by
+    /// that much and the word itself never shrinks or
+    /// shifts; touch handling is the button's own and
+    /// unchanged. Cached: strip rebuilds are per
+    /// keystroke and must not re-render the symbol.
+    private static let cloudDictMarker: NSAttributedString = {
+        let config = UIImage.SymbolConfiguration(
+            pointSize: 10, weight: .semibold)
+        let image = UIImage(systemName: "cloud.fill",
+                            withConfiguration: config)?
+            .withTintColor(.systemYellow,
+                           renderingMode: .alwaysOriginal)
+        let attachment = NSTextAttachment()
+        attachment.image = image
+        if let image {
+            attachment.bounds = CGRect(
+                x: 0, y: 7, width: image.size.width,
+                height: image.size.height)
+        }
+        return NSAttributedString(attachment: attachment)
+    }()
+
+    private func cloudDictAttributedTitle(
+        _ title: String, font: UIFont, color: UIColor
+    ) -> NSAttributedString {
+        let text = NSMutableAttributedString(
+            string: title,
+            attributes: [.font: font,
+                         .foregroundColor: color])
+        text.append(Self.cloudDictMarker)
+        return text
     }
 
     private func makeCandidateButton() -> CandidateButton {
@@ -2558,11 +2635,11 @@ private var rerankWork: DispatchWorkItem?
                 // they go through the same window as local
                 // landings. Outside the window, surface now.
                 if self.shouldDeferStripRefresh {
-                    self.mergeCloudCandidates(refresh: false)
+                    self.mergeCloudDictCandidates(refresh: false)
                     self.scheduleDeferredStripRefresh()
                 } else {
                     self.surfacePendingLLMSentence()
-                    self.mergeCloudCandidates()
+                    self.mergeCloudDictCandidates()
                     if self.applyPendingRerank() {
                         self.refreshTopBar()
                     }
@@ -4036,14 +4113,14 @@ private var rerankWork: DispatchWorkItem?
                 return
             }
             _ = self.insertPendingLLMSentence()
-            self.mergeCloudCandidates(refresh: false)
+            self.mergeCloudDictCandidates(refresh: false)
             self.applyPendingRerank()
             self.refreshTopBar()
         }
     }
 
     private func scheduleCandidateRefresh() {
-        requestCloudCandidates()
+        requestCloudDictCandidates()
         candidateStateLock.lock()
         candidateGeneration &+= 1
         let generation = candidateGeneration
@@ -4087,7 +4164,7 @@ private var rerankWork: DispatchWorkItem?
                 self.applyRerankCarry()
                 self.candidatesBuffer = snapshot
                 self.candidatesDictGeneration = dictGeneration
-                self.mergeCloudCandidates(refresh: false)
+                self.mergeCloudDictCandidates(refresh: false)
                 self.updateComposingPreview()
                 // Local candidates rebuild the strip on every
                 // landing: deferring them left the strip stale
@@ -4120,7 +4197,7 @@ private var rerankWork: DispatchWorkItem?
         if candidatesBuffer == buffer,
            candidatesDictGeneration
                == Engine.shared.dictionaryGeneration {
-            mergeCloudCandidates(refresh: false)
+            mergeCloudDictCandidates(refresh: false)
             updateComposingPreview()
             refreshTopBar()
             return
@@ -4130,7 +4207,7 @@ private var rerankWork: DispatchWorkItem?
         applyRerankCarry()
         candidatesBuffer = buffer
         candidatesDictGeneration = Engine.shared.dictionaryGeneration
-        mergeCloudCandidates(refresh: false)
+        mergeCloudDictCandidates(refresh: false)
         updateComposingPreview()
         refreshTopBar()
     }
@@ -4165,12 +4242,13 @@ private var rerankWork: DispatchWorkItem?
     private func refreshCandidates() {
         flushCandidateRefresh()
         requestLLMSentence()
-        requestCloudCandidates()
+        requestCloudDictCandidates()
     }
 
-    // MARK: - Cloud candidates
+    // MARK: - Cloud dictionary candidates (云端词库候选;
+    // not cloud LLM association, which is the green star)
 
-    private var cloudCandidatesEnabled: Bool {
+    private var cloudDictCandidatesEnabled: Bool {
         Settings.cloudCandidates
     }
 
@@ -4178,30 +4256,30 @@ private var rerankWork: DispatchWorkItem?
     /// candidates never wait on this: the response merges into
     /// the list when it lands, and any failure is silent.
     /// Only the pinyin code itself is sent.
-    private func requestCloudCandidates() {
-        cloudTask?.cancel()
-        cloudGeneration &+= 1
-        let generation = cloudGeneration
+    private func requestCloudDictCandidates() {
+        cloudDictTask?.cancel()
+        cloudDictGeneration &+= 1
+        let generation = cloudDictGeneration
         let snapshot = buffer
-        if cloudBuffer != snapshot {
-            cloudBuffer = nil
-            cloudCandidates = []
+        if cloudDictBuffer != snapshot {
+            cloudDictBuffer = nil
+            cloudDictCandidates = []
         }
         // Single syllables are fully covered locally; the cloud
         // only earns its latency on words and phrases. Network
         // in a keyboard extension needs Full Access.
-        guard cloudCandidatesEnabled, hasFullAccess,
-              Date() >= cloudRetryAfter,
+        guard cloudDictCandidatesEnabled, hasFullAccess,
+              Date() >= cloudDictRetryAfter,
               snapshot.count >= 4, snapshot.count <= 40,
               snapshot.allSatisfy({ $0.isLowercase && $0.isASCII })
         else { return }
-        if cloudBuffer == snapshot {
-            mergeCloudCandidates()
+        if cloudDictBuffer == snapshot {
+            mergeCloudDictCandidates()
             return
         }
-        cloudTask = Task { [weak self] in
+        cloudDictTask = Task { [weak self] in
             // 400ms debounce: skip buffers the user is still
-            // typing through; cloud words merge late by design
+            // typing through; cloud-dictionary words merge late by design
             // and a request per short pause is sustained radio
             // load while typing.
             try? await Task.sleep(nanoseconds: 400_000_000)
@@ -4224,27 +4302,27 @@ private var rerankWork: DispatchWorkItem?
                 let consumed: Int
             }
             guard let (data, response) = try? await Self
-                    .cloudSession.data(for: request),
+                    .cloudDictSession.data(for: request),
                   (response as? HTTPURLResponse)?.statusCode == 200,
                   let words = try? JSONDecoder().decode(
                       [CloudWord].self, from: data)
             else {
                 await MainActor.run {
-                    if generation == self.cloudGeneration {
-                        self.cloudRetryAfter =
+                    if generation == self.cloudDictGeneration {
+                        self.cloudDictRetryAfter =
                             Date().addingTimeInterval(5)
                     }
                 }
                 return
             }
             await MainActor.run {
-                guard generation == self.cloudGeneration,
+                guard generation == self.cloudDictGeneration,
                       self.buffer == snapshot else { return }
-                self.cloudBuffer = snapshot
+                self.cloudDictBuffer = snapshot
                 // Exact matches only: long-word prefix
                 // completions from the server (条码标签 for
                 // tc'ma) are dropped, same as the local lane.
-                self.cloudCandidates = words.compactMap { item in
+                self.cloudDictCandidates = words.compactMap { item in
                     guard !item.word.isEmpty,
                           item.consumed <= snapshot.count
                     else { return nil }
@@ -4252,36 +4330,37 @@ private var rerankWork: DispatchWorkItem?
                         text: item.word,
                         consumed: min(max(item.consumed, 1),
                                       snapshot.count),
-                        score: item.score)
+                        score: item.score,
+                        source: .cloudDict)
                 }
-                self.mergeCloudCandidates()
+                self.mergeCloudDictCandidates()
             }
         }
     }
 
-    /// Insert stored cloud words into the current list by score,
+    /// Insert stored cloud-dictionary words into the current list by score,
     /// never at index 0 (the local first choice, and an LLM
     /// sentence when present, keep the head) and never
     /// duplicating a word the local list already shows.
     /// Idempotent: safe to call after every local refresh.
-    private func mergeCloudCandidates(refresh: Bool = true) {
-        guard cloudBuffer == buffer,
+    private func mergeCloudDictCandidates(refresh: Bool = true) {
+        guard cloudDictBuffer == buffer,
               candidatesBuffer == buffer,
-              !cloudCandidates.isEmpty
+              !cloudDictCandidates.isEmpty
         else { return }
         // Merge even inside the fast-type window: the data has
         // to be in the list the timer will show. Only the strip
-        // rebuild waits. Cloud words still never take index 0.
+        // rebuild waits. Cloud-dictionary words still never take index 0.
         var seen = Set(candidates.map(\.text))
         var changed = false
         // Fixed position after the local head, not by score:
         // cloud scores (3800-5077) and beam sentence scores
         // (a few hundred after the boundary cost) are not on
-        // one scale, and score insertion let cold cloud words
+        // one scale, and score insertion let cold cloud-dictionary words
         // jump ahead of local sentences. Cloud fills coverage
         // gaps; it does not compete for the front.
         var insertAt = min(8, candidates.count)
-        for cloud in cloudCandidates.sorted(
+        for cloud in cloudDictCandidates.sorted(
             by: { $0.score > $1.score }) {
             guard seen.insert(cloud.text).inserted else { continue }
             candidates.insert(cloud, at: insertAt)
@@ -4582,6 +4661,57 @@ private var rerankWork: DispatchWorkItem?
                 }
               }
             }
+            // Gram-backed correction promotion. Lane
+            // isolation above keeps a corrected sentence
+            // from crossing clean slots on model score
+            // alone, but that also buried the one case
+            // correction exists for: yu'gl'hk'ys, where
+            // the clean beam is ungrammatical fragments
+            // (与该好用, gram 0.0) and the corrected
+            // sentence is plainly the intended text
+            // (应该好用, gram 0.637) -- WeChat puts it
+            // second, we showed it nowhere. When gram
+            // evidence is strong in absolute terms and
+            // clearly beats every clean beam sentence in
+            // the top 5, the best corrected sentence
+            // moves to second place. Index 0 (exact or
+            // best clean) never moves, fuzzy whole words
+            // are not eligible (ne/dmha/gltb behaviour
+            // untouched), and without gram data nothing
+            // changes. Offline sweep (219 clean 3+
+            // syllable samples, 129 injected typos,
+            // gram >= 0.4 and lead >= 0.3): typo
+            // recovery top3 65 -> 80, top5 70 -> 82,
+            // clean top1/top5 unchanged, corrected-in-
+            // clean-top3 9 -> 15.
+            if !gram.isEmpty {
+                let eligible = head.indices.filter {
+                    head[$0].source == .corrected
+                        && head[$0].consumed == snapshot.count
+                        && $0 < gram.count
+                }
+                if let best = eligible.max(by: {
+                    gram[$0] < gram[$1]
+                }), gram[best] >= Self.correctionGramFloor,
+                   order.filter({ $0 == head[best].text }).count == 1,
+                   let at = order.firstIndex(of: head[best].text),
+                   at >= 3 {
+                    let cleanGram = order.prefix(5).compactMap {
+                        text -> Double? in
+                        guard let slot = head.firstIndex(where: {
+                            $0.text == text
+                                && $0.source == .beamClean
+                        }), slot < gram.count else { return nil }
+                        return gram[slot]
+                    }.max() ?? 0
+                    if gram[best] - cleanGram
+                        >= Self.correctionGramLead {
+                        order.remove(at: at)
+                        order.insert(head[best].text,
+                                     at: min(1, order.count))
+                    }
+                }
+            }
             // Pin learned words into the top 3, keeping their
             // relative reranked order.
             for word in pinned.reversed() {
@@ -4685,11 +4815,20 @@ private var rerankWork: DispatchWorkItem?
     /// enough device logs accumulate; do not tune by feel.
     private static let rerankGramWeight = 300.0
 
+    /// Gram floor and lead for promoting a corrected
+    /// sentence to second place (see runRerank). Measured
+    /// offline, not by feel: 0.4/0.3 was the knee where
+    /// typo recovery rose sharply with clean top1/top5
+    /// unchanged; looser (0.3/0.2) cost a clean top5 hit,
+    /// stricter (0.5/0.4) gave back a third of the gain.
+    private static let correctionGramFloor = 0.4
+    private static let correctionGramLead = 0.3
+
     private static func rerankWeight(
         for source: Candidate.Source
     ) -> Double {
         switch source {
-        case .exact: return rerankExactWeight
+        case .exact, .cloudDict: return rerankExactWeight
         case .beamClean: return rerankBeamWeight
         case .fuzzy, .corrected: return rerankCorrectionWeight
         }
@@ -4753,6 +4892,7 @@ private var rerankWork: DispatchWorkItem?
                 case .beamClean: source = "beam"
                 case .fuzzy: source = "fuzzy"
                 case .corrected: source = "corr"
+                case .cloudDict: source = "cloudDict"
                 }
             }
             let after = (order.firstIndex(of: candidate.text) ?? -1) + 1
@@ -5354,12 +5494,12 @@ private var rerankWork: DispatchWorkItem?
     /// Association context: last 64 chars, cut at the
     /// last sentence break when the current sentence is
     /// substantial. Shared by model and LLM prediction.
-    private func associationContext() -> String? {
+    private func associationContext(limit: Int = 64) -> String? {
         guard panel == .letters, chineseMode, buffer.isEmpty,
               let before = contextHint
                 ?? textDocumentProxy.documentContextBeforeInput,
               !before.isEmpty else { return nil }
-        var context = String(before.suffix(64))
+        var context = String(before.suffix(limit))
         // Cut at the last sentence break once the
         // current sentence has a few chars: feeding the
         // previous sentence makes the phrase model
@@ -5374,6 +5514,17 @@ private var rerankWork: DispatchWorkItem?
         }
         context = context.trimmingCharacters(
             in: .whitespaces)
+        // A completed sentence gets no model/LLM
+        // continuation: predicting past 。！？ or a final
+        // particle (啊/呀/呢/吧/吗/哦) produced unrelated
+        // long fragments (彼此间的距离 after "...东西啊").
+        // Learned-bigram association still shows; it is
+        // the user's own habit, not a guess. A comma or
+        // unfinished clause still predicts as before.
+        if let last = context.last,
+           "。！？!?…啊呀呢吧吗哦".contains(last) {
+            return nil
+        }
         return context.isEmpty ? nil : context
     }
 
@@ -5384,7 +5535,18 @@ private var rerankWork: DispatchWorkItem?
     /// Model-only fallback hid cloud suggestions
     /// entirely whenever the model returned anything.
     private func scheduleAssociations() {
-        guard let context = associationContext() else { return }
+        // Local model association reads only the last
+        // 28 chars: recent context carries the signal,
+        // and it keeps the phrase decode on the small
+        // ANE tier (32 prefix slots). The 64-char
+        // context forced the large tier, whose first
+        // load is the 5-9s loadMs spike in device logs
+        // and whose resident cost is ~9MB more -- for
+        // association phrases that is pure overhead.
+        // Cloud LLM prediction keeps the 64-char context
+        // inside scheduleLLMPrediction.
+        guard let context = associationContext(limit: 28)
+        else { return }
         scheduleLLMPrediction()
         guard localRerankEnabled, hasFullAccess,
               ModelInstaller.hasStepModel else { return }

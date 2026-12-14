@@ -498,7 +498,12 @@ final class VimeMLReranker {
             // pool is local to this decode -- nothing is
             // retained between calls.
             var boxPool: [PhraseCache] = []
-            for _ in 0..<6 {
+            // 4 steps, not 6: phrases are capped at 4
+            // chars (see usable filter), so steps 5-6 only
+            // explored continuations that could never be
+            // shown -- a third of the 214ms device phrase
+            // time for nothing.
+            for _ in 0..<4 {
                 var candidates: [PhraseHyp] = []
                 var stepOK = true
                 // Prediction outputs (logits 0.79MB, new
@@ -635,7 +640,7 @@ final class VimeMLReranker {
                         let lseValue = Double(
                             lsePtr[row * lseStride])
                         for token in tokenizer.hanziTokens
-                        where hyp.text.count + token.chars <= 6
+                        where hyp.text.count + token.chars <= 4
                             && token.id >= 8
                             && token.id < 12288 {
                             var score = hyp.score
@@ -755,7 +760,7 @@ final class VimeMLReranker {
                         finished.append(
                             (candidate.score, candidate.text))
                     }
-                    if candidate.text.count < 6,
+                    if candidate.text.count < 4,
                        hyps.count < 16,
                        let first = candidate.text.first,
                        (firstCharCount[first] ?? 0) < 6 {
@@ -795,7 +800,15 @@ final class VimeMLReranker {
                 guard let first = f.text.first,
                       let last = f.text.last
                 else { return false }
-                return !badStart.contains(first)
+                // Association taps are words, not clause
+                // fragments: 5-6 char continuations
+                // (彼此间的距离) won the length-normalized
+                // ranking on generic collocation strength
+                // and occupied the bar with text nobody
+                // taps. Cap at 4 chars; the beam still
+                // explores longer paths internally.
+                return f.text.count <= 4
+                    && !badStart.contains(first)
                     && !badEnd.contains(last)
             }
             let pool = usable.isEmpty ? finished : usable
