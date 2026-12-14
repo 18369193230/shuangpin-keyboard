@@ -805,10 +805,10 @@ def main():
     p.add_argument("--db", required=True)
     p.add_argument("--samples", default="tools/eval/samples.jsonl")
     p.add_argument("--generate", metavar="OUT")
-    p.add_argument("--boundary", type=int, default=9500)
+    p.add_argument("--boundary", type=int, default=9750)
     p.add_argument("--bigram")
     p.add_argument("--bigram-cap", type=int, default=1000)
-    p.add_argument("--keep", default="8,8,8,8",
+    p.add_argument("--keep", default="4,5,4,4",
                    help="keep counts for length 1,2,3,4")
     p.add_argument("--addon-json", action="append", default=[])
     p.add_argument("--inject", action="store_true",

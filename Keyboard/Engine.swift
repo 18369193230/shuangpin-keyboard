@@ -225,7 +225,11 @@ final class Engine {
     /// 2600 of collocation/bigram bonus) competes against a
     /// long-word path whose frequency can be as low as the
     /// 4000 floor, so no single value makes splitting "never
-    /// pay". 9500 was fitted on the merged dictionary with a
+    /// pay". 9750 (raised from 9500, 2026-12-14): blind
+    /// sentence set composed from dictionary words (736
+    /// samples, no user examples) top1 377->384, top5
+    /// 77.0%->77.6%; eval set unchanged 171/216. 9500 was
+    /// fitted on the merged dictionary with a
     /// 40-sentence sample (2026-12-11, local simulation):
     /// top-1 exact segmentation 10/40 at the old 4500 (which
     /// made diyigekw come out as 地一个夸, each extra word
@@ -234,7 +238,7 @@ final class Engine {
     /// toward fewer, longer words — two daily words
     /// (5700+5700) lose to a 4200 long entry by 2300 — the
     /// same bias the old flat -8500 had, slightly stronger.
-    private static let boundaryCost = 9500
+    private static let boundaryCost = 9750
     /// Collocation bonus per word boundary: a quarter of the
     /// pair entry's frequency, capped. Combined collocation +
     /// user-bigram bonus over a whole sentence is capped too,
@@ -2571,6 +2575,14 @@ final class Engine {
             // a lone letter has not committed to a syllable, and the
             // generic prefix scan lets high-scored multi-character
             // addon words in (a -> 爱液 from aiye, nihka -> 你好爱液).
+            // Completed-part candidates first: a predictive
+            // completion consumes a letter not yet typed, so
+            // leading with it made space commit a guessed
+            // character mid-typing. Guesses stay visible,
+            // after what was actually typed.
+            for candidate in candidatesLocked(for: evenPart) {
+                add(candidate.text, candidate.consumed, candidate.score)
+            }
             if evenPart.count >= 2, let sentence = bestSentence(evenPart),
                let initial = buffer.last {
                 var added = 0
@@ -2581,9 +2593,6 @@ final class Engine {
                         sentence.1 + row.1)
                     added += 1
                 }
-            }
-            for candidate in candidatesLocked(for: evenPart) {
-                add(candidate.text, candidate.consumed, candidate.score)
             }
             for row in fuzzy(buffer) {
                 add(row.0, buffer.count, row.1)
