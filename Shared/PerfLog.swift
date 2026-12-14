@@ -41,6 +41,14 @@ enum PerfLog {
     // footprint jump can be attributed to a panel transition
     // instead of guessed from the final number alone.
     static var panelSnapshots: [String] = []
+    /// KeyboardViewController deinits this process, so the
+    /// log can confirm controllers are actually released
+    /// between appearances instead of accumulating.
+    static var controllerDeinitCount = 0
+    /// View-tree size, published once when the log is
+    /// copied (counting recursively per panel switch put
+    /// diagnostic cost on the switch hot path).
+    static var currentViewCount = -1
     static func footprintMB() -> Double {
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(
@@ -56,11 +64,10 @@ enum PerfLog {
         } == KERN_SUCCESS
         return ok ? Double(info.phys_footprint) / 1_048_576 : -1
     }
-    static func recordPanel(_ name: String, phase: String,
-                            views: Int) {
+    static func recordPanel(_ name: String, phase: String) {
         panelSnapshots.append(String(
-            format: "%@ %@ mem=%.1f views=%d",
-            name, phase, footprintMB(), views))
+            format: "%@ %@ mem=%.1f",
+            name, phase, footprintMB()))
         if panelSnapshots.count > 12 {
             panelSnapshots.removeFirst(
                 panelSnapshots.count - 12)
@@ -155,7 +162,9 @@ enum PerfLog {
                     ? "subsys: n/a" : subsystemLine,
                 "panels: " + (panelSnapshots.isEmpty
                     ? "none"
-                    : panelSnapshots.joined(separator: " | ")),
+                    : panelSnapshots.joined(separator: " | "))
+                    + " viewsNow=\(currentViewCount)"
+                    + " vcDeinit=\(controllerDeinitCount)",
                 line("key", key), line("strip", strip),
                 line("flush", flush), line("rerank", rerank),
                 line("compute<=8", compute[0]),

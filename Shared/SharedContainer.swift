@@ -89,6 +89,11 @@ enum SharedContainer {
         "user_counts.json", "user_code_counts.json",
         "user_code_count_times.json", "user_phrases.json",
         "user_phrase_times.json",
+        // Migrated out of the shared suite into files
+        // (Engine.loadMigratedTable); listed so a launch
+        // that resolved to the legacy directory (no group)
+        // still copies them when the group appears.
+        "bigram_counts.json", "user_last_learned.json",
     ]
 
     /// Everything the post-verification cleanup should remove

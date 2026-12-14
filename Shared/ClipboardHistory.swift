@@ -190,21 +190,25 @@ enum ClipboardHistory {
         try? FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(),
             withIntermediateDirectories: true)
+        // Stream line by line: accumulating the batch in
+        // one Data first copied every item's encoded bytes
+        // a second time, so a multi-MB capture peaked at
+        // roughly twice its size on top of the string
+        // itself. Peak here is one encoded item.
         let encoder = JSONEncoder()
-        var data = Data()
+        if !FileManager.default.fileExists(atPath: url.path) {
+            FileManager.default.createFile(
+                atPath: url.path, contents: nil)
+        }
+        guard let handle = try? FileHandle(forWritingTo: url)
+        else { return }
+        defer { try? handle.close() }
+        _ = try? handle.seekToEnd()
         for item in items {
             guard let line = try? encoder.encode(item)
             else { continue }
-            data.append(line)
-            data.append(0x0A)
-        }
-        guard !data.isEmpty else { return }
-        if let handle = try? FileHandle(forWritingTo: url) {
-            defer { try? handle.close() }
-            _ = try? handle.seekToEnd()
-            try? handle.write(contentsOf: data)
-        } else {
-            try? data.write(to: url)
+            try? handle.write(contentsOf: line)
+            try? handle.write(contentsOf: Data([0x0A]))
         }
     }
 

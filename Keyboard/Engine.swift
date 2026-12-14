@@ -205,14 +205,85 @@ final class Engine {
     static let shared = Engine()
 
     private var db: OpaquePointer?
-    /// Hashes of addon overlay rows. Int, not String: 105k overlay
-    /// keys as String is several MB in an extension; a hash set is
-    /// about 1MB. A collision only mis-labels one row.
-    private var addonHashes = Set<Int>()
-    /// Shadow base frequency for overlay rows that displaced a base
-    /// row. Missing means the addon word is new: frequency is the
-    /// neutral floor below.
-    private var addonFrequency = [Int: Int]()
+    /// Addon overlay index: hashes of overlay rows plus the
+    /// shadow base frequency for rows that displaced a base
+    /// row (missing = new addon word, neutral floor below).
+    /// A collision only mis-labels one row.
+    ///
+    /// Resident shape is the memory-mapped overlay-index.bin
+    /// (sorted Int64 hashes, then sorted hash/score pairs)
+    /// searched in place: the old Set<Int> + [Int: Int] heap
+    /// copy cost ~4MB resident for data that already existed
+    /// sorted on disk. Mapped clean pages are purgeable and
+    /// do not count as heap footprint. Binary search is ~18
+    /// unaligned loads versus a hash probe; contains runs
+    /// per candidate row, and 18 simple compares is tens of
+    /// nanoseconds against the ~0.02ms row queries around
+    /// it. The heap fallback only exists when the index
+    /// file could not be written/mapped after a rebuild.
+    private struct OverlayIndex {
+        var data: Data?
+        var hashCount = 0
+        var frequencyCount = 0
+        var fallbackHashes: Set<Int> = []
+        var fallbackFrequency: [Int: Int] = [:]
+
+        var count: Int {
+            data != nil ? hashCount : fallbackHashes.count
+        }
+        var isEmpty: Bool { count == 0 }
+        var mappedBytes: Int { data?.count ?? 0 }
+
+        func contains(_ hash: Int) -> Bool {
+            guard let data else {
+                return fallbackHashes.contains(hash)
+            }
+            return data.withUnsafeBytes { raw in
+                var lo = 0
+                var hi = hashCount - 1
+                while lo <= hi {
+                    let mid = (lo + hi) / 2
+                    let entry = Int(bitPattern: UInt(
+                        raw.loadUnaligned(
+                            fromByteOffset: 24 + mid * 8,
+                            as: UInt64.self).littleEndian))
+                    if entry == hash { return true }
+                    if entry < hash { lo = mid + 1 }
+                    else { hi = mid - 1 }
+                }
+                return false
+            }
+        }
+
+        func frequency(_ hash: Int) -> Int? {
+            guard let data else {
+                return fallbackFrequency[hash]
+            }
+            let base = 24 + hashCount * 8
+            return data.withUnsafeBytes { raw in
+                var lo = 0
+                var hi = frequencyCount - 1
+                while lo <= hi {
+                    let mid = (lo + hi) / 2
+                    let offset = base + mid * 12
+                    let entry = Int(bitPattern: UInt(
+                        raw.loadUnaligned(
+                            fromByteOffset: offset,
+                            as: UInt64.self).littleEndian))
+                    if entry == hash {
+                        return Int(Int32(bitPattern:
+                            raw.loadUnaligned(
+                                fromByteOffset: offset + 8,
+                                as: UInt32.self).littleEndian))
+                    }
+                    if entry < hash { lo = mid + 1 }
+                    else { hi = mid - 1 }
+                }
+                return nil
+            }
+        }
+    }
+    private var overlay = OverlayIndex()
     /// Neutral frequency for an addon word with no base row.
     /// Daily words cluster at 4200–5700; 4000 sits just under that
     /// floor so a new addon word can still appear, but does not
@@ -286,18 +357,38 @@ final class Engine {
     /// Daily band ceiling. Prefix fetches this band as a second
     /// page so addon stored scores (8100–9200) cannot fill LIMIT.
     private static let dailyScoreCeiling = 7000
-    private var userCounts: [String: Int] = [:]
+    /// Learning tables with unsaved changes. persist writes
+    /// only dirty tables: rewriting every table on every
+    /// debounced persist re-encoded the whole learning
+    /// state (and, for the suite-resident tables, made
+    /// CFPreferences re-serialize the shared suite) even
+    /// when only one word was learned.
+    private enum LearningTable: Hashable {
+        case userCounts, codeCounts, codeCountTimes
+        case lastLearned, userPhrases, userPhraseTimes
+        case bigrams
+    }
+    private var dirtyTables: Set<LearningTable> = []
+    private var userCounts: [String: Int] = [:] {
+        didSet { dirtyTables.insert(.userCounts) }
+    }
     /// Picks keyed by the code they were chosen under.
     /// Legacy userCounts is word-only and is applied on the exact
     /// lane only, so old learning is kept but cannot cross readings
     /// into beam.
-    private var codeCounts: [String: [String: Int]] = [:]
+    private var codeCounts: [String: [String: Int]] = [:] {
+        didSet { dirtyTables.insert(.codeCounts) }
+    }
     /// Last pick time per code-counted word (code -> word -> epoch),
     /// in its own file so user_code_counts.json keeps its shape:
     /// counts recorded before this existed have no time and decay
     /// at the middle factor, like legacy phrases.
-    private var codeCountTimes: [String: [String: Double]] = [:]
-    private var lastLearned: [String: Double] = [:]
+    private var codeCountTimes: [String: [String: Double]] = [:] {
+        didSet { dirtyTables.insert(.codeCountTimes) }
+    }
+    private var lastLearned: [String: Double] = [:] {
+        didSet { dirtyTables.insert(.lastLearned) }
+    }
     /// Candidate search runs off the main thread. This lock is the
     /// thread boundary: every public method that touches db, caches
     /// or learning state takes it. Internal helpers assume it is held.
@@ -309,7 +400,9 @@ final class Engine {
     /// are its constituent words), so picking it three times
     /// changed nothing. Remembering code -> picked text and
     /// injecting it for that code is what makes it stick.
-    private var userPhrases: [String: [String: Int]] = [:]
+    private var userPhrases: [String: [String: Int]] = [:] {
+        didSet { dirtyTables.insert(.userPhrases) }
+    }
     /// Last pick time per learned phrase (code -> text -> epoch),
     /// kept in its own file so user_phrases.json keeps its original
     /// [String: [String: Int]] shape: installs from before this
@@ -319,8 +412,22 @@ final class Engine {
     /// legacy phrase but not a well-established one. Without times,
     /// one accidental pick pinned its text first forever and ties
     /// broke by dictionary iteration order.
-    private var userPhraseTimes: [String: [String: Double]] = [:]
+    private var userPhraseTimes: [String: [String: Double]] = [:] {
+        didSet { dirtyTables.insert(.userPhraseTimes) }
+    }
+    /// Learned word-pair counts (previous -> next -> count).
+    /// A JSON file in the learning directory like every
+    /// other table; it used to live in the shared suite,
+    /// where CFPreferences kept a second resident copy of
+    /// the nested dictionary and every persist (and every
+    /// unrelated suite write, e.g. a settings slider)
+    /// re-serialized it.
+    private var bigrams: [String: [String: Int]] = [:] {
+        didSet { dirtyTables.insert(.bigrams) }
+    }
     private let userCountsURL: URL
+    private let bigramCountsURL: URL
+    private let lastLearnedURL: URL
     private let codeCountsURL: URL
     private let codeCountTimesURL: URL
     private let userPhrasesURL: URL
@@ -404,6 +511,49 @@ final class Engine {
             .joined(separator: "|")
     }
 
+    /// Load a learning table from its JSON file, migrating
+    /// the pre-file suite value on first launch: write the
+    /// file first, and only once it is safely on disk
+    /// delete the suite key (plus the keyboard's legacy
+    /// standard-defaults copy, so Settings.migrateIfNeeded
+    /// can never resurrect the stale value). If the file
+    /// write fails the legacy keys stay and needsPersist
+    /// asks the next debounced persist to retry as a file
+    /// write. A corrupt file falls back to the legacy
+    /// value when one still exists. Old data is never
+    /// dropped before its replacement exists.
+    private static func loadMigratedTable<T: Codable>(
+        _ type: T.Type, url: URL, legacyKey: String
+    ) -> (value: T?, needsPersist: Bool) {
+        func clearLegacyKeys() {
+            Settings.defaults.removeObject(forKey: legacyKey)
+            if SharedContainer.isKeyboardProcess {
+                UserDefaults.standard.removeObject(
+                    forKey: legacyKey)
+            }
+        }
+        if let data = try? Data(contentsOf: url),
+           let decoded = try? JSONDecoder().decode(
+               T.self, from: data) {
+            // File is authoritative; a leftover suite copy
+            // is stale double residency, drop it.
+            if Settings.defaults.object(forKey: legacyKey) != nil {
+                clearLegacyKeys()
+            }
+            return (decoded, false)
+        }
+        guard let legacy = Settings.defaults.dictionary(
+            forKey: legacyKey) as? T else {
+            return (nil, false)
+        }
+        if let data = try? JSONEncoder().encode(legacy),
+           (try? data.write(to: url, options: .atomic)) != nil {
+            clearLegacyKeys()
+            return (legacy, false)
+        }
+        return (legacy, true)
+    }
+
     private init() {
         // One-time copy of pre-shared-suite state keys from
         // this process's standard defaults (keyboard only
@@ -416,6 +566,10 @@ final class Engine {
         // to legacy permanently if the group is unavailable.
         let learning = SharedContainer.learningDirectory()
         userCountsURL = learning.appendingPathComponent("user_counts.json")
+        bigramCountsURL = learning.appendingPathComponent(
+            "bigram_counts.json")
+        lastLearnedURL = learning.appendingPathComponent(
+            "user_last_learned.json")
         codeCountsURL = learning.appendingPathComponent("user_code_counts.json")
         codeCountTimesURL = learning.appendingPathComponent(
             "user_code_count_times.json")
@@ -449,9 +603,26 @@ final class Engine {
             userPhraseTimes = decoded
         }
         // Cached in memory: userBoost runs per candidate row per
-        // keystroke, reading UserDefaults there was a typing lag source.
-        lastLearned = (Settings.defaults.dictionary(
-            forKey: "user_last_learned") as? [String: Double]) ?? [:]
+        // keystroke, reading UserDefaults there was a typing lag
+        // source. Both tables are JSON files now; first launch
+        // migrates them out of the shared suite (see
+        // loadMigratedTable) so CFPreferences stops keeping a
+        // second resident copy and re-serializing them on
+        // every suite write.
+        let learnedLoad = Self.loadMigratedTable(
+            [String: Double].self, url: lastLearnedURL,
+            legacyKey: "user_last_learned")
+        lastLearned = learnedLoad.value ?? [:]
+        if learnedLoad.needsPersist {
+            dirtyTables.insert(.lastLearned)
+        }
+        let bigramLoad = Self.loadMigratedTable(
+            [String: [String: Int]].self, url: bigramCountsURL,
+            legacyKey: "bigram_counts")
+        bigrams = bigramLoad.value ?? [:]
+        if bigramLoad.needsPersist {
+            dirtyTables.insert(.bigrams)
+        }
         if let active = activeDictionaryID {
             // Do not decode addon state synchronously in init:
             // candidates compute without overlay layering for the
@@ -775,7 +946,7 @@ final class Engine {
         if reloadOverlay { reloadAddonKeys() }
         dictionaryGenerationValue &+= 1
         // Build the word-frequency index only once the overlay
-        // is loaded: it snapshots addonHashes/addonFrequency,
+        // is loaded: it snapshots the overlay index,
         // and building during overlay decode would stack both
         // memory peaks. Callers that defer the overlay reload
         // (init, dictionary swap) start the build themselves
@@ -842,8 +1013,12 @@ final class Engine {
     /// state files (104918 rows, 20-40MB transient) on every
     /// extension launch -- the jetsam peak this replaces.
     private func loadOverlayIndex(fingerprint: UInt64)
-        -> (Set<Int>, [Int: Int])? {
-        guard let data = try? Data(contentsOf: overlayIndexURL),
+        -> OverlayIndex? {
+        // Mapped, not read: the bytes stay file-backed and
+        // purgeable; only the header is touched here.
+        guard let data = try? Data(
+            contentsOf: overlayIndexURL,
+            options: .alwaysMapped),
               data.count >= 24 else { return nil }
         func u32(_ offset: Int) -> UInt32 {
             data.withUnsafeBytes {
@@ -863,25 +1038,16 @@ final class Engine {
         guard hashCount >= 0, freqCount >= 0,
               data.count == 24 + hashCount * 8 + freqCount * 12
         else { return nil }
-        var hashes = Set<Int>()
-        hashes.reserveCapacity(hashCount)
-        var offset = 24
-        for _ in 0..<hashCount {
-            hashes.insert(Int(bitPattern: UInt(u64(offset))))
-            offset += 8
-        }
-        var frequency: [Int: Int] = [:]
-        frequency.reserveCapacity(freqCount)
-        for _ in 0..<freqCount {
-            let hash = Int(bitPattern: UInt(u64(offset)))
-            let score = Int(Int32(bitPattern: u32(offset + 8)))
-            frequency[hash] = score
-            offset += 12
-        }
-        return (hashes, frequency)
+        return OverlayIndex(data: data,
+                            hashCount: hashCount,
+                            frequencyCount: freqCount)
     }
 
-    private func saveOverlayIndex(fingerprint: UInt64) {
+    private func saveOverlayIndex(
+        fingerprint: UInt64,
+        hashes: Set<Int>,
+        frequency: [Int: Int]
+    ) {
         var data = Data()
         func append32(_ value: UInt32) {
             var v = value.littleEndian
@@ -894,12 +1060,12 @@ final class Engine {
         append32(0x5650_4F53)  // magic, LE bytes "SOPV"
         append32(1)
         append64(fingerprint)
-        append32(UInt32(addonHashes.count))
-        append32(UInt32(addonFrequency.count))
-        for hash in addonHashes.sorted() {
+        append32(UInt32(hashes.count))
+        append32(UInt32(frequency.count))
+        for hash in hashes.sorted() {
             append64(UInt64(bitPattern: Int64(hash)))
         }
-        for (hash, score) in addonFrequency.sorted(by: { $0.key < $1.key }) {
+        for (hash, score) in frequency.sorted(by: { $0.key < $1.key }) {
             append64(UInt64(bitPattern: Int64(hash)))
             append32(UInt32(bitPattern: Int32(score)))
         }
@@ -917,10 +1083,9 @@ final class Engine {
     /// state JSON once and rewriting the index (self-healing).
     private func reloadAddonKeys() {
         let fingerprint = overlayFingerprint()
-        if let (hashes, frequency) = loadOverlayIndex(
+        if let mapped = loadOverlayIndex(
             fingerprint: fingerprint) {
-            addonHashes = hashes
-            addonFrequency = frequency
+            overlay = mapped
             return
         }
         let versions = Settings.defaults
@@ -957,9 +1122,23 @@ final class Engine {
                 }
             }
         }
-        addonHashes = hashes
-        addonFrequency = frequency
-        saveOverlayIndex(fingerprint: fingerprint)
+        saveOverlayIndex(fingerprint: fingerprint,
+                         hashes: hashes, frequency: frequency)
+        if let mapped = loadOverlayIndex(
+            fingerprint: fingerprint) {
+            // Resident shape is the mapping; drop the heap
+            // rebuild copies before asking for pages back.
+            overlay = mapped
+            hashes = []
+            frequency = [:]
+        } else {
+            // Index file unwritable/unmappable: keep the
+            // heap copy rather than lose overlay layering.
+            overlay = OverlayIndex(
+                frequencyCount: frequency.count,
+                fallbackHashes: hashes,
+                fallbackFrequency: frequency)
+        }
         // The JSON decode peak is dead now; hand its pages
         // back instead of sitting at the peak footprint.
         malloc_zone_pressure_relief(nil, 0)
@@ -970,7 +1149,7 @@ final class Engine {
     }
 
     private func isAddonRow(_ code: String, _ word: String) -> Bool {
-        addonHashes.contains(rowHash(code, word))
+        overlay.contains(rowHash(code, word))
     }
 
     /// Frequency lane. Addon stored scores are source priority, not
@@ -979,8 +1158,8 @@ final class Engine {
     /// call this.
     private func frequencyScore(_ code: String, _ word: String, _ stored: Int) -> Int {
         let hash = rowHash(code, word)
-        guard addonHashes.contains(hash) else { return stored }
-        return addonFrequency[hash] ?? Self.neutralFrequency
+        guard overlay.contains(hash) else { return stored }
+        return overlay.frequency(hash) ?? Self.neutralFrequency
     }
 
     /// Associations and sentence learning look entries up by word, but
@@ -1948,12 +2127,12 @@ final class Engine {
         pairFreqCache.removeAll()
         shortPrefixCache.removeAll()
         assocCache.removeAll()
-        // Mapped word-frequency index: drop the mapping under
-        // memory pressure; dictionaryFrequency falls back to
-        // SQL (pairFreqCache) until the next dictionary open
-        // re-mmaps it.
-        wordFreqData = nil
-        wordFreqCount = 0
+        // The mapped word-frequency index stays mapped:
+        // clean file-backed pages are purgeable and do not
+        // count as heap footprint, so dropping the mapping
+        // saved almost nothing and left collocation checks
+        // on the SQL fallback until the next dictionary
+        // open. Same reasoning as the overlay mapping.
     }
 
     /// Keyboard hide: drop the oldest half of every memo
@@ -1991,7 +2170,10 @@ final class Engine {
             + " assoc \(assocCache.count)/\(kb(assocCache.totalCost))KB"
             + " shortPrefix \(shortPrefixCache.count)/\(kb(shortPrefixCache.totalCost))KB"
             + " wordFreq \(wordFreqCount)"
-            + " overlay \(addonHashes.count)/\(addonFrequency.count)"
+            + " overlay \(overlay.count)/\(overlay.frequencyCount)"
+            + "/\(overlay.mappedBytes / 1024)KBmap"
+            + " bigram \(bigrams.count)/"
+            + "\(bigrams.values.reduce(0) { $0 + $1.count })"
             + " learn \(userCounts.count)+\(codeCounts.count)"
             + "+\(userPhrases.count)"
     }
@@ -2182,7 +2364,7 @@ final class Engine {
             return rows
         }
         var merged: [String: Int] = [:]
-        let sources = addonHashes.isEmpty
+        let sources = overlay.isEmpty
             ? [fetch(sql)]
             : [fetch(sql), fetch(dailySQL)]
         for rows in sources {
@@ -2981,8 +3163,10 @@ final class Engine {
         wordFreqCount = 0
         let fingerprint = overlayFingerprint()
         if loadWordFreqIndex(fingerprint: fingerprint) { return }
-        let overlayHashes = addonHashes
-        let overlayFrequency = addonFrequency
+        // Snapshot the overlay index (mapped Data is
+        // copy-on-write shared; the fallback collections
+        // are value copies) for the background build.
+        let overlaySnapshot = overlay
         let outURL = wordFreqURL
         DispatchQueue.global(qos: .utility).async { [weak self] in
             var handle: OpaquePointer?
@@ -3016,8 +3200,8 @@ final class Engine {
                 let rowHash = Self.stableHash(
                     Self.rowKey(String(cString: cCode), word))
                 let stored = Int(sqlite3_column_int(stmt, 2))
-                let frequency = overlayHashes.contains(rowHash)
-                    ? (overlayFrequency[rowHash]
+                let frequency = overlaySnapshot.contains(rowHash)
+                    ? (overlaySnapshot.frequency(rowHash)
                         ?? Self.neutralFrequency)
                     : stored
                 entries.append((Self.stableHash(word),
@@ -3374,12 +3558,9 @@ final class Engine {
 
     // MARK: - Local association (primary; LLM only supplements)
 
-    /// Loaded once and kept in memory: reading/writing the whole
-    /// bigram dictionary in UserDefaults on every commit was a
-    /// per-word hitch. Persistence is debounced (see schedulePersist).
-    private lazy var bigrams: [String: [String: Int]] =
-        (Settings.defaults.dictionary(forKey: "bigram_counts")
-            as? [String: [String: Int]]) ?? [:]
+    // bigrams is declared with the other learning tables
+    // and loaded in init (JSON file, migrated from the
+    // shared suite on first launch).
 
     func learnBigram(previous: String, next: String) {
         accessLock.lock()
@@ -3626,7 +3807,7 @@ final class Engine {
     private var persistWork: DispatchWorkItem?
 
     /// Learning fires several times per commit (word + sentence parts
-    /// + bigram); writing JSON + two UserDefaults dictionaries each
+    /// + bigram); writing every learning table each
     /// time blocked the main thread. Coalesce into one write.
     private func schedulePersist() {
         persistWork?.cancel()
@@ -3649,6 +3830,12 @@ final class Engine {
 
     /// Caller must hold accessLock. Snapshot + prune happen
     /// under the lock; encoding/writing stays on persistQueue.
+    /// Only dirty tables are written (didSet-tracked): a
+    /// single learned word no longer re-encodes every table,
+    /// and nothing writes the shared suite any more --
+    /// bigram_counts / user_last_learned are JSON files like
+    /// the rest, so a persist cannot make CFPreferences
+    /// re-serialize the suite.
     private func persistNowUnlocked() {
         persistWork?.cancel()
         persistWork = nil
@@ -3657,40 +3844,60 @@ final class Engine {
         // it clears the candidate cache so the next keystroke recomputes
         // without a stale boost, which is correct but can hitch once.
         pruneLearningTables()
-        // Snapshot value types, then encode/write off the main thread.
-        let learnedSnapshot = lastLearned
-        let bigramSnapshot = bigrams
-        let countsSnapshot = userCounts
-        let codeCountsSnapshot = codeCounts
-        let codeCountTimesSnapshot = codeCountTimes
-        let phrasesSnapshot = userPhrases
-        let phraseTimesSnapshot = userPhraseTimes
-        let countsURL = userCountsURL
-        let codeCountsURL = self.codeCountsURL
-        let codeCountTimesURL = self.codeCountTimesURL
-        let phrasesURL = userPhrasesURL
-        let phraseTimesURL = userPhraseTimesURL
-        Self.persistQueue.async {
-            Settings.defaults.set(
-                learnedSnapshot, forKey: "user_last_learned")
-            Settings.defaults.set(
-                bigramSnapshot, forKey: "bigram_counts")
-            if let data = try? JSONEncoder().encode(countsSnapshot) {
-                try? data.write(to: countsURL, options: .atomic)
-            }
-            if let data = try? JSONEncoder().encode(codeCountsSnapshot) {
-                try? data.write(to: codeCountsURL, options: .atomic)
-            }
-            if let data = try? JSONEncoder()
-                .encode(codeCountTimesSnapshot) {
-                try? data.write(to: codeCountTimesURL, options: .atomic)
-            }
-            if let data = try? JSONEncoder().encode(phrasesSnapshot) {
-                try? data.write(to: phrasesURL, options: .atomic)
-            }
-            if let data = try? JSONEncoder()
-                .encode(phraseTimesSnapshot) {
-                try? data.write(to: phraseTimesURL, options: .atomic)
+        guard !dirtyTables.isEmpty else { return }
+        let dirty = dirtyTables
+        dirtyTables = []
+        // Snapshot value types (copy-on-write shared until
+        // the next mutation), encode/write off the lock.
+        var jobs: [(LearningTable, URL, () -> Data?)] = []
+        if dirty.contains(.userCounts) {
+            let snapshot = userCounts
+            jobs.append((.userCounts, userCountsURL,
+                         { try? JSONEncoder().encode(snapshot) }))
+        }
+        if dirty.contains(.codeCounts) {
+            let snapshot = codeCounts
+            jobs.append((.codeCounts, codeCountsURL,
+                         { try? JSONEncoder().encode(snapshot) }))
+        }
+        if dirty.contains(.codeCountTimes) {
+            let snapshot = codeCountTimes
+            jobs.append((.codeCountTimes, codeCountTimesURL,
+                         { try? JSONEncoder().encode(snapshot) }))
+        }
+        if dirty.contains(.lastLearned) {
+            let snapshot = lastLearned
+            jobs.append((.lastLearned, lastLearnedURL,
+                         { try? JSONEncoder().encode(snapshot) }))
+        }
+        if dirty.contains(.userPhrases) {
+            let snapshot = userPhrases
+            jobs.append((.userPhrases, userPhrasesURL,
+                         { try? JSONEncoder().encode(snapshot) }))
+        }
+        if dirty.contains(.userPhraseTimes) {
+            let snapshot = userPhraseTimes
+            jobs.append((.userPhraseTimes, userPhraseTimesURL,
+                         { try? JSONEncoder().encode(snapshot) }))
+        }
+        if dirty.contains(.bigrams) {
+            let snapshot = bigrams
+            jobs.append((.bigrams, bigramCountsURL,
+                         { try? JSONEncoder().encode(snapshot) }))
+        }
+        Self.persistQueue.async { [weak self] in
+            for (table, url, encode) in jobs {
+                let written = encode().flatMap {
+                    try? $0.write(to: url, options: .atomic)
+                } != nil
+                if !written {
+                    // Re-mark so the next persist retries
+                    // instead of silently dropping the table.
+                    guard let self else { continue }
+                    self.accessLock.lock()
+                    self.dirtyTables.insert(table)
+                    self.accessLock.unlock()
+                }
             }
         }
     }
@@ -3906,7 +4113,12 @@ final class Engine {
     func flushLearning() {
         accessLock.lock()
         defer { accessLock.unlock() }
-        if persistWork != nil { persistNowUnlocked() }
+        // Also flush a migration retry (dirty tables with
+        // no scheduled persist, e.g. the suite->file move
+        // could not write during init).
+        if persistWork != nil || !dirtyTables.isEmpty {
+            persistNowUnlocked()
+        }
     }
 }
 

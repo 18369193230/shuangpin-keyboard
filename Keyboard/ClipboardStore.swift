@@ -257,12 +257,13 @@ final class ClipboardStore {
         checkExternalRevision()
         if loadState == .loaded {
             revision &+= 1
+            let byteCount = text.utf8.count
             if let old = items.first(where: { $0.text == text }) {
                 totalTextBytes -= old.text.utf8.count
             }
             items.removeAll { $0.text == text }
             items.insert(ClipboardItem(text: text, date: Date()), at: 0)
-            totalTextBytes += text.utf8.count
+            totalTextBytes += byteCount
             trimToCap()
             publishStats()
             save()

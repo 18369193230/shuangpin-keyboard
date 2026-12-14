@@ -57,13 +57,28 @@ enum Settings {
     /// Old values are kept, not deleted; a key already in the
     /// suite (set from the app) always wins.
     static func migrateIfNeeded() {
-        guard groupID != nil else { return }
+        // Keyboard only: the legacy values live in the
+        // keyboard's standard defaults. Running this in the
+        // host app (whose standard defaults never held them)
+        // must not set the done-marker before the keyboard
+        // has had its chance to copy.
+        guard groupID != nil,
+              SharedContainer.isKeyboardProcess else { return }
         let suite = defaults
+        // Done-marker: without it every appearance walked
+        // all migrated keys (including the then-suite-
+        // resident bigram table) just to find them present.
+        // It also stops a stale standard-defaults copy from
+        // resurrecting keys later deleted from the suite
+        // (bigram_counts / user_last_learned moved to files).
+        guard !suite.bool(forKey: "settings_migrated_v1")
+        else { return }
         for key in migratedKeys where suite.object(forKey: key) == nil {
             if let value = UserDefaults.standard.object(forKey: key) {
                 suite.set(value, forKey: key)
             }
         }
+        suite.set(true, forKey: "settings_migrated_v1")
     }
 
     // MARK: - Cached values (keyboard per-key path)
@@ -72,10 +87,10 @@ enum Settings {
     private static var cacheLoaded = false
 
     /// Keys the keyboard reads through the cache. The rest
-    /// of migratedKeys (bigram_counts, user_last_learned,
-    /// dict_versions, ...) are read directly where needed;
-    /// caching them here retained a second copy of the
-    /// nested bigram dictionary for the process lifetime.
+    /// of migratedKeys (dict_versions, ...) are read
+    /// directly where needed; bigram_counts /
+    /// user_last_learned are learning-directory files now
+    /// and no longer live in the suite at all.
     private static let cachedKeys = [
         "cloud_candidates", "local_rerank",
         "falling_leaves", "falling_leaves_style",

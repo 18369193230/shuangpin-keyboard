@@ -301,6 +301,10 @@ private var rerankWork: DispatchWorkItem?
     private var gapPanBeganAt: Date?
     private var gapPanIgnored = false
     private var hapticIntensity: Double = Settings.hapticIntensity
+    /// dictionaryOverlayLoaded observer token, removed in
+    /// deinit so a recreated controller does not leave a
+    /// dead observer behind per keyboard appearance.
+    private var overlayObserver: NSObjectProtocol?
     private var lastSliderFeedbackAt = Date.distantPast
 
     private let topBar = UIView()
@@ -416,14 +420,21 @@ private var rerankWork: DispatchWorkItem?
         // Recompute the current buffer when it lands instead of
         // waiting for the next keystroke/flush/tap (the
         // dictionaryGeneration bump alone does not refresh the
-        // strip). Observer is never removed: the controller
-        // lives as long as the extension process.
-        NotificationCenter.default.addObserver(
+        // strip).
+        overlayObserver = NotificationCenter.default.addObserver(
             forName: .dictionaryOverlayLoaded, object: nil,
             queue: .main) { [weak self] _ in
             guard let self, !self.buffer.isEmpty else { return }
             self.scheduleCandidateRefresh()
         }
+    }
+
+    deinit {
+        if let overlayObserver {
+            NotificationCenter.default.removeObserver(
+                overlayObserver)
+        }
+        PerfLog.controllerDeinitCount += 1
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -435,6 +446,14 @@ private var rerankWork: DispatchWorkItem?
         // made there. Cached reads only after this point.
         Settings.refresh()
         hapticIntensity = Settings.hapticIntensity
+        // Turning local rerank off in the host app must
+        // free the model: the gear panel's old
+        // onLocalRerankChanged -> release() went away when
+        // settings moved to the app, so a disabled model
+        // stayed resident until a memory warning.
+        if !Settings.localRerank {
+            VimeMLReranker.shared.release()
+        }
         // The host app installs dictionaries/model into the
         // shared container; pick up changes made there.
         // Both checks are cheap suite reads when nothing
@@ -496,6 +515,7 @@ private var rerankWork: DispatchWorkItem?
     /// each, so anything beyond a few KB here means the
     /// cap logic broke, not normal growth.
     func publishSubsystemStats() {
+        PerfLog.currentViewCount = viewCount(view)
         let llmBytes = llmCache.reduce(0) {
             $0 + $1.key.utf8.count
                 + $1.value.reduce(0) { $0 + $1.utf8.count }
@@ -516,6 +536,12 @@ private var rerankWork: DispatchWorkItem?
     }
 
     override func viewWillDisappear(_ animated: Bool) {
+        // Insurance for a slider drag interrupted by hiding
+        // the keyboard without a touch-up: persist the
+        // in-memory intensity if it never got committed.
+        if abs(hapticIntensity - Settings.hapticIntensity) > 0.001 {
+            Settings.hapticIntensity = hapticIntensity
+        }
         leavesView.stop()
         llmCache.removeAll()
         llmSentenceCache.removeAll()
@@ -1517,10 +1543,34 @@ private var rerankWork: DispatchWorkItem?
     /// candidate font. Never shrinks the font to squeeze a long
     /// link into the bar; insertion uses the untruncated text.
     private func truncatedPasteTitle(_ paste: String) -> String {
-        let normalized = paste
-            .components(separatedBy: .whitespacesAndNewlines)
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
+        // Normalize only a bounded prefix: the old version
+        // split and re-joined the WHOLE paste (an array of
+        // every word plus a second full string) and then
+        // binary-searched widths over full-length prefixes,
+        // so a multi-MB paste cost several times its size
+        // on every top-bar refresh. The strip shows at most
+        // a few dozen characters; 200 normalized characters
+        // is far past any strip width at 20pt. The full
+        // text is untouched and still inserts whole.
+        var normalized = ""
+        normalized.reserveCapacity(208)
+        var pendingSpace = false
+        var hasMore = false
+        for character in paste {
+            if character.isWhitespace {
+                pendingSpace = !normalized.isEmpty
+                continue
+            }
+            if normalized.count >= 200 {
+                hasMore = true
+                break
+            }
+            if pendingSpace {
+                normalized.append(" ")
+                pendingSpace = false
+            }
+            normalized.append(character)
+        }
         let stripWidth = candidateScroll.bounds.width > 0
             ? candidateScroll.bounds.width : 340
         // Candidate buttons have 12pt content insets on each side.
@@ -1531,7 +1581,7 @@ private var rerankWork: DispatchWorkItem?
         func width(of text: String) -> CGFloat {
             (text as NSString).size(withAttributes: attributes).width
         }
-        guard width(of: normalized) > maxTextWidth else {
+        if !hasMore, width(of: normalized) <= maxTextWidth {
             return normalized
         }
         let ellipsis = "…"
@@ -1609,7 +1659,13 @@ private var rerankWork: DispatchWorkItem?
                 x += width + 2
             } else {
                 if !button.isHidden { button.isHidden = true }
+                // Drop the tap closure (the paste candidate's
+                // captures the whole pasteboard string) and
+                // the long-press word, so a hidden pooled
+                // button retains neither. Gesture, hit area
+                // and thresholds are untouched.
                 button.onTap = nil
+                button.resetWord = nil
             }
         }
         let contentWidth = count > 0 ? x - 2 : 0
@@ -1792,10 +1848,18 @@ private var rerankWork: DispatchWorkItem?
     }
 
     private func showPanel(_ newPanel: Panel) {
+        // Footprint snapshot only: recursively counting
+        // views twice per switch (and a pressure-relief
+        // sweep after every switch) put diagnostic cost on
+        // the panel-switch hot path. View count is taken
+        // once when the log is copied; arena return happens
+        // on hide / memory warning / clipboard close
+        // (ClipboardStore.unload), not per switch.
         PerfLog.recordPanel("\(panel)->\(newPanel)",
-                            phase: "before",
-                            views: viewCount(view))
-        if panel == .clipboard, newPanel != .clipboard {
+                            phase: "before")
+        let closingClipboard = panel == .clipboard
+            && newPanel != .clipboard
+        if closingClipboard {
             ClipboardStore.shared.unload()
         }
         if newPanel != .letters { clearLLMSuggestions() }
@@ -1832,15 +1896,16 @@ private var rerankWork: DispatchWorkItem?
         updateToggleTitles()
         refreshTopBar()
         // Snapshot after the old panel is out of the tree;
-        // next runloop so its deallocation has landed, and
-        // return its arena pages instead of letting the
-        // footprint sit at the panel peak.
+        // next runloop so its deallocation has landed.
+        // Closing the clipboard is the one switch that
+        // drops a decoded history, so it also returns the
+        // arena pages; other switches do not sweep.
         let label = "\(newPanel)"
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            malloc_zone_pressure_relief(nil, 0)
-            PerfLog.recordPanel(label, phase: "after",
-                                views: self.viewCount(self.view))
+        DispatchQueue.main.async {
+            if closingClipboard {
+                malloc_zone_pressure_relief(nil, 0)
+            }
+            PerfLog.recordPanel(label, phase: "after")
         }
     }
 

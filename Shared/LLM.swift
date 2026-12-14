@@ -54,7 +54,16 @@ struct LLMConfig {
     /// True for our own exported config JSON. It contains the API key,
     /// so clipboard history and paste candidates must never retain it.
     static func isExportedConfig(_ text: String) -> Bool {
-        guard text.contains("shuangpin_llm_config"),
+        // Prefix gate first: this runs on every clipboard
+        // capture / paste candidate, and a multi-MB paste
+        // must not be scanned whole (contains) and copied
+        // whole (data(using:)) just to learn it is not our
+        // config. An exported config is a JSON object whose
+        // marker key sits at the top level near the start;
+        // anything whose first 8KB has no marker is not it.
+        // No size limit is imposed on clipboard content --
+        // this only avoids the copies.
+        guard text.prefix(8192).contains("shuangpin_llm_config"),
               let data = text.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data)
                 as? [String: Any] else { return false }

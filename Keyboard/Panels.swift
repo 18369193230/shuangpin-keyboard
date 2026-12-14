@@ -150,9 +150,55 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
     }
 }
 
+
+/// One reusable chip in the word picker. Highlight is a
+/// background swap only; reuse resets it so a recycled cell
+/// never shows a stale selection.
+private final class WordPickerCell: UICollectionViewCell {
+    private let label = UILabel()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        label.font = .systemFont(ofSize: 17)
+        label.textAlignment = .center
+        label.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(label)
+        contentView.layer.cornerRadius = 6
+        contentView.clipsToBounds = true
+        NSLayoutConstraint.activate([
+            label.topAnchor.constraint(equalTo: contentView.topAnchor),
+            label.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+            label.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            label.trailingAnchor.constraint(equalTo: contentView.trailingAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        label.text = nil
+        setHighlighted(false)
+    }
+
+    func configure(text: String, highlighted: Bool) {
+        label.text = text
+        setHighlighted(highlighted)
+    }
+
+    func setHighlighted(_ highlighted: Bool) {
+        contentView.backgroundColor = highlighted
+            ? UIColor.systemGreen.withAlphaComponent(0.35)
+            : .clear
+    }
+}
+
 // MARK: - Clipboard panel
 
-final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelegate {
+final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelegate,
+    UICollectionViewDataSource, UICollectionViewDelegateFlowLayout {
     var onPick: ((String) -> Void)?
     var onPickWord: ((String) -> Void)?
     var onBack: (() -> Void)?
@@ -621,6 +667,15 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
     }
 
     // 滑动选词: tokens as chips; drag across them, release to insert.
+    //
+    // Chips live in a UICollectionView with cell reuse: the
+    // old build created one UILabel per token up front, so a
+    // several-thousand-character entry materialized thousands
+    // of labels (each with its own backing store) and could
+    // jetsam the extension on open. Reuse keeps only the
+    // visible chips alive; the token list itself (and the
+    // measured widths) is all that scales with text length,
+    // and no token-count limit is imposed.
     private func showWordPicker(_ text: String) {
         let tokens = Self.tokenize(text)
         guard !tokens.isEmpty else { return }
@@ -638,8 +693,7 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
         back.translatesAutoresizingMaskIntoConstraints = false
         // Weak capture: a strong one cycles
         // overlay -> back button -> action -> overlay and
-        // leaks the whole picker (thousands of chip labels
-        // for a long text) on every open.
+        // leaks the whole picker on every open.
         back.addAction(UIAction { [weak self, weak overlay] _ in
             overlay?.removeFromSuperview()
             self?.clearWordPicker()
@@ -659,23 +713,20 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
         card.translatesAutoresizingMaskIntoConstraints = false
         overlay.addSubview(card)
 
-        let scroll = UIScrollView()
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-        card.addSubview(scroll)
-        let chipHost = UIView()
-        scroll.addSubview(chipHost)
-
-        var chips: [UILabel] = []
-        for token in tokens {
-            let chip = UILabel()
-            chip.text = token
-            chip.font = .systemFont(ofSize: 17)
-            chip.textAlignment = .center
-            chip.layer.cornerRadius = 6
-            chip.clipsToBounds = true
-            chipHost.addSubview(chip)
-            chips.append(chip)
-        }
+        let layout = UICollectionViewFlowLayout()
+        layout.minimumInteritemSpacing = 4
+        layout.minimumLineSpacing = 6
+        layout.sectionInset = UIEdgeInsets(
+            top: 10, left: 10, bottom: 10, right: 10)
+        let collection = UICollectionView(
+            frame: .zero, collectionViewLayout: layout)
+        collection.backgroundColor = .clear
+        collection.dataSource = self
+        collection.delegate = self
+        collection.register(WordPickerCell.self,
+                            forCellWithReuseIdentifier: "wordChip")
+        collection.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(collection)
 
         NSLayoutConstraint.activate([
             overlay.topAnchor.constraint(equalTo: topAnchor),
@@ -692,84 +743,134 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
             card.leadingAnchor.constraint(equalTo: overlay.leadingAnchor, constant: 12),
             card.trailingAnchor.constraint(equalTo: overlay.trailingAnchor, constant: -12),
             card.bottomAnchor.constraint(equalTo: overlay.bottomAnchor, constant: -12),
-            scroll.topAnchor.constraint(equalTo: card.topAnchor, constant: 10),
-            scroll.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -10),
-            scroll.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 10),
-            scroll.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -10)
+            collection.topAnchor.constraint(equalTo: card.topAnchor),
+            collection.bottomAnchor.constraint(equalTo: card.bottomAnchor),
+            collection.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            collection.trailingAnchor.constraint(equalTo: card.trailingAnchor)
         ])
 
-        overlay.layoutIfNeeded()
-        // Flow chips left to right, wrapping by measured width.
-        let maxWidth = scroll.bounds.width
-        var x: CGFloat = 0
-        var y: CGFloat = 0
-        let chipHeight: CGFloat = 34
-        for chip in chips {
-            let width = ceil((chip.text! as NSString).size(
-                withAttributes: [.font: chip.font!]).width) + 10
-            if x + width > maxWidth, x > 0 {
-                x = 0
-                y += chipHeight + 6
-            }
-            chip.frame = CGRect(x: x, y: y, width: width, height: chipHeight)
-            x += width + 4
-        }
-        chipHost.frame = CGRect(x: 0, y: 0, width: maxWidth,
-                                height: y + chipHeight)
-        scroll.contentSize = chipHost.frame.size
-
-        pickerOverlay = overlay
-        pickerChips = chips
+        // Measured once per open; a width per token is 8
+        // bytes, versus a label + backing store per token.
+        let font = UIFont.systemFont(ofSize: 17)
         pickerTokens = tokens
+        pickerWidths = tokens.map {
+            ceil(($0 as NSString).size(
+                withAttributes: [.font: font]).width) + 10
+        }
+        pickerOverlay = overlay
+        pickerCollection = collection
         pickerStart = nil
         pickerEnd = nil
+        collection.reloadData()
         let pan = UIPanGestureRecognizer(
             target: self, action: #selector(wordPickerPan(_:)))
+        // No delegate: the card-pan delegate below gates
+        // pans to horizontal-only, which would break
+        // selection drags that start vertically. The old
+        // overlay pan had no delegate either; it competes
+        // with the collection's scroll pan the same way it
+        // competed with the old scroll view's.
         overlay.addGestureRecognizer(pan)
     }
 
     private func clearWordPicker() {
         pickerOverlay = nil
-        pickerChips = []
+        pickerCollection = nil
         pickerTokens = []
+        pickerWidths = []
         pickerStart = nil
         pickerEnd = nil
     }
 
     private var pickerOverlay: UIView?
-    private var pickerChips: [UILabel] = []
+    private weak var pickerCollection: UICollectionView?
     private var pickerTokens: [String] = []
+    private var pickerWidths: [CGFloat] = []
     private var pickerStart: Int?
     private var pickerEnd: Int?
 
-    @objc private func wordPickerPan(_ pan: UIPanGestureRecognizer) {
-        guard let overlay = pickerOverlay else { return }
-        let point = pan.location(in: overlay)
-        func indexAt() -> Int? {
-            pickerChips.firstIndex {
-                $0.convert($0.bounds, to: overlay)
-                    .insetBy(dx: -2, dy: -3).contains(point)
-            }
+    private var pickerRange: ClosedRange<Int>? {
+        guard let s = pickerStart, let e = pickerEnd else {
+            return nil
         }
-        func highlight() {
-            guard let s = pickerStart, let e = pickerEnd else { return }
-            let range = min(s, e)...max(s, e)
-            for (i, chip) in pickerChips.enumerated() {
-                chip.backgroundColor = range.contains(i)
-                    ? UIColor.systemGreen.withAlphaComponent(0.35) : .clear
+        return min(s, e)...max(s, e)
+    }
+
+    func collectionView(_ collectionView: UICollectionView,
+                        numberOfItemsInSection section: Int) -> Int {
+        pickerTokens.count
+    }
+
+    func collectionView(_ collectionView: UICollectionView,
+                        layout collectionViewLayout: UICollectionViewLayout,
+                        sizeForItemAt indexPath: IndexPath) -> CGSize {
+        let maxWidth = collectionView.bounds.width - 20
+        let width = indexPath.item < pickerWidths.count
+            ? pickerWidths[indexPath.item] : 44
+        return CGSize(width: min(width, max(44, maxWidth)),
+                      height: 34)
+    }
+
+    func collectionView(_ collectionView: UICollectionView,
+                        cellForItemAt indexPath: IndexPath)
+        -> UICollectionViewCell {
+        let cell = collectionView.dequeueReusableCell(
+            withReuseIdentifier: "wordChip",
+            for: indexPath) as! WordPickerCell
+        cell.configure(
+            text: pickerTokens[indexPath.item],
+            highlighted: pickerRange?.contains(indexPath.item)
+                ?? false)
+        return cell
+    }
+
+    private func refreshPickerHighlight() {
+        guard let collection = pickerCollection else { return }
+        for cell in collection.visibleCells {
+            guard let indexPath = collection.indexPath(for: cell),
+                  let chip = cell as? WordPickerCell else {
+                continue
             }
+            chip.setHighlighted(
+                pickerRange?.contains(indexPath.item) ?? false)
+        }
+    }
+
+    @objc private func wordPickerPan(_ pan: UIPanGestureRecognizer) {
+        guard let collection = pickerCollection else { return }
+        let point = pan.location(in: collection)
+        func indexAt() -> Int? {
+            // Nearest chip within a small tolerance, as the
+            // old frame hit-test inset chips by (-2, -3).
+            if let indexPath = collection.indexPathForItem(at: point) {
+                return indexPath.item
+            }
+            var best: (item: Int, distance: CGFloat)?
+            for cell in collection.visibleCells {
+                let frame = cell.frame.insetBy(dx: -2, dy: -3)
+                guard frame.contains(point),
+                      let indexPath = collection.indexPath(for: cell)
+                else { continue }
+                let dx = point.x - frame.midX
+                let dy = point.y - frame.midY
+                let distance = dx * dx + dy * dy
+                if best == nil || distance < best!.distance {
+                    best = (indexPath.item, distance)
+                }
+            }
+            return best?.item
         }
         switch pan.state {
         case .began:
             pickerStart = indexAt()
             pickerEnd = pickerStart
-            highlight()
+            refreshPickerHighlight()
         case .changed:
             if let i = indexAt() { pickerEnd = i }
-            highlight()
+            refreshPickerHighlight()
         case .ended, .cancelled:
-            if let s = pickerStart, let e = pickerEnd {
-                let picked = pickerTokens[min(s, e)...max(s, e)].joined()
+            if let range = pickerRange {
+                let picked = pickerTokens[range].joined()
                 onPickWord?(picked)
             }
         default:
