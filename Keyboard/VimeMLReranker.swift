@@ -999,31 +999,36 @@ final class VimeMLReranker {
 
         var maxSuffix0 = rows.map(\.suffix.count).max() ?? 0
         if aneMode {
+            // Only a suffix wider than the small tier's
+            // 8-token scoring width may upgrade to large.
+            // A long prefix alone must not: the context is
+            // the last sentence capped at 64 chars, and one
+            // long comma-joined sentence (device log
+            // 2026-12-14: ctx 50 chars, prefix 37 tokens)
+            // upgraded the sticky tier, cost a 6.7s load,
+            // ~+26MB resident and slower rerank p95
+            // (8.11 -> 13.94ms) for five extra context
+            // tokens a 20M model barely uses. Truncate the
+            // prefix to the small width instead; rerank
+            // keeps running on the same candidates. When
+            // the suffix itself is wide and avail is tight,
+            // stay small the same way (56MB is a behaviour
+            // threshold, 2x the any-load gate in
+            // ensureANETier, not a claim about the
+            // extension's memory limit): rows whose suffix
+            // cannot fit are dropped from scoring and keep
+            // engine order via nil entries.
             var wantSmall = maxSuffix0 <= 8
-                && prefix.count - 1 <= 32
-            // Large tier costs ~+9MB net / ~+14MB tag88
-            // on device. Only a suffix/prefix that does
-            // not fit the small tier may upgrade, and
-            // only with real headroom: when avail is
-            // tight, stay small and truncate the context
-            // to the small prefix instead of switching
-            // (or skipping rerank entirely). 56MB is a
-            // behaviour threshold (2x the any-load gate
-            // in ensureANETier), not a claim about the
-            // extension's memory limit. Rows whose
-            // suffix cannot fit the small width are
-            // dropped from scoring; they keep engine
-            // order via nil entries.
-            if !wantSmall, aneTierSmall != false {
-                let availMB = Double(os_proc_available_memory())
-                    / 1_048_576
-                if availMB <= 56 {
-                    if prefix.count - 1 > 32 {
-                        prefix = [Self.bosID]
-                            + Array(prefix.suffix(32))
-                        prefixCount = prefix.count
-                        metaCut = true
-                    }
+            if aneTierSmall != false,
+               wantSmall || Double(os_proc_available_memory())
+                   / 1_048_576 <= 56 {
+                if prefix.count - 1 > 32 {
+                    prefix = [Self.bosID]
+                        + Array(prefix.suffix(32))
+                    prefixCount = prefix.count
+                    metaCut = true
+                }
+                if !wantSmall {
                     let rowsBeforeTierFilter = rows.count
                     rows = rows.filter { $0.suffix.count <= 8 }
                     metaTierDrop = rowsBeforeTierFilter - rows.count

@@ -366,7 +366,7 @@ def fetch_exact(by_code, code, limit):
     return rows
 
 
-def exact_ranked(by_code, code, overlay, limit=50, keep=30):
+def exact_ranked(by_code, code, overlay, limit=512, keep=512):
     """Exact lane as computeCandidates builds it: fetch `limit`
     stored rows, re-rank by frequency, keep `keep`. Returns
     [(word, frequency)]. Offline there is no user/code boost.

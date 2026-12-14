@@ -2337,46 +2337,6 @@ final class Engine {
         return rows
     }
 
-    /// All single characters for the first syllable, for 单字 tab.
-    func singleCharacters(for buffer: String) -> [Candidate] {
-        accessLock.lock()
-        defer { accessLock.unlock() }
-        boostNow = Date().timeIntervalSince1970
-        let code = String(buffer.prefix(2))
-        return exact(code, limit: 200)
-            .filter { $0.0.count == 1 }
-            .map { ($0.0, $0.1 + codeBoost(code, $0.0)) }
-            .sorted { $0.1 > $1.1 }
-            .map { Candidate(text: $0.0, consumed: 2, score: $0.1) }
-    }
-
-    /// Read-only: words for the buffer's leading 1-4 syllables (never
-    /// the whole buffer), up to limit per prefix length, longest
-    /// prefix first, personal boost applied like the strip's partial
-    /// words. The strip's candidates(for:) keeps only 8 per length;
-    /// the expanded panel's 全部 tab appends these so every single
-    /// character of the first syllable shows. Does not change
-    /// candidates(for:) or any cache it uses.
-    func prefixPartialCandidates(for buffer: String, limit: Int) -> [Candidate] {
-        accessLock.lock()
-        defer { accessLock.unlock() }
-        boostNow = Date().timeIntervalSince1970
-        let syllables = buffer.count / 2
-        guard syllables >= 2 else { return [] }
-        var result: [Candidate] = []
-        for length in stride(from: min(4, syllables - 1), through: 1, by: -1) {
-            let code = String(buffer.prefix(length * 2))
-            let rows = exact(code, limit: limit)
-                .map { ($0.0, frequencyScore(code, $0.0, $0.1) + codeBoost(code, $0.0)) }
-                .sorted { $0.1 > $1.1 }
-            for row in rows {
-                result.append(Candidate(
-                    text: row.0, consumed: length * 2, score: row.1))
-            }
-        }
-        return result
-    }
-
     private func exact(_ code: String, limit: Int) -> [(String, Int)] {
         let rows = query(
             sql: "SELECT word, score FROM entries WHERE code = ? ORDER BY score DESC LIMIT ?",
@@ -2803,12 +2763,20 @@ final class Engine {
         var cleanSentenceBest: Int?
         var exactFifth: (String, Int)?
         if buffer.count % 2 == 0 {
-            // Fetch wider than the 30 kept: the personal boost can
-            // only re-rank fetched rows, so a learned word ranked
-            // below the fetch limit by raw score never resurfaces.
-            // 90 rows sorted per keystroke is noise next to beam.
+            // One candidate set for strip and expanded panel:
+            // the strip renders a head window (20 buttons) and
+            // rerank reads the head (16), but generation must
+            // not truncate to that window -- it used to keep 30
+            // exact rows, so yi showed 30 of its 135 single
+            // characters in the expanded panel and 乙 (rank 38)
+            // was unreachable there. Fetch the whole exact lane.
+            // 512 is a safety bound, not a window: audited
+            // 2026-12-14 on the merged dictionary (base
+            // 2026.12.14.1 + all addon packs), the largest exact
+            // lane of any code is yi with 135 rows, 4-letter
+            // codes peak at 32, longer codes at 8.
             var stageT0 = CFAbsoluteTimeGetCurrent()
-            let exactRows = Array(boostedExact(exact(buffer, limit: 50)).prefix(30))
+            let exactRows = boostedExact(exact(buffer, limit: 512))
             // Adjacent-key typo correction (nihj / nihl -> 你好). Fuzzy
             // rows get NO personal-frequency boost and are capped below
             // the best exact match: a frequently picked 和 (he) must
@@ -2982,25 +2950,23 @@ final class Engine {
             if syllables >= 2 {
                 for length in stride(from: min(4, syllables - 1), through: 1, by: -1) {
                     let code = String(buffer.prefix(length * 2))
-                    // Fetch 40, keep 8 after boosting, and merge
-                    // phrases learned for this segment code: a
-                    // rare character picked from the expanded
-                    // panel ranks below any sane fetch limit by
-                    // raw score, so widening alone cannot save it.
+                    // The whole partial lane, same set the
+                    // expanded panel scrolls: it used to keep 8
+                    // per length here and the panel patched the
+                    // rest in through a second query
+                    // (prefixPartialCandidates, limit 200) --
+                    // two sources for one list, and the patch
+                    // skipped single-syllable buffers entirely.
+                    // Learned phrases merge in, so a rare
+                    // character picked from the panel resurfaces
+                    // even below the fetch bound by raw score.
+                    // 512 bound as in the exact lane (largest
+                    // segment lane audited: yi, 135 rows).
                     let rows = rowsWithLearnedPhrases(
-                        exact(code, limit: 40), code: code)
+                        exact(code, limit: 512), code: code)
                         .map { ($0.0, frequencyScore(code, $0.0, $0.1)) }
                     let ranked = boostedSegment(code, rows)
-                    var kept = Array(ranked.prefix(8))
-                    // One slot for a learned word the score sort
-                    // pushed out. Common words keep the other seven.
-                    if let learned = rankedPhrases(for: code).first,
-                       !kept.contains(where: { $0.0 == learned.text }),
-                       let row = ranked.first(where: { $0.0 == learned.text }) {
-                        if kept.count >= 8 { kept.removeLast() }
-                        kept.append(row)
-                    }
-                    for row in kept {
+                    for row in ranked {
                         add(row.0, length * 2, row.1)
                     }
                 }
@@ -3059,17 +3025,22 @@ final class Engine {
         // of its two-code syllables (a -> 啊/按/爱), never
         // multi-character words (a -> 爱液 from aiye).
         if buffer.count == 1 {
-            for row in boostedSegment(buffer, prefix(buffer, limit: 60,
-                                      singleCharacterOnly: true))
-                .prefix(30) {
+            // Whole completion set, not a 30-row window: the
+            // strip shows the head, the expanded panel scrolls
+            // the same list. Distinct single characters per
+            // initial peak at 726 (y) in the audited merged
+            // dictionary, so 1024 is a safety bound. The prefix
+            // scan is memoized in shortPrefixCache.
+            for row in boostedSegment(buffer, prefix(buffer, limit: 1024,
+                                      singleCharacterOnly: true)) {
                 add(row.0, buffer.count, row.1)
             }
         }
         // Mixed Chinese/English: offer the raw letters as a visible
         // candidate, so English is one tap away without switching
         // mode. It used to be appended after exact+fuzzy+partial+
-        // prefix rows (60+ of them) and then cut by prefix(60) /
-        // the strip's 20 buttons, so it effectively never appeared.
+        // prefix rows and then cut by the strip's 20 buttons,
+        // so it effectively never appeared.
         // Insert it near the front instead: second for a common
         // English word (hello/ok/app...), fifth otherwise. Space
         // still picks the Chinese first candidate.
@@ -3203,21 +3174,16 @@ final class Engine {
                 need -= 1
             }
         }
-        // Cut to 60, rescuing full-coverage rows over
-        // partial/prefix rows. If full-coverage rows alone exceed
-        // 60 they keep their original order and the tail is cut;
-        // the guarantee is priority over partial/prefix, not
-        // unlimited retention.
-        var kept = Array(result.prefix(60))
-        for row in result.dropFirst(60) where full(row) {
-            if kept.contains(where: {
-                $0.text == row.text && $0.consumed == row.consumed
-            }) { continue }
-            if let idx = kept.lastIndex(where: { !full($0) }) {
-                kept[idx] = row
-            }
-        }
-        return kept
+        // No result cap: this list is the candidate set both
+        // surfaces share -- the strip windows it to 20 buttons,
+        // rerank to its 16-row head, the expanded panel scrolls
+        // all of it. The old prefix(60) cut was the strip's
+        // window leaking into generation and made exact rows
+        // past 60 unreachable anywhere. Every lane is bounded
+        // at its source (exact/partial fetch bounds above,
+        // fuzzy 20, beam pools pruned), so the set stays small:
+        // yi is 135 exact + fuzzy, a long buffer a few hundred.
+        return result
     }
 
     /// hfnice -> 很nice. The buffer splits at an even point into a

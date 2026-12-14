@@ -1641,22 +1641,24 @@ private var rerankWork: DispatchWorkItem?
             : Engine.shared.candidates(
                 for: String(buffer.prefix(expandFilterConsumed)),
                 previousWord: lastCommittedWord)
-        // 全部: the shared candidate list keeps only 8 partial words
-        // per prefix length (strip-sized), which cut the first
-        // syllable's single characters short. Append the rest here,
-        // deduped by text + consumed; the strip list is untouched.
-        if expandFilterConsumed == 0, !expandSingleOnly {
-            var seenKeys = Set(baseCandidates.map { "\($0.text)|\($0.consumed)" })
-            for candidate in Engine.shared.prefixPartialCandidates(
-                for: buffer, limit: 200)
-            where seenKeys.insert(
-                "\(candidate.text)|\(candidate.consumed)").inserted {
-                baseCandidates.append(candidate)
-            }
-        }
+        // One candidate set, two windows: candidates(for:) is
+        // the full set, the strip renders its first 20, this
+        // panel scrolls all of it. No second query patches the
+        // list here any more -- the old prefixPartialCandidates
+        // append (and singleCharacters for the 单字 tab) were
+        // separate sources with separate caps, and the patch
+        // skipped single-syllable buffers, so yi lost 105 of
+        // its 135 characters in this panel. The 单字 tab is a
+        // filter over the same set: first-syllable singles are
+        // the partial lane (consumed 2), or the completion lane
+        // for a one-letter buffer (consumed 1).
         let shown = expandSingleOnly
-            ? Engine.shared.singleCharacters(for: buffer).enumerated()
-                .map { ($0.offset, $0.element) }
+            ? baseCandidates
+                .filter {
+                    $0.text.count == 1
+                        && $0.consumed == (buffer.count == 1 ? 1 : 2)
+                }
+                .enumerated().map { ($0.offset, $0.element) }
             : baseCandidates.enumerated().map { ($0.offset, $0.element) }
         // WeChat-style variable cell widths at a fixed 20pt font:
         // long candidates take a wider cell instead of shrinking.
