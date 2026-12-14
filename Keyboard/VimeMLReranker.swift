@@ -94,10 +94,11 @@ final class VimeMLReranker {
     func reloadIfModelChanged() {
         queue.async { [weak self] in
             guard let self else { return }
-            if self.model != nil,
+            if (self.model != nil || self.aneMode),
                self.loadedVersion != self.installedVersion {
                 self.model = nil
                 self.prefixModel = nil
+                self.aneModels = [:]
                 self.cachedPrefill = nil
                 self.tokenizer = nil
                 self.loadedVersion = nil
@@ -110,7 +111,7 @@ final class VimeMLReranker {
     }
 
     func refreshState() {
-        if model != nil { setState(.ready) }
+        if model != nil || aneMode { setState(.ready) }
         else if isInstalled { setState(.ready) }
         else if case .downloading = state { }
         else if case .installing = state { }
@@ -128,6 +129,12 @@ final class VimeMLReranker {
         label: "shuangpin.vimeml", qos: .userInitiated)
     private var model: MLModel?
     private var prefixModel: MLModel?
+    /// ANE package (v3) function models by name:
+    /// score_b16_t8_p32 / score_b16_t32_p96 /
+    /// prefix_t32 / prefix_t96. Non-empty = ANE mode;
+    /// empty = legacy kvbatch-v4 score/prefix above.
+    private var aneModels: [String: MLModel] = [:]
+    private var aneMode: Bool { !aneModels.isEmpty }
     /// KV cache of the last prefilled context prefix. While
     /// composing one sentence the committed context does not
     /// change between reranks, so re-prefilling it every time
@@ -181,13 +188,15 @@ final class VimeMLReranker {
     }
 
     var debugState: String {
-        model != nil ? "loaded" : "unloaded"
+        aneMode ? "loaded-ane"
+            : (model != nil ? "loaded" : "unloaded")
     }
 
     func release() {
         queue.async { [weak self] in
             self?.model = nil
             self?.prefixModel = nil
+            self?.aneModels = [:]
             self?.cachedPrefill = nil
             self?.tokenizer = nil
         }
@@ -197,8 +206,9 @@ final class VimeMLReranker {
 
     private func scoreLocked(context: String,
                              candidates: [String]) -> [Double?]? {
-        guard ensureLoaded(), let model, let prefixModel,
-              let tokenizer else {
+        guard ensureLoaded(), let tokenizer,
+              aneMode || (model != nil && prefixModel != nil)
+        else {
             return nil
         }
         let perfT0 = CFAbsoluteTimeGetCurrent()
@@ -262,7 +272,13 @@ final class VimeMLReranker {
                 if let hit = cachedPrefill,
                    hit.tokens == prefillTokens {
                     cache = (hit.key, hit.value)
-                } else {
+                } else if aneMode {
+                    cache = try prefillANE(tokens: prefillTokens)
+                    if let cache {
+                        cachedPrefill = (prefillTokens, cache.key,
+                                         cache.value)
+                    }
+                } else if let prefixModel {
                     cache = try prefill(model: prefixModel,
                                         tokens: prefillTokens)
                     if let cache {
@@ -271,13 +287,23 @@ final class VimeMLReranker {
                     }
                 }
             }
-            let batch = rows.count
-            let width = rows.map(\.suffix.count).max() ?? 0
+            // ANE package: fixed shapes. Batch always 16
+            // (extra rows repeat row 0, scores discarded),
+            // width 8 when suffix+prefix fit the small
+            // function, else 32; KV padded to P=32/96.
+            let maxSuffix = rows.map(\.suffix.count).max() ?? 0
+            let aneSmall = aneMode && maxSuffix <= 8
+                && prefillTokens.count <= 32
+            let batch = aneMode ? 16 : rows.count
+            let width = aneMode ? (aneSmall ? 8 : 32)
+                : maxSuffix
+            let kvSlots = aneMode ? (aneSmall ? 32 : 96) : 0
             let inputIDs = try MLMultiArray(
                 shape: [batch, width].map { NSNumber(value: $0) }, dataType: .int32)
             let targets = try MLMultiArray(
                 shape: [batch, width].map { NSNumber(value: $0) }, dataType: .int32)
-            for (row, item) in rows.enumerated() {
+            for row in 0..<batch {
+                let item = rows[min(row, rows.count - 1)]
                 let fed = [prefix[prefixCount - 1]]
                     + item.suffix.dropLast()
                 for t in 0..<width {
@@ -297,17 +323,31 @@ final class VimeMLReranker {
             let zeroSlot = try MLMultiArray(
                 shape: [9, 1, 6, 1, 64].map { NSNumber(value: $0) },
                 dataType: .float32)
+            var prefixKey = cache?.key ?? zeroSlot
+            var prefixValue = cache?.value ?? zeroSlot
+            if aneMode {
+                prefixKey = try Self.padKV(prefixKey,
+                                           slots: kvSlots)
+                prefixValue = try Self.padKV(prefixValue,
+                                             slots: kvSlots)
+            }
             let provider = try MLDictionaryFeatureProvider(dictionary: [
                 "input_ids": MLFeatureValue(multiArray: inputIDs),
                 "targets": MLFeatureValue(multiArray: targets),
                 "prefix_length": MLFeatureValue(
                     multiArray: prefixLength),
                 "prefix_key": MLFeatureValue(
-                    multiArray: cache?.key ?? zeroSlot),
+                    multiArray: prefixKey),
                 "prefix_value": MLFeatureValue(
-                    multiArray: cache?.value ?? zeroSlot),
+                    multiArray: prefixValue),
             ])
-            let output = try model.prediction(from: provider)
+            let scoreModel = aneMode
+                ? aneModels[aneSmall
+                    ? "score_b16_t8_p32"
+                    : "score_b16_t32_p96"]
+                : model
+            guard let scoreModel else { return nil }
+            let output = try scoreModel.prediction(from: provider)
             guard let logprobs = output
                 .featureValue(for: "target_logprobs")?.multiArrayValue
             else { return nil }
@@ -359,6 +399,73 @@ final class VimeMLReranker {
         return (key, value)
     }
 
+    /// ANE prefill: fixed width 32/96, zero-padded ids,
+    /// prefix_length 0 (from empty). Output KV keeps the
+    /// full fixed T; score masks past prefix_length.
+    private func prefillANE(
+        tokens: [Int32]
+    ) throws -> (key: MLMultiArray, value: MLMultiArray) {
+        let width = tokens.count <= 32 ? 32 : 96
+        guard let prefixModel = aneModels["prefix_t\(width)"]
+        else { throw CocoaError(.featureUnsupported) }
+        let inputIDs = try MLMultiArray(
+            shape: [1, width].map { NSNumber(value: $0) },
+            dataType: .int32)
+        for t in 0..<tokens.count {
+            inputIDs[[0, t] as [NSNumber]] =
+                NSNumber(value: tokens[t])
+        }
+        let prefixLength = try MLMultiArray(
+            shape: [1], dataType: .int32)
+        prefixLength[0] = 0
+        let empty = try MLMultiArray(
+            shape: [9, 1, 6, 1, 64].map { NSNumber(value: $0) },
+            dataType: .float32)
+        let provider = try MLDictionaryFeatureProvider(dictionary: [
+            "input_ids": MLFeatureValue(multiArray: inputIDs),
+            "prefix_length": MLFeatureValue(multiArray: prefixLength),
+            "prefix_key": MLFeatureValue(multiArray: empty),
+            "prefix_value": MLFeatureValue(multiArray: empty),
+        ])
+        let output = try prefixModel.prediction(from: provider)
+        guard let key = output.featureValue(for: "new_key")?
+                .multiArrayValue,
+              let value = output.featureValue(for: "new_value")?
+                .multiArrayValue
+        else { throw CocoaError(.featureUnsupported) }
+        return (key, value)
+    }
+
+    /// Copy KV (9,1,6,T,64) into a zero array with the
+    /// fixed slot count the ANE score function expects.
+    private static func padKV(
+        _ kv: MLMultiArray, slots: Int
+    ) throws -> MLMultiArray {
+        let have = kv.shape.count == 5
+            ? kv.shape[3].intValue : 1
+        if have == slots { return kv }
+        let out = try MLMultiArray(
+            shape: [9, 1, 6, slots, 64]
+                .map { NSNumber(value: $0) },
+            dataType: .float32)
+        let copy = min(have, slots)
+        // Contiguous float32 both sides (model outputs and
+        // our own arrays); copy per (layer,head) slab.
+        let src = kv.dataPointer
+            .assumingMemoryBound(to: Float.self)
+        let dst = out.dataPointer
+            .assumingMemoryBound(to: Float.self)
+        for slab in 0..<(9 * 6) {
+            for t in 0..<copy {
+                for d in 0..<64 {
+                    dst[(slab * slots + t) * 64 + d] =
+                        src[(slab * have + t) * 64 + d]
+                }
+            }
+        }
+        return out
+    }
+
     // MARK: - Load (queue only)
 
     /// Shared container model directory, resolved once per
@@ -369,59 +476,48 @@ final class VimeMLReranker {
         SharedContainer.modelDirectory()
 
     private func ensureLoaded() -> Bool {
-        if model != nil, prefixModel != nil,
+        if (aneMode || (model != nil && prefixModel != nil)),
            tokenizer != nil { return true }
         if loading || Date() < loadFailedUntil { return false }
         loading = true
         defer { loading = false }
+        let dir = cacheDirectory
+        let vocab = dir.appendingPathComponent("vimeml-vocab.txt")
+        guard isInstalled else {
+            setState(hasModelFiles
+                ? .updateAvailable : .notDownloaded)
+            return false
+        }
+        guard #available(iOS 18, *) else {
+            PerfLog.recordRerankError(
+                CocoaError(.featureUnsupported))
+            loadFailedUntil = Date().addingTimeInterval(300)
+            return false
+        }
+        // ANE package first when installed+recorded; any
+        // load failure falls back to the legacy CPU
+        // package in the same call (old model never
+        // deleted by the installer). Mem snapshots around
+        // load go to PerfLog via availMem + ane line.
+        if ModelInstaller.isANEInstalled {
+            do {
+                try loadANE(dir: dir, vocab: vocab)
+                return true
+            } catch {
+                PerfLog.recordRerankError(error)
+                aneModels = [:]
+                tokenizer = nil
+                // fall through to legacy
+            }
+        }
         do {
-            let dir = cacheDirectory
-            try FileManager.default.createDirectory(
-                at: dir, withIntermediateDirectories: true)
-            let compiled = dir.appendingPathComponent("model.mlmodelc")
-            let vocab = dir.appendingPathComponent("vimeml-vocab.txt")
-            // No download here any more: the host app
-            // installs into the shared container. Missing
-            // or outdated model = reranking unavailable
-            // (state shows notDownloaded/updateAvailable),
-            // candidates untouched. Not a failure, so no
-            // backoff is recorded for it below.
-            guard isInstalled else {
-                setState(hasModelFiles
-                    ? .updateAvailable : .notDownloaded)
-                return false
-            }
-            // Multifunction package: one MLModel per function.
-            // Only score + prefix are loaded; logits/scored
-            // would add ~27MB steady-state in the extension.
-            guard #available(iOS 18, *) else {
-                throw CocoaError(.featureUnsupported)
-            }
-            PerfLog.availMemBeforeLoadMB =
-                Double(os_proc_available_memory()) / 1_048_576
-            let scoreConfig = MLModelConfiguration()
-            scoreConfig.computeUnits = .cpuAndNeuralEngine
-            scoreConfig.functionName = "score"
-            model = try MLModel(contentsOf: compiled,
-                                configuration: scoreConfig)
-            let prefixConfig = MLModelConfiguration()
-            prefixConfig.computeUnits = .cpuAndNeuralEngine
-            prefixConfig.functionName = "prefix"
-            prefixModel = try MLModel(contentsOf: compiled,
-                                      configuration: prefixConfig)
-            tokenizer = try VimeMLTokenizer(vocabURL: vocab)
-            loadedVersion = installedVersion
-            setState(.ready)
-            diagnoseComputePlan(compiled: compiled)
+            try loadLegacy(dir: dir, vocab: vocab)
             return true
         } catch {
             PerfLog.recordRerankError(error)
-            // Silent backoff, same as cloud candidates: a dead
-            // network or a corrupt cache must not retry per key.
-            // The error text goes to the panel button so a
-            // failure is diagnosable instead of a bare label.
             model = nil
             prefixModel = nil
+            aneModels = [:]
             cachedPrefill = nil
             tokenizer = nil
             loadFailedUntil = Date().addingTimeInterval(300)
@@ -430,19 +526,75 @@ final class VimeMLReranker {
         }
     }
 
+    @available(iOS 18, *)
+    private func loadANE(dir: URL, vocab: URL) throws {
+        let compiled = dir.appendingPathComponent(
+            "model-ane.mlmodelc")
+        PerfLog.availMemBeforeLoadMB =
+            Double(os_proc_available_memory()) / 1_048_576
+        let memBefore = PerfLog.footprintMB()
+        var loaded: [String: MLModel] = [:]
+        for name in ["score_b16_t8_p32", "score_b16_t32_p96",
+                     "prefix_t32", "prefix_t96"] {
+            let config = MLModelConfiguration()
+            config.computeUnits = .cpuAndNeuralEngine
+            config.functionName = name
+            loaded[name] = try MLModel(
+                contentsOf: compiled, configuration: config)
+        }
+        aneModels = loaded
+        model = nil
+        prefixModel = nil
+        cachedPrefill = nil
+        tokenizer = try VimeMLTokenizer(vocabURL: vocab)
+        loadedVersion = installedVersion
+        setState(.ready)
+        PerfLog.aneLine = String(
+            format: "ane: loading mem %.1f->%.1fMB",
+            memBefore, PerfLog.footprintMB())
+        diagnoseComputePlan(
+            compiled: compiled,
+            names: ["score_b16_t8_p32", "score_b16_t32_p96",
+                    "prefix_t32", "prefix_t96"])
+    }
+
+    @available(iOS 18, *)
+    private func loadLegacy(dir: URL, vocab: URL) throws {
+        let compiled = dir.appendingPathComponent(
+            "model.mlmodelc")
+        PerfLog.availMemBeforeLoadMB =
+            Double(os_proc_available_memory()) / 1_048_576
+        let scoreConfig = MLModelConfiguration()
+        scoreConfig.computeUnits = .cpuAndNeuralEngine
+        scoreConfig.functionName = "score"
+        model = try MLModel(contentsOf: compiled,
+                            configuration: scoreConfig)
+        let prefixConfig = MLModelConfiguration()
+        prefixConfig.computeUnits = .cpuAndNeuralEngine
+        prefixConfig.functionName = "prefix"
+        prefixModel = try MLModel(contentsOf: compiled,
+                                  configuration: prefixConfig)
+        aneModels = [:]
+        tokenizer = try VimeMLTokenizer(vocabURL: vocab)
+        loadedVersion = installedVersion
+        setState(.ready)
+        diagnoseComputePlan(compiled: compiled,
+                            names: ["score", "prefix"])
+    }
+
     /// Diagnosis only: ask Core ML where score/prefix
     /// operators will actually run (ANE vs CPU fallback)
     /// and cache one summary string for PerfLog. Runs
     /// off the scoring queue at utility priority, one
     /// function at a time, plan released after each.
-    private func diagnoseComputePlan(compiled: URL) {
+    private func diagnoseComputePlan(compiled: URL, names: [String]) {
         guard #available(iOS 18.0, *) else {
             PerfLog.aneLine = "ane: needs iOS 18+"
             return
         }
         Task.detached(priority: .utility) {
             var parts: [String] = []
-            for name in ["score", "prefix"] {
+            for name in names {
                 let config = MLModelConfiguration()
                 config.computeUnits = .cpuAndNeuralEngine
                 config.functionName = name

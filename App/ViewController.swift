@@ -604,12 +604,12 @@ private struct HomeView: View {
 
     private var modelButtonTitle: String {
         if modelBusy { return "本地大模型下载中…" }
-        if ModelInstaller.isInstalled {
-            return "本地大模型已安装（重新下载约23MB）"
+        if ModelInstaller.isANEInstalled {
+            return "本地大模型已安装（ANE版，重新下载约21MB）"
         }
         return ModelInstaller.hasModelFiles
-            ? "更新本地大模型（约23MB）"
-            : "下载本地大模型（约23MB）"
+            ? "更新本地大模型到ANE版（约21MB）"
+            : "下载本地大模型（约21MB）"
     }
 
     private func installModel() {

@@ -26,7 +26,7 @@ enum ModelInstaller {
     /// with an older model on disk must re-download instead
     /// of loading it with the new interface. Recorded in
     /// the shared suite so the keyboard can tell.
-    static let modelVersion = 2
+    static let modelVersion = 3
 
     static var installedVersion: Int {
         Settings.defaults.integer(
@@ -37,7 +37,21 @@ enum ModelInstaller {
         SharedContainer.modelDirectory()
     }
 
-    static var hasModelFiles: Bool {
+    /// ANE package (v3, fixed-shape int8c) lives beside
+    /// the legacy CPU package (v2 kvbatch-v4): installing
+    /// v3 never deletes v2, so the keyboard can fall back
+    /// if the ANE package fails to load on device.
+    static var hasANEFiles: Bool {
+        let dir = modelDirectory
+        return FileManager.default.fileExists(
+            atPath: dir.appendingPathComponent(
+                "model-ane.mlmodelc").path)
+            && FileManager.default.fileExists(
+                atPath: dir.appendingPathComponent(
+                    "vimeml-vocab.txt").path)
+    }
+
+    static var hasLegacyFiles: Bool {
         let dir = modelDirectory
         return FileManager.default.fileExists(
             atPath: dir.appendingPathComponent(
@@ -47,8 +61,22 @@ enum ModelInstaller {
                     "vimeml-vocab.txt").path)
     }
 
+    static var hasModelFiles: Bool {
+        hasANEFiles || hasLegacyFiles
+    }
+
+    /// Usable for reranking: ANE package recorded, or the
+    /// legacy package still on disk (pre-v3 installs keep
+    /// working until the user downloads the ANE package).
     static var isInstalled: Bool {
-        hasModelFiles && installedVersion == modelVersion
+        (hasANEFiles && installedVersion == modelVersion)
+            || hasLegacyFiles
+    }
+
+    /// ANE package installed and recorded; the app button
+    /// shows "update" until this is true.
+    static var isANEInstalled: Bool {
+        hasANEFiles && installedVersion == modelVersion
     }
 
     enum Progress {
@@ -59,9 +87,9 @@ enum ModelInstaller {
     }
 
     private static let packageURL = URL(
-        string: "https://model.jtcdm.xyz/vimeml-zh-v2-kvbatch-v4.zip")!
+        string: "https://model.jtcdm.xyz/vimeml-zh-v2-ane-int8c.zip")!
     private static let packageSHA256 =
-        "b9ed35cd4108d4f65c4dd1da403d7875a65d1764f431fabab0f1983c1f8c6fe7"
+        "5cf1f50f39be5371c72c3b40c45525a81b04495cb3e3481ca248bbcc7e0d9259"
 
     private static let queue = DispatchQueue(
         label: "shuangpin.model-installer", qos: .userInitiated)
@@ -133,9 +161,9 @@ enum ModelInstaller {
         // moving it aside does not disturb the loaded model,
         // and it picks the new one up on next appear when
         // the recorded version changes.
-        let target = dir.appendingPathComponent("model.mlmodelc")
+        let target = dir.appendingPathComponent("model-ane.mlmodelc")
         let backup = dir.appendingPathComponent(
-            "model.mlmodelc.bak")
+            "model-ane.mlmodelc.bak")
         try? FileManager.default.removeItem(at: backup)
         let hadOld = FileManager.default.fileExists(
             atPath: target.path)
