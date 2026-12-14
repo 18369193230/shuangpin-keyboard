@@ -312,20 +312,23 @@ final class Engine {
     /// 42% of 2-syllable codes -- an addon-only word the user
     /// never picked ranked first for 1323 codes (2.35%) and
     /// in the exact top 5 for 7.4%. At 3300 addon-first drops
-    /// to 0.31% of codes, the addon word still shows in the
-    /// top 10 for 97.9% of codes that have one (typed in full
-    /// it stays findable; one pick then learns it up), and
-    /// the merged-dictionary eval improves top1 169->171,
-    /// top5 215->216 of 235. Addon packs supplement; they do
+    /// to 0.31% of codes and the merged-dictionary eval
+    /// improves top1 169->171, top5 215->216 of 235; 3500
+    /// keeps that eval (171/216) with addon-first at 0.70%,
+    /// so addon words step back without sinking too far:
+    /// typed in full one still shows in the top 10 for at
+    /// least 97.9% of codes that have one (the 3300 figure;
+    /// a higher floor only ranks it higher), and one pick
+    /// then learns it up. Addon packs supplement; they do
     /// not outrank daily words.
-    private static let neutralFrequency = 3300
+    private static let neutralFrequency = 3500
     /// One word boundary in beam scoring (frequency - boundary
     /// per word). This is a fitted constant, not a derived
     /// bound: a split path (f1+f2-boundary+bonuses, where each
     /// word can also carry up to +2000 codeBoost and up to
     /// 2600 of collocation/bigram bonus) competes against a
     /// long-word path whose frequency can be as low as the
-    /// 3300 floor, so no single value makes splitting "never
+    /// 3500 floor, so no single value makes splitting "never
     /// pay". 9750 (raised from 9500, 2026-12-14): blind
     /// sentence set composed from dictionary words (736
     /// samples, no user examples) top1 377->384, top5
@@ -3256,9 +3259,9 @@ final class Engine {
         }
         let count = Int(u32(16))
         guard u32(0) == 0x3151_4657,  // magic, LE bytes "WFQ1"
-              // v2: neutralFrequency 4000 -> 3300 is baked
-              // into addon-only entries; v1 files rebuild.
-              u32(4) == 2,
+              // v3: neutralFrequency 3300 -> 3500 is baked
+              // into addon-only entries; older files rebuild.
+              u32(4) == 3,
               u64(8) == fingerprint,
               count > 0,
               data.count == 24 + count * 16 else { return false }
@@ -3341,7 +3344,7 @@ final class Engine {
                 withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
             }
             append32(0x3151_4657)
-            append32(2)
+            append32(3)
             append64(fingerprint)
             append32(UInt32(uniqueCount))
             append32(0)

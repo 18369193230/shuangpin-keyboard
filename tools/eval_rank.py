@@ -55,7 +55,7 @@ import os
 import sqlite3
 from collections import defaultdict
 
-NEUTRAL = 3300
+NEUTRAL = 3500
 COLLOCATION_CAP = 1000
 SENTENCE_BONUS_CAP = 2000
 
