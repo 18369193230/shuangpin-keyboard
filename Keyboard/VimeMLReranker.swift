@@ -99,6 +99,8 @@ final class VimeMLReranker {
                 self.model = nil
                 self.prefixModel = nil
                 self.aneModels = [:]
+                self.aneMode = false
+                self.aneTierSmall = nil
                 self.cachedPrefill = nil
                 self.tokenizer = nil
                 self.loadedVersion = nil
@@ -134,7 +136,17 @@ final class VimeMLReranker {
     /// prefix_t32 / prefix_t96. Non-empty = ANE mode;
     /// empty = legacy kvbatch-v4 score/prefix above.
     private var aneModels: [String: MLModel] = [:]
-    private var aneMode: Bool { !aneModels.isEmpty }
+    /// ANE package selected (files installed); models load
+    /// lazily per tier on first rerank, not at appear.
+    private var aneMode = false
+    /// Resident ANE tier: true = small (t8/p32), false =
+    /// large (t32/p96), nil = nothing loaded yet. Only
+    /// one tier (score+prefix = 2 MLModels) is ever
+    /// resident: four instances each specialized their
+    /// own weight copy and peaked at 78.5MB on device.
+    /// Upgrades small->large once and never downgrades,
+    /// so a long suffix cannot thrash reloads.
+    private var aneTierSmall: Bool?
     /// KV cache of the last prefilled context prefix. While
     /// composing one sentence the committed context does not
     /// change between reranks, so re-prefilling it every time
@@ -188,7 +200,7 @@ final class VimeMLReranker {
     }
 
     var debugState: String {
-        aneMode ? "loaded-ane"
+        aneMode ? (aneModels.isEmpty ? "ane-ready" : "loaded-ane")
             : (model != nil ? "loaded" : "unloaded")
     }
 
@@ -197,8 +209,31 @@ final class VimeMLReranker {
             self?.model = nil
             self?.prefixModel = nil
             self?.aneModels = [:]
+            self?.aneMode = false
+            self?.aneTierSmall = nil
             self?.cachedPrefill = nil
             self?.tokenizer = nil
+            malloc_zone_pressure_relief(nil, 0)
+        }
+    }
+
+    /// Compute-plan diagnosis on demand only (copy perf
+    /// log): loading plans for four functions right after
+    /// model load added its own peak on top of the load
+    /// peak. Diagnoses the resident tier only; result
+    /// lands in PerfLog.aneLine for the next copy.
+    func diagnoseOnDemand() {
+        queue.async { [weak self] in
+            guard let self, self.aneMode,
+                  let small = self.aneTierSmall else { return }
+            let names = small
+                ? ["score_b16_t8_p32", "prefix_t32"]
+                : ["score_b16_t32_p96", "prefix_t96"]
+            PerfLog.aneLine = "ane: diagnosing, copy again"
+            self.diagnoseComputePlan(
+                compiled: self.cacheDirectory
+                    .appendingPathComponent("model-ane.mlmodelc"),
+                names: names)
         }
     }
 
@@ -211,6 +246,10 @@ final class VimeMLReranker {
         else {
             return nil
         }
+        // ANE tier load is deferred to here: only the tier
+        // this rerank actually needs becomes resident.
+        // Tier choice needs suffix/prefix sizes, computed
+        // below; ensureANETier is called there.
         let perfT0 = CFAbsoluteTimeGetCurrent()
         PerfLog.rerankTotal += 1
         defer { PerfLog.record(&PerfLog.rerank, perfT0) }
@@ -262,6 +301,29 @@ final class VimeMLReranker {
         }
         guard !rows.isEmpty else { return nil }
 
+        let maxSuffix0 = rows.map(\.suffix.count).max() ?? 0
+        if aneMode {
+            let wantSmall = maxSuffix0 <= 8
+                && prefix.count - 1 <= 32
+            if !ensureANETier(small: wantSmall) {
+                // ANE load failed or memory too tight:
+                // fall back to legacy CPU package in the
+                // same call when it exists.
+                aneMode = false
+                aneModels = [:]
+                aneTierSmall = nil
+                do {
+                    try loadLegacy(
+                        dir: cacheDirectory,
+                        vocab: cacheDirectory
+                            .appendingPathComponent(
+                                "vimeml-vocab.txt"))
+                } catch {
+                    PerfLog.recordRerankError(error)
+                    return nil
+                }
+            }
+        }
         do {
             // Prefill the shared prefix without its last token;
             // the scoring call feeds [last prefix token] +
@@ -291,9 +353,8 @@ final class VimeMLReranker {
             // (extra rows repeat row 0, scores discarded),
             // width 8 when suffix+prefix fit the small
             // function, else 32; KV padded to P=32/96.
-            let maxSuffix = rows.map(\.suffix.count).max() ?? 0
-            let aneSmall = aneMode && maxSuffix <= 8
-                && prefillTokens.count <= 32
+            let maxSuffix = maxSuffix0
+            let aneSmall = aneMode && aneTierSmall == true
             let batch = aneMode ? 16 : rows.count
             let width = aneMode ? (aneSmall ? 8 : 32)
                 : maxSuffix
@@ -405,7 +466,7 @@ final class VimeMLReranker {
     private func prefillANE(
         tokens: [Int32]
     ) throws -> (key: MLMultiArray, value: MLMultiArray) {
-        let width = tokens.count <= 32 ? 32 : 96
+        let width = aneTierSmall == true ? 32 : 96
         guard let prefixModel = aneModels["prefix_t\(width)"]
         else { throw CocoaError(.featureUnsupported) }
         let inputIDs = try MLMultiArray(
@@ -500,12 +561,23 @@ final class VimeMLReranker {
         // deleted by the installer). Mem snapshots around
         // load go to PerfLog via availMem + ane line.
         if ModelInstaller.isANEInstalled {
+            // Select ANE package only; MLModels load lazily
+            // per tier in ensureANETier on first rerank, so
+            // keyboard appear pays no model peak at all.
             do {
-                try loadANE(dir: dir, vocab: vocab)
+                tokenizer = try VimeMLTokenizer(vocabURL: vocab)
+                aneMode = true
+                aneModels = [:]
+                aneTierSmall = nil
+                model = nil
+                prefixModel = nil
+                cachedPrefill = nil
+                loadedVersion = installedVersion
+                setState(.ready)
                 return true
             } catch {
                 PerfLog.recordRerankError(error)
-                aneModels = [:]
+                aneMode = false
                 tokenizer = nil
                 // fall through to legacy
             }
@@ -518,6 +590,8 @@ final class VimeMLReranker {
             model = nil
             prefixModel = nil
             aneModels = [:]
+            aneMode = false
+            aneTierSmall = nil
             cachedPrefill = nil
             tokenizer = nil
             loadFailedUntil = Date().addingTimeInterval(300)
@@ -526,36 +600,66 @@ final class VimeMLReranker {
         }
     }
 
-    @available(iOS 18, *)
-    private func loadANE(dir: URL, vocab: URL) throws {
-        let compiled = dir.appendingPathComponent(
-            "model-ane.mlmodelc")
-        PerfLog.availMemBeforeLoadMB =
-            Double(os_proc_available_memory()) / 1_048_576
-        let memBefore = PerfLog.footprintMB()
-        var loaded: [String: MLModel] = [:]
-        for name in ["score_b16_t8_p32", "score_b16_t32_p96",
-                     "prefix_t32", "prefix_t96"] {
-            let config = MLModelConfiguration()
-            config.computeUnits = .cpuAndNeuralEngine
-            config.functionName = name
-            loaded[name] = try MLModel(
-                contentsOf: compiled, configuration: config)
+    /// Load the needed ANE tier (score+prefix pair),
+    /// releasing the other tier first so the switch peak
+    /// never holds four specialized models. Sticky: once
+    /// large is resident, small requests reuse large
+    /// (shapes still fit, ANE share is higher there).
+    /// Returns false on load failure or when available
+    /// memory is too tight; caller falls back to legacy.
+    private func ensureANETier(small: Bool) -> Bool {
+        if let resident = aneTierSmall,
+           resident == small || !resident {
+            return !aneModels.isEmpty
         }
-        aneModels = loaded
-        model = nil
-        prefixModel = nil
+        guard #available(iOS 18, *) else { return false }
+        let availMB = Double(os_proc_available_memory())
+            / 1_048_576
+        PerfLog.availMemBeforeLoadMB = availMB
+        // One tier specialized in ~11MB on device; refuse
+        // to start a load that would cross the jetsam
+        // line. Legacy CPU package is the fallback.
+        guard availMB > 28 else {
+            PerfLog.aneLine = String(
+                format: "ane: skipped, avail %.0fMB", availMB)
+            return false
+        }
+        let compiled = cacheDirectory
+            .appendingPathComponent("model-ane.mlmodelc")
+        let memBefore = PerfLog.footprintMB()
+        // Release old tier before loading the new one.
+        aneModels = [:]
+        aneTierSmall = nil
         cachedPrefill = nil
-        tokenizer = try VimeMLTokenizer(vocabURL: vocab)
-        loadedVersion = installedVersion
-        setState(.ready)
-        PerfLog.aneLine = String(
-            format: "ane: loading mem %.1f->%.1fMB",
-            memBefore, PerfLog.footprintMB())
-        diagnoseComputePlan(
-            compiled: compiled,
-            names: ["score_b16_t8_p32", "score_b16_t32_p96",
-                    "prefix_t32", "prefix_t96"])
+        malloc_zone_pressure_relief(nil, 0)
+        let names = small
+            ? ["score_b16_t8_p32", "prefix_t32"]
+            : ["score_b16_t32_p96", "prefix_t96"]
+        do {
+            var loaded: [String: MLModel] = [:]
+            for name in names {
+                let config = MLModelConfiguration()
+                config.computeUnits = .cpuAndNeuralEngine
+                config.functionName = name
+                loaded[name] = try MLModel(
+                    contentsOf: compiled,
+                    configuration: config)
+            }
+            aneModels = loaded
+            aneTierSmall = small
+            malloc_zone_pressure_relief(nil, 0)
+            PerfLog.aneLine = String(
+                format: "ane: %@ tier loading mem %.1f->%.1fMB",
+                small ? "small" : "large",
+                memBefore, PerfLog.footprintMB())
+            return true
+        } catch {
+            PerfLog.recordRerankError(error)
+            aneModels = [:]
+            aneTierSmall = nil
+            malloc_zone_pressure_relief(nil, 0)
+            return false
+        }
     }
 
     @available(iOS 18, *)
@@ -575,11 +679,12 @@ final class VimeMLReranker {
         prefixModel = try MLModel(contentsOf: compiled,
                                   configuration: prefixConfig)
         aneModels = [:]
+        aneMode = false
+        aneTierSmall = nil
         tokenizer = try VimeMLTokenizer(vocabURL: vocab)
         loadedVersion = installedVersion
         setState(.ready)
-        diagnoseComputePlan(compiled: compiled,
-                            names: ["score", "prefix"])
+        malloc_zone_pressure_relief(nil, 0)
     }
 
     /// Diagnosis only: ask Core ML where score/prefix

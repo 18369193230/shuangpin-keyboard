@@ -3110,6 +3110,7 @@ private var rerankWork: DispatchWorkItem?
         let panelView = SettingsPanelView(intensity: hapticIntensity, hasFullAccess: hasFullAccess)
         panelView.onCopyPerfLog = { [weak self] in
             self?.publishSubsystemStats()
+            VimeMLReranker.shared.diagnoseOnDemand()
         }
         panelView.onIntensityChanged = { [weak self] value in
             guard let self else { return }
