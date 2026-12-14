@@ -355,7 +355,7 @@ enum PerfLog {
         let loadHistory = UserDefaults.standard
             .stringArray(forKey: "vimeml_load_ms_history")
             ?? []
-        return [appGroupLine, memLine,
+        var lines: [String] = [appGroupLine, memLine,
                 String(format: "clipboard: items=%d textKB=%.0f "
                     + "fileKB=%.0f loaded=%d",
                     clipboardCount,
@@ -409,6 +409,7 @@ enum PerfLog {
                 line("compute<=16", compute[1]),
                 line("compute<=24", compute[2]),
                 line("compute>24", compute[3])]
+        return lines
             .joined(separator: "\n")
             + "\n" + stages.keys.sorted().map { line($0, stages[$0] ?? []) }
                 .joined(separator: "\n")
