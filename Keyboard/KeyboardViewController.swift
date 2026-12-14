@@ -3770,12 +3770,26 @@ private var rerankWork: DispatchWorkItem?
             let scoredSlots = head.indices.filter {
                 scores[$0] != nil
             }
+            // Lane isolation (scheme A): correction guesses
+            // (fuzzy / corrected beam) reorder only among
+            // correction slots, never across exact or clean
+            // beam slots. The correction penalty is additive
+            // in the blend below, so strong left context
+            // refunded it in full (2600 = 13 log units at
+            // weight 200) and guessed typos displaced the
+            // exact word actually typed (tsle: 他了 over
+            // 通了). Exact same-sound ambiguity still gets
+            // the full left-context benefit.
             for consumed in Set(scoredSlots.map {
                 head[$0].consumed
             }) {
+              for correction in [false, true] {
                 let slots = scoredSlots.filter {
                     head[$0].consumed == consumed
+                        && head[$0].source.isCorrection
+                            == correction
                 }
+                guard slots.count > 1 else { continue }
                 // Blend, do not replace: the engine score
                 // carries frequency, learning and the typo
                 // correction penalty. Pure model order put
@@ -3788,8 +3802,11 @@ private var rerankWork: DispatchWorkItem?
                 // overturn frequency order wholesale -- 试试感觉
                 // (试试 5628) lost to 时时感觉 (时时 5096) with
                 // no context at all. 200 still lets context
-                // reorder near-ties and cannot overturn the
-                // correction penalty.
+                // reorder near-ties. It CAN overturn the
+                // correction penalty under strong context,
+                // which is why correction candidates are
+                // lane-isolated above instead of relying on
+                // the penalty surviving the blend.
                 let ranked = slots.sorted {
                     (scores[$0] ?? 0) * 200
                         + Double(head[$0].score)
@@ -3799,6 +3816,7 @@ private var rerankWork: DispatchWorkItem?
                 for (slot, source) in zip(slots, ranked) {
                     order[slot] = head[source].text
                 }
+              }
             }
             // Pin learned words into the top 3, keeping their
             // relative reranked order.

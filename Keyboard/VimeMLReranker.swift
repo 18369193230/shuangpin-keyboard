@@ -181,8 +181,24 @@ final class VimeMLReranker {
                completion: @escaping ([Double?]?) -> Void) {
         queue.async { [weak self] in
             guard let self else { return }
-            let scores = self.scoreLocked(context: context,
+            // Inference builds many autoreleased ObjC
+            // objects (feature providers, NSNumbers,
+            // prediction outputs, KV arrays). Drain them
+            // per rerank instead of whenever the worker
+            // thread's pool happens to cycle, and hand
+            // arena pages back periodically: transient
+            // per-rerank allocations (prefill KV alone is
+            // ~1.3MB at the large tier) otherwise leave
+            // footprint ratcheting up with typing.
+            var scores: [Double?]?
+            autoreleasepool {
+                scores = self.scoreLocked(context: context,
                                           candidates: candidates)
+            }
+            PerfLog.recordRerankFootprint()
+            if PerfLog.rerankTotal % 16 == 0 {
+                malloc_zone_pressure_relief(nil, 0)
+            }
             DispatchQueue.main.async { completion(scores) }
         }
     }
@@ -222,10 +238,20 @@ final class VimeMLReranker {
     /// model load added its own peak on top of the load
     /// peak. Diagnoses the resident tier only; result
     /// lands in PerfLog.aneLine for the next copy.
+    /// Tier already diagnosed this process. Every log
+    /// copy used to reload both compute plans; plan
+    /// loading allocates program structures in-process
+    /// and repeated copies are a growth suspect, so
+    /// diagnose each tier at most once.
+    private var diagnosedTierSmall: Bool?
     func diagnoseOnDemand() {
         queue.async { [weak self] in
             guard let self, self.aneMode,
-                  let small = self.aneTierSmall else { return }
+                  let small = self.aneTierSmall,
+                  self.diagnosedTierSmall != small
+            else { return }
+            self.diagnosedTierSmall = small
+            PerfLog.diagnoseCount += 1
             let names = small
                 ? ["score_b16_t8_p32", "prefix_t32"]
                 : ["score_b16_t32_p96", "prefix_t96"]
@@ -338,12 +364,20 @@ final class VimeMLReranker {
                    hit.tokens == prefillTokens {
                     cache = (hit.key, hit.value)
                 } else if aneMode {
+                    // Drop the stale KV before allocating
+                    // the new one: holding both through the
+                    // prefill doubled the transient peak
+                    // (~2.6MB at the large tier) on every
+                    // context change, and the arena keeps
+                    // the peak.
+                    cachedPrefill = nil
                     cache = try prefillANE(tokens: prefillTokens)
                     if let cache {
                         cachedPrefill = (prefillTokens, cache.key,
                                          cache.value)
                     }
                 } else if let prefixModel {
+                    cachedPrefill = nil
                     cache = try prefill(model: prefixModel,
                                         tokens: prefillTokens)
                     if let cache {
@@ -655,6 +689,11 @@ final class VimeMLReranker {
             aneModels = loaded
             aneTierSmall = small
             malloc_zone_pressure_relief(nil, 0)
+            PerfLog.tierSwitches += 1
+            PerfLog.tierSwitchLine = String(
+                format: "lastSwitch=%@ %.1f->%.1fMB@rerank%d",
+                small ? "small" : "large", memBefore,
+                PerfLog.footprintMB(), PerfLog.rerankTotal)
             PerfLog.aneLine = String(
                 format: "ane: %@ tier loading mem %.1f->%.1fMB",
                 small ? "small" : "large",

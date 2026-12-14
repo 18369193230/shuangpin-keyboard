@@ -59,6 +59,31 @@ enum PerfLog {
     static var rerankLastError = ""
     static var availMemBeforeLoadMB = -1.0
     static var rerankTotal = 0
+    // Footprint tracking across reranks (1.1.6 grew
+    // 28.8 -> 43.3MB with typing while every cache
+    // stayed in the hundreds of KB): first/last/peak
+    // footprint sampled after each rerank, tier switch
+    // count + footprint around the last switch, and
+    // compute-plan diagnosis count, so the next log
+    // attributes growth to per-rerank creep, a tier
+    // switch, or repeated diagnosis instead of guessing.
+    static var memFirstMB = -1.0
+    static var memLastMB = -1.0
+    static var memPeakMB = -1.0
+    static var memPeakAtRerank = 0
+    static var tierSwitches = 0
+    static var tierSwitchLine = ""
+    static var diagnoseCount = 0
+    static func recordRerankFootprint() {
+        let mb = footprintMB()
+        guard mb > 0 else { return }
+        if memFirstMB < 0 { memFirstMB = mb }
+        memLastMB = mb
+        if mb > memPeakMB {
+            memPeakMB = mb
+            memPeakAtRerank = rerankTotal
+        }
+    }
     static let processStart = Date()
     static func recordRerankError(_ error: Error) {
         rerankErrorCount += 1
@@ -175,6 +200,13 @@ enum PerfLog {
                 cacheLine.isEmpty ? "caches: n/a" : cacheLine,
                 subsystemLine.isEmpty
                     ? "subsys: n/a" : subsystemLine,
+                String(format: "memtrack: rerank n=%d "
+                    + "first=%.1f last=%.1f peak=%.1f@%d "
+                    + "tierSwitches=%d diag=%d %@",
+                    rerankTotal, memFirstMB, memLastMB,
+                    memPeakMB, memPeakAtRerank,
+                    tierSwitches, diagnoseCount,
+                    tierSwitchLine),
                 "panels: " + (panelSnapshots.isEmpty
                     ? "none"
                     : panelSnapshots.joined(separator: " | "))

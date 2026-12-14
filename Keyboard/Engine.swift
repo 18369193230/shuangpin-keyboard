@@ -14,10 +14,29 @@ extension Notification.Name {
 }
 
 struct Candidate {
+    /// Which lane produced this candidate. The model rerank
+    /// must know: a correction guess (fuzzy whole word or
+    /// corrected beam sentence) may only reorder against
+    /// other correction guesses, never cross exact / clean
+    /// beam candidates. Without the lane, strong left
+    /// context let the model refund the whole correction
+    /// penalty (2600 = 13 log units at weight 200) and
+    /// guessed typos displaced what was actually typed
+    /// (tsle: 他了/她了/贴了/塌了 over exact 通了).
+    enum Source {
+        case exact
+        case beamClean
+        case fuzzy
+        case corrected
+        var isCorrection: Bool {
+            self == .fuzzy || self == .corrected
+        }
+    }
     let text: String
     /// How many code letters selecting this candidate consumes.
     let consumed: Int
     let score: Int
+    var source: Source = .exact
 }
 
 /// One cloud dictionary in the catalog hosted at jtcdm.xyz/shuangpin/.
@@ -2176,6 +2195,7 @@ final class Engine {
             + "\(bigrams.values.reduce(0) { $0 + $1.count })"
             + " learn \(userCounts.count)+\(codeCounts.count)"
             + "+\(userPhrases.count)"
+            + " lastBeam \(lastBeam?.dp.reduce(0) { $0 + $1.count } ?? 0)"
     }
 
     private var stmtCache: [String: OpaquePointer] = [:]
@@ -2568,11 +2588,13 @@ final class Engine {
         migrateLegacyCountsIfNeeded()
         var result: [Candidate] = []
         var seen = Set<String>()
-        func add(_ text: String, _ consumed: Int, _ score: Int) {
+        func add(_ text: String, _ consumed: Int, _ score: Int,
+                 source: Candidate.Source = .exact) {
             let key = "\(text)|\(consumed)"
             guard !seen.contains(key) else { return }
             seen.insert(key)
-            result.append(Candidate(text: text, consumed: consumed, score: score))
+            result.append(Candidate(text: text, consumed: consumed,
+                                    score: score, source: source))
         }
         // Exact lane: stored score is source priority. Legacy
         // word boost stays here only, so old learning is kept
@@ -2677,7 +2699,8 @@ final class Engine {
                 var placed = Set<String>()
                 if let bestClean = sentences.first {
                     placed.insert(bestClean.0)
-                    add(bestClean.0, buffer.count, bestClean.1)
+                    add(bestClean.0, buffer.count, bestClean.1,
+                        source: .beamClean)
                 }
                 // Merge gate (see correctionMergeGap): when the
                 // clean beam is clearly stronger, corrected
@@ -2691,17 +2714,23 @@ final class Engine {
                        > Self.correctionMergeGap {
                     mergeCorrected = []
                 }
-                let merged = (sentences + mergeCorrected)
-                    .sorted { $0.1 > $1.1 }
+                let merged = (sentences.map {
+                        ($0.0, $0.1, Candidate.Source.beamClean)
+                    } + mergeCorrected.map {
+                        ($0.0, $0.1, Candidate.Source.corrected)
+                    }).sorted { $0.1 > $1.1 }
                 for sentence in merged where placed.count < 5 {
                     if placed.insert(sentence.0).inserted {
-                        add(sentence.0, buffer.count, sentence.1)
+                        add(sentence.0, buffer.count, sentence.1,
+                            source: sentence.2)
                     }
                 }
                 for row in exactRows.dropFirst(5) {
                     add(row.0, buffer.count, row.1)
                 }
-                for row in fuzzyRows { add(row.0, buffer.count, row.1) }
+                for row in fuzzyRows {
+                    add(row.0, buffer.count, row.1, source: .fuzzy)
+                }
             } else {
                 // Two syllables: exact whole words first, then the
                 // exact sentence, then typo corrections. Merging
@@ -2712,9 +2741,12 @@ final class Engine {
                 // typo must never outrank what was actually typed.
                 for row in exactRows { add(row.0, buffer.count, row.1) }
                 if let sentence = sentences.first {
-                    add(sentence.0, buffer.count, sentence.1)
+                    add(sentence.0, buffer.count, sentence.1,
+                        source: .beamClean)
                 }
-                for row in fuzzyRows { add(row.0, buffer.count, row.1) }
+                for row in fuzzyRows {
+                    add(row.0, buffer.count, row.1, source: .fuzzy)
+                }
             }
             // Partial words: choose the first word, keep the rest composing.
             stageT0 = CFAbsoluteTimeGetCurrent()
@@ -2763,7 +2795,8 @@ final class Engine {
             // character mid-typing. Guesses stay visible,
             // after what was actually typed.
             for candidate in candidatesLocked(for: evenPart) {
-                add(candidate.text, candidate.consumed, candidate.score)
+                add(candidate.text, candidate.consumed,
+                    candidate.score, source: candidate.source)
             }
             if evenPart.count >= 2, let sentence = bestSentence(evenPart),
                let initial = buffer.last {
@@ -2772,12 +2805,12 @@ final class Engine {
                                           singleCharacterOnly: true)) {
                     guard row.0.count == 1, added < 8 else { continue }
                     add(sentence.0 + row.0, buffer.count + 1,
-                        sentence.1 + row.1)
+                        sentence.1 + row.1, source: .beamClean)
                     added += 1
                 }
             }
             for row in fuzzy(buffer) {
-                add(row.0, buffer.count, row.1)
+                add(row.0, buffer.count, row.1, source: .fuzzy)
             }
         }
         // No long-word prefix completions: typing tc'ma must not
@@ -2848,7 +2881,7 @@ final class Engine {
             if gapOK {
                 let row = Candidate(
                     text: bestCorrected.0, consumed: buffer.count,
-                    score: bestCorrected.1)
+                    score: bestCorrected.1, source: .corrected)
                 if result.count < 5 {
                     result.append(row)
                 } else if let slot = (1..<5).last(where: {
