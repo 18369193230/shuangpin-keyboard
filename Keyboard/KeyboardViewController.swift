@@ -1481,7 +1481,8 @@ private var rerankWork: DispatchWorkItem?
         var baseCandidates = expandFilterConsumed == 0
             ? candidates
             : Engine.shared.candidates(
-                for: String(buffer.prefix(expandFilterConsumed)))
+                for: String(buffer.prefix(expandFilterConsumed)),
+                previousWord: lastCommittedWord)
         // 全部: the shared candidate list keeps only 8 partial words
         // per prefix length (strip-sized), which cut the first
         // syllable's single characters short. Append the rest here,
@@ -3881,6 +3882,11 @@ private var rerankWork: DispatchWorkItem?
         let generation = candidateGeneration
         candidateStateLock.unlock()
         let snapshot = buffer
+        // Captured here, on the main thread, with the buffer:
+        // the search below runs on candidateQueue and must
+        // not read controller state from there. Context
+        // learning keys on this word (Engine.candidates).
+        let previousWord = lastCommittedWord
         candidateRefreshScheduled = true
         // Preview follows the buffer immediately. Candidates
         // catch up when this generation's search finishes.
@@ -3898,7 +3904,8 @@ private var rerankWork: DispatchWorkItem?
             // flush guard would then skip recomputing.
             let dictGeneration = Engine.shared.dictionaryGeneration
             let perfT0 = CFAbsoluteTimeGetCurrent()
-            let result = Engine.shared.candidates(for: snapshot)
+            let result = Engine.shared.candidates(
+                for: snapshot, previousWord: previousWord)
             PerfLog.recordCompute(perfT0, bufferCount: snapshot.count)
             DispatchQueue.main.async {
                 self.candidateStateLock.lock()
@@ -3951,7 +3958,8 @@ private var rerankWork: DispatchWorkItem?
             refreshTopBar()
             return
         }
-        candidates = Engine.shared.candidates(for: buffer)
+        candidates = Engine.shared.candidates(
+            for: buffer, previousWord: lastCommittedWord)
         applyRerankCarry()
         candidatesBuffer = buffer
         candidatesDictGeneration = Engine.shared.dictionaryGeneration
@@ -4177,11 +4185,37 @@ private var rerankWork: DispatchWorkItem?
               thermal != .serious, thermal != .critical,
               snapshot.count >= 4, candidatesBuffer == snapshot,
               candidates.count > 1 else { return }
-        let head = Array(candidates.prefix(10))
+        // 16, not 10: the ANE score function has a fixed
+        // batch of 16 rows (extra rows repeat row 0 and are
+        // discarded), so scoring 16 candidates costs the
+        // same inference as scoring 10. Tier choice in
+        // VimeMLReranker.scoreLocked depends on the longest
+        // suffix and the prefix length, never on the
+        // candidate count, so 16 rows cannot by themselves
+        // force the large tier; a tail candidate longer
+        // than every top-10 candidate could still raise
+        // the longest suffix, and then the existing
+        // avail<=56MB stay-small gate applies unchanged.
+        // (The legacy CPU package batches by row count, so
+        // it does pay for the extra rows; ANE is the
+        // normal path.) Promotion from ranks 11-16 into
+        // the top 10 is gated below.
+        let head = Array(candidates.prefix(16))
         // Prefer the cached context; only read the host once
-        // when nothing is cached yet.
-        let context = contextHint ?? cachedContextBefore
-            ?? committedContextBefore()
+        // when nothing is cached yet. Only the last sentence
+        // conditions the rerank: earlier sentences are topic
+        // the user has moved on from, and at 64 characters
+        // they crowd out the current sentence's own words.
+        // The 64-character cap itself is unchanged (the cut
+        // only shrinks), and the signature below is built
+        // from the cut context, so edits to an earlier
+        // sentence neither re-trigger nor wrongly suppress
+        // a rerank. Carry-forward does not read context at
+        // all (buffer prefix + age only), so it is
+        // unaffected by the cut.
+        let context = Self.lastSentenceContext(
+            contextHint ?? cachedContextBefore
+                ?? committedContextBefore())
         // Same buffer + context + head already scored: cloud/
         // LLM merges re-trigger rerank with an unchanged list.
         let signature = snapshot + "\u{1}" + context + "\u{1}"
@@ -4263,31 +4297,95 @@ private var rerankWork: DispatchWorkItem?
                 // which is why correction candidates are
                 // lane-isolated above instead of relying on
                 // the penalty surviving the blend.
+                // The weight is per lane (see rerankWeight):
+                // the group key is (consumed, isCorrection),
+                // not the source itself, so exact words and
+                // clean beam sentences of the same consumed
+                // length DO compete in one group and the
+                // exact weight acts on that comparison (and
+                // on exact-only partial groups). All three
+                // weights are 200 today, so this split is
+                // behaviour-neutral until fitted on a replay
+                // set.
                 // Model override for beam sentences: past a
                 // 2-nat deficit to the best beam sentence of the
-                // group, each further nat costs another 200, so a
-                // clear model verdict outweighs a context-free
-                // learned codeBoost (uejiyivs: 涉及一种 boost 2400
-                // vs 设计一种 1600 won by 83 while the model
-                // preferred 设计一种 by 3.6 nats). Key-based, so the
-                // sort order stays a strict weak ordering. Exact
-                // words, learned phrases and correction lanes are
-                // not touched; pins below still apply.
+                // group, each further nat costs another beam
+                // weight, so a clear model verdict outweighs a
+                // context-free learned codeBoost (uejiyivs:
+                // 涉及一种 boost 2400 vs 设计一种 1600 won by 83
+                // while the model preferred 设计一种 by 3.6
+                // nats). Key-based, so the sort order stays a
+                // strict weak ordering. Exact words, learned
+                // phrases and correction lanes are not
+                // touched; pins below still apply.
                 let beamBest = slots.filter {
                     head[$0].source == .beamClean
                 }.compactMap { scores[$0] }.max()
                 func blend(_ slot: Int) -> Double {
                     let model = scores[slot] ?? 0
-                    var key = model * 200 + Double(head[slot].score)
+                    var key = model
+                        * Self.rerankWeight(for: head[slot].source)
+                        + Double(head[slot].score)
                     if head[slot].source == .beamClean,
                        let beamBest {
-                        key -= 200 * max(0, beamBest - model
-                            - Self.rerankOverrideMargin)
+                        key -= Self.rerankBeamWeight
+                            * max(0, beamBest - model
+                                - Self.rerankOverrideMargin)
                     }
                     return key
                 }
-                let ranked = slots.sorted { blend($0) > blend($1) }
-                for (slot, source) in zip(slots, ranked) {
+                // Promotion gate: ranks 11-16 now score too,
+                // but a tail candidate may only enter the
+                // top 10 by beating the weakest top-10
+                // incumbent of its group by more than
+                // rerankPromotionMargin blend points;
+                // otherwise it stays behind the top 10
+                // (tail slots still reorder among
+                // themselves). Without the gate, widening
+                // the head would let the model churn the
+                // visible top 10 with candidates the engine
+                // ranked 11th or lower on near-ties. Swaps
+                // are one-for-one against the current
+                // weakest incumbent, strongest tail first;
+                // the first failure ends it (later tail
+                // candidates are weaker and the weakest
+                // incumbent only gets stronger). Unscored
+                // slots are not in the group and can neither
+                // promote nor be displaced. The learned pin
+                // below may still pull a tail candidate into
+                // the top 3: strong personal learning
+                // outranks the gate, as it outranked the
+                // blend before.
+                var topMembers = slots.filter { $0 < 10 }
+                var tailMembers = slots.filter { $0 >= 10 }
+                if !topMembers.isEmpty, !tailMembers.isEmpty {
+                    let rankedTail = tailMembers.sorted {
+                        blend($0) > blend($1)
+                    }
+                    for candidate in rankedTail {
+                        guard let weakest = topMembers.min(by: {
+                            blend($0) < blend($1)
+                        }), blend(candidate) > blend(weakest)
+                            + Self.rerankPromotionMargin
+                        else { break }
+                        topMembers.removeAll { $0 == weakest }
+                        topMembers.append(candidate)
+                        tailMembers.removeAll { $0 == candidate }
+                        tailMembers.append(weakest)
+                    }
+                }
+                let rankedTop = topMembers.sorted {
+                    blend($0) > blend($1)
+                }
+                for (slot, source) in zip(
+                    slots.filter { $0 < 10 }, rankedTop) {
+                    order[slot] = head[source].text
+                }
+                let rankedTail = tailMembers.sorted {
+                    blend($0) > blend($1)
+                }
+                for (slot, source) in zip(
+                    slots.filter { $0 >= 10 }, rankedTail) {
                     order[slot] = head[source].text
                 }
               }
@@ -4328,6 +4426,74 @@ private var rerankWork: DispatchWorkItem?
     /// beam sentence of its rerank group before the extra model
     /// weight applies (see runRerank).
     private static let rerankOverrideMargin = 2.0
+
+    /// Blend points a rank 11-16 candidate must beat the
+    /// weakest top-10 incumbent of its rerank group by to be
+    /// promoted into the top 10 (see runRerank). 300 is 1.5
+    /// log units at the current weight of 200: a clear model
+    /// preference, not a near-tie. Revisit if the lane
+    /// weights below are fitted away from 200, since the
+    /// margin is in blend points, not nats.
+    private static let rerankPromotionMargin = 300.0
+
+    /// Model weight per lane in the rerank blend
+    /// (blend = engine score + weight * logp). Split so a
+    /// replay set can fit exact words separately from beam
+    /// sentences and correction guesses: exact scores are
+    /// raw frequencies, beam scores are compressed by the
+    /// boundary cost, so one weight need not suit both.
+    /// All three are 200 -- the long-standing single weight
+    /// -- until that fitting exists; do not tune them by
+    /// feel. Note the cross-lane effect when they diverge:
+    /// logp is negative, so a larger exact weight also
+    /// pushes exact candidates down against beam sentences
+    /// at equal logp, not only spreads exact candidates
+    /// among themselves. The fitting has to account for
+    /// that, which is exactly why the values stay equal
+    /// until measured.
+    private static let rerankExactWeight = 200.0
+    private static let rerankBeamWeight = 200.0
+    private static let rerankCorrectionWeight = 200.0
+
+    private static func rerankWeight(
+        for source: Candidate.Source
+    ) -> Double {
+        switch source {
+        case .exact: return rerankExactWeight
+        case .beamClean: return rerankBeamWeight
+        case .fuzzy, .corrected: return rerankCorrectionWeight
+        }
+    }
+
+    /// The last sentence of `text`, for rerank conditioning:
+    /// everything after the final sentence boundary
+    /// (。！？；… ! ? ; or a newline; no ASCII period, which
+    /// is as often a decimal or abbreviation as a sentence
+    /// end in mixed typing). A context ending at a boundary
+    /// keeps the boundary (plus any closing quotes after
+    /// it), so the model still sees a sentence is starting
+    /// instead of conditioning on nothing or on a lone
+    /// quote. The 64-character cap is the same keepContext
+    /// cap as before; the cut only shrinks. Commas and 、
+    /// are clause breaks, not sentence boundaries, and stay.
+    private static func lastSentenceContext(
+        _ text: String
+    ) -> String {
+        let boundaries: Set<Character> = ["。", "！", "？",
+                                          "；", "…", "\n",
+                                          "!", "?", ";"]
+        guard let at = text.lastIndex(where: {
+            boundaries.contains($0)
+        }) else { return keepContext(text) }
+        let tail = text[text.index(after: at)...]
+        let closers: Set<Character> = ["”", "’", "\"", "'",
+                                       "）", ")", "】", "]",
+                                       "」", "』", " "]
+        if tail.allSatisfy({ closers.contains($0) }) {
+            return keepContext(String(text[at...]))
+        }
+        return keepContext(String(tail))
+    }
 
     /// Diagnostics text for PerfLog (no behaviour): one header
     /// line plus one line per head candidate with its rank before
@@ -4372,11 +4538,13 @@ private var rerankWork: DispatchWorkItem?
                             && head[$0].consumed == candidate.consumed
                             && $0 < scores.count
                     }.compactMap { scores[$0] }.max() ?? logp
-                    penalty = 200 * max(0, best - logp
+                    penalty = rerankBeamWeight * max(0, best - logp
                         - rerankOverrideMargin)
                 }
                 line += String(format: " m=%.2f bl=%.0f", logp,
-                               logp * 200 + Double(candidate.score)
+                               logp * rerankWeight(
+                                   for: candidate.source)
+                                   + Double(candidate.score)
                                    - penalty)
                 if penalty > 0 {
                     line += String(format: " ov=-%.0f", penalty)

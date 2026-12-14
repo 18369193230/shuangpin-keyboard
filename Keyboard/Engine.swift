@@ -399,7 +399,7 @@ final class Engine {
     private enum LearningTable: Hashable {
         case userCounts, codeCounts, codeCountTimes
         case lastLearned, userPhrases, userPhraseTimes
-        case bigrams
+        case bigrams, contextCounts, contextCountTimes
     }
     private var dirtyTables: Set<LearningTable> = []
     private var userCounts: [String: Int] = [:] {
@@ -458,6 +458,32 @@ final class Engine {
     private var bigrams: [String: [String: Int]] = [:] {
         didSet { dirtyTables.insert(.bigrams) }
     }
+    /// Picks keyed by context as well as code:
+    /// context -> code -> word -> count, where the context
+    /// is the last two characters of the word committed
+    /// before the pick (see contextKey). codeCounts alone
+    /// cannot tell 学校 after 去 from 学校 after 在, and
+    /// bigrams know the pair but not the code the user
+    /// typed, so neither can re-rank the exact lane for a
+    /// repeated phrase. Two characters, not the whole
+    /// previous word: a picked beam sentence is a whole
+    /// clause that never repeats verbatim as a previous
+    /// word, while its last two characters still identify
+    /// the spot. Bounded like the other tables (5000 leaf
+    /// entries, pruned to 4000 by recency in
+    /// learnContextUnlocked), so resident size stays in
+    /// the same class as codeCounts' 4000-pair cap.
+    private var contextCounts:
+        [String: [String: [String: Int]]] = [:] {
+        didSet { dirtyTables.insert(.contextCounts) }
+    }
+    /// Last pick time per context-counted word, in its own
+    /// file like codeCountTimes, so the boost decays on
+    /// the same 7/30-day brackets as codeBoost.
+    private var contextCountTimes:
+        [String: [String: [String: Double]]] = [:] {
+        didSet { dirtyTables.insert(.contextCountTimes) }
+    }
     private let userCountsURL: URL
     private let bigramCountsURL: URL
     private let lastLearnedURL: URL
@@ -465,6 +491,8 @@ final class Engine {
     private let codeCountTimesURL: URL
     private let userPhrasesURL: URL
     private let userPhraseTimesURL: URL
+    private let contextCountsURL: URL
+    private let contextCountTimesURL: URL
     private let dictsURL: URL
 
     static let catalogURL = URL(string: "https://jtcdm.xyz/shuangpin/manifest.json")!
@@ -609,6 +637,10 @@ final class Engine {
         userPhrasesURL = learning.appendingPathComponent("user_phrases.json")
         userPhraseTimesURL = learning.appendingPathComponent(
             "user_phrase_times.json")
+        contextCountsURL = learning.appendingPathComponent(
+            "user_context_counts.json")
+        contextCountTimesURL = learning.appendingPathComponent(
+            "user_context_count_times.json")
         dictsURL = SharedContainer.dictsDirectory()
         loadedDictionaryState = Self.dictionaryStateSnapshot()
         if let data = try? Data(contentsOf: userCountsURL),
@@ -634,6 +666,22 @@ final class Engine {
            let decoded = try? JSONDecoder()
                .decode([String: [String: Double]].self, from: data) {
             userPhraseTimes = decoded
+        }
+        // Context learning: installs from before this table
+        // simply have no files, which decode as empty; the
+        // first context pick creates them via persist.
+        if let data = try? Data(contentsOf: contextCountsURL),
+           let decoded = try? JSONDecoder().decode(
+               [String: [String: [String: Int]]].self,
+               from: data) {
+            contextCounts = decoded
+        }
+        if let data = try? Data(
+            contentsOf: contextCountTimesURL),
+           let decoded = try? JSONDecoder().decode(
+               [String: [String: [String: Double]]].self,
+               from: data) {
+            contextCountTimes = decoded
         }
         // Cached in memory: userBoost runs per candidate row per
         // keystroke, reading UserDefaults there was a typing lag
@@ -2224,6 +2272,7 @@ final class Engine {
             + "\(bigrams.values.reduce(0) { $0 + $1.count })"
             + " learn \(userCounts.count)+\(codeCounts.count)"
             + "+\(userPhrases.count)"
+            + " ctx \(contextCounts.values.reduce(0) { $0 + $1.values.reduce(0) { $0 + $1.count } })"
             + " lastBeam \(lastBeam?.dp.reduce(0) { $0 + $1.count } ?? 0)"
     }
 
@@ -2468,15 +2517,41 @@ final class Engine {
     private var trackCodes = Set<Int>()
     private var trackExpiry = TimeInterval.infinity
 
-    func candidates(for buffer: String) -> [Candidate] {
+    /// Candidates for `buffer`. `previousWord` is the word
+    /// committed just before this composition (empty at a
+    /// fresh start): context learning re-ranks by what the
+    /// user picked after that word under this code. With
+    /// no previous word the result -- and the cache key --
+    /// are exactly what they were before context learning.
+    func candidates(for buffer: String,
+                    previousWord: String = "") -> [Candidate] {
         accessLock.lock()
         defer { accessLock.unlock() }
-        return candidatesLocked(for: buffer)
+        return candidatesLocked(for: buffer,
+                                previousWord: previousWord)
     }
 
-    private func candidatesLocked(for buffer: String) -> [Candidate] {
+    /// The context-learning key for a previous word: its
+    /// last two characters (the whole word when shorter).
+    /// One derivation for learning and lookup, so the two
+    /// can never disagree about the key.
+    private static func contextKey(
+        for previousWord: String
+    ) -> String {
+        String(previousWord.suffix(2))
+    }
+
+    private func candidatesLocked(
+        for buffer: String, previousWord: String = ""
+    ) -> [Candidate] {
         let now = Date().timeIntervalSince1970
-        if let cached = candidateCache[buffer] {
+        let context = Self.contextKey(for: previousWord)
+        // The result depends on the context now, so the
+        // cache key carries it; the no-context key stays
+        // the bare buffer.
+        let cacheKey = context.isEmpty
+            ? buffer : buffer + "\u{1}" + context
+        if let cached = candidateCache[cacheKey] {
             // Still valid unless a consulted word's age bracket
             // (7d / 30d recency factor) has rolled over since.
             if now < cached.expiry {
@@ -2488,7 +2563,7 @@ final class Engine {
                 }
                 return cached.result
             }
-            candidateCache[buffer] = nil
+            candidateCache[cacheKey] = nil
         }
         boostNow = now
         let outerWords = trackWords
@@ -2500,12 +2575,13 @@ final class Engine {
         trackCodes = []
         trackExpiry = .infinity
         trackDepth += 1
-        let result = computeCandidates(for: buffer)
+        let result = computeCandidates(for: buffer,
+                                       context: context)
         trackDepth -= 1
         let entry = CachedCandidates(
             result: result, words: trackWords, prevs: trackPrevs,
             codes: trackCodes, expiry: trackExpiry)
-        candidateCache[buffer] = entry
+        candidateCache[cacheKey] = entry
         if trackDepth > 0 {
             trackWords = outerWords.union(entry.words)
             trackPrevs = outerPrevs.union(entry.prevs)
@@ -2635,9 +2711,18 @@ final class Engine {
         schedulePersist()
     }
 
-    private func computeCandidates(for buffer: String) -> [Candidate] {
+    private func computeCandidates(
+        for buffer: String, context: String = ""
+    ) -> [Candidate] {
         guard !buffer.isEmpty else { return [] }
         migrateLegacyCountsIfNeeded()
+        // Context learning consulted this context: record it
+        // so a pick in the same context drops this cached
+        // list (learnContextUnlocked), the same targeted
+        // invalidation learnBigram uses for its prev word.
+        if !context.isEmpty {
+            trackPrevs.insert(context.hashValue)
+        }
         var result: [Candidate] = []
         var seen = Set<String>()
         func add(_ text: String, _ consumed: Int, _ score: Int,
@@ -2651,6 +2736,12 @@ final class Engine {
         // Exact lane: stored score is source priority. Legacy
         // word boost stays here only, so old learning is kept
         // but cannot cross a reading into beam or prefix.
+        // Context boost joins here and on clean beam
+        // sentences (beamSentences): the two lanes that
+        // cover the whole buffer under the code as typed.
+        // Partial segments, fuzzy and corrected guesses get
+        // none -- the pick was learned under the full code
+        // in this context, not under a fragment or a typo.
         func boostedExact(_ rows: [(String, Int)]) -> [(String, Int)] {
             // Frequency lane, not stored score: addon rows carry
             // inflated stored scores (adult 飕飕 8270 vs base
@@ -2661,7 +2752,8 @@ final class Engine {
             // front when typed in full.
             rows.map {
                 ($0.0, frequencyScore(buffer, $0.0, $0.1)
-                    + userBoost($0.0) + codeBoost(buffer, $0.0))
+                    + userBoost($0.0) + codeBoost(buffer, $0.0)
+                    + contextBoost(context, buffer, $0.0))
             }.sorted { $0.1 > $1.1 }
         }
         func boostedSegment(_ code: String, _ rows: [(String, Int)]) -> [(String, Int)] {
@@ -2732,8 +2824,11 @@ final class Engine {
             let beamResult: (clean: [(String, Int)],
                              corrected: [(String, Int)]) =
                 syllables >= 3
-                ? beamSentences(buffer, allowCorrection: true)
-                : (clean: syllables >= 2 ? bestSentences(buffer) : [],
+                ? beamSentences(buffer, allowCorrection: true,
+                                context: context)
+                : (clean: syllables >= 2
+                       ? bestSentences(buffer, context: context)
+                       : [],
                    corrected: [])
             PerfLog.recordStage("beam", stageT0)
             stageT0 = CFAbsoluteTimeGetCurrent()
@@ -2858,12 +2953,18 @@ final class Engine {
             // completion consumes a letter not yet typed, so
             // leading with it made space commit a guessed
             // character mid-typing. Guesses stay visible,
-            // after what was actually typed.
-            for candidate in candidatesLocked(for: evenPart) {
+            // after what was actually typed. The nested call
+            // passes the context key as its previous word:
+            // contextKey is idempotent on a key, so the
+            // even part ranks in the same context.
+            for candidate in candidatesLocked(
+                for: evenPart, previousWord: context) {
                 add(candidate.text, candidate.consumed,
                     candidate.score, source: candidate.source)
             }
-            if evenPart.count >= 2, let sentence = bestSentence(evenPart),
+            if evenPart.count >= 2,
+               let sentence = bestSentence(evenPart,
+                                           context: context),
                let initial = buffer.last {
                 var added = 0
                 for row in boostedSegment(String(initial), prefix(String(initial), limit: 60,
@@ -3413,8 +3514,11 @@ final class Engine {
     private var pairFreqCache = HalfEvictingCache<Int>(limit: 4000, byteLimit: 500_000, costOf: { _ in 16 })
 
 
-    private func bestSentences(_ buffer: String) -> [(String, Int)] {
-        beamSentences(buffer, allowCorrection: false).clean
+    private func bestSentences(
+        _ buffer: String, context: String = ""
+    ) -> [(String, Int)] {
+        beamSentences(buffer, allowCorrection: false,
+                      context: context).clean
     }
 
     /// Unified beam-search segmentation. State carries the last
@@ -3436,7 +3540,8 @@ final class Engine {
     /// rows carry neither (the word was learned, if at all, under
     /// its correct code, not the mistyped segment code).
     private func beamSentences(
-        _ buffer: String, allowCorrection: Bool
+        _ buffer: String, allowCorrection: Bool,
+        context: String = ""
     ) -> (clean: [(String, Int)], corrected: [(String, Int)]) {
         let syllables = buffer.count / 2
         // Incremental reuse: typing grows the buffer one
@@ -3615,14 +3720,19 @@ final class Engine {
         // The whole sentence text also carries its own learned
         // count (learn() records the picked candidate verbatim);
         // without this term that count was recorded but never
-        // read. Corrected sentences get no such term: the buffer
-        // is the mistyped code.
+        // read. The context count joins it on the same terms.
+        // Corrected sentences get neither term: the buffer
+        // is the mistyped code. Both terms apply after the
+        // dp, so lastBeam reuse and segmentRowsCache stay
+        // context-free and valid across contexts.
         lastBeam = (buffer, allowCorrection, dp)
         PerfLog.recordStage("beam-rows", CFAbsoluteTimeGetCurrent() - rowsMs / 1000)
         PerfLog.recordStage("beam-expand", CFAbsoluteTimeGetCurrent() - expandMs / 1000)
         var seenClean = Set<String>()
         let clean = dp[syllables].filter { !$0.4 }
-            .map { ($0.0 + codeBoost(buffer, $0.1), $0.1) }
+            .map { ($0.0 + codeBoost(buffer, $0.1)
+                        + contextBoost(context, buffer, $0.1),
+                    $0.1) }
             .sorted { $0.0 > $1.0 }.filter {
                 !$0.1.isEmpty && seenClean.insert($0.1).inserted
             }.prefix(5).map { ($0.1, $0.0) }
@@ -3634,8 +3744,10 @@ final class Engine {
         return (clean: clean, corrected: corrected)
     }
 
-    private func bestSentence(_ buffer: String) -> (String, Int)? {
-        bestSentences(buffer).first
+    private func bestSentence(
+        _ buffer: String, context: String = ""
+    ) -> (String, Int)? {
+        bestSentences(buffer, context: context).first
     }
 
     /// Adjacent-key rows for one segment, penalised. Does not use
@@ -3869,6 +3981,44 @@ final class Engine {
         return Int(Double(base) * factor)
     }
 
+    /// Personal boost for a word picked under this code in
+    /// this context (contextKey of the previous word).
+    /// 200 per pick capped at 800 -- the user-bigram
+    /// magnitude (min(count, 4) * 200 in beam), not
+    /// codeBoost's 500: the same pick already earned its
+    /// codeBoost, so the context term is the extra for
+    /// "in this spot", and 500 here would stack to 1000
+    /// for one pick and pin on a single accident. Four
+    /// picks in context (800) on top of codeBoost still
+    /// cannot bury a common word by itself. Decays on
+    /// codeBoost's 7/30-day brackets (the bigram term
+    /// itself does not decay; this one stacks on a
+    /// decaying term and must not outlive it as a
+    /// permanent pin). Empty context is always 0, so
+    /// no-context ranking is unchanged.
+    private func contextBoost(
+        _ context: String, _ code: String, _ word: String
+    ) -> Int {
+        guard !context.isEmpty else { return 0 }
+        let count = min(
+            contextCounts[context]?[code]?[word] ?? 0, 4)
+        guard count > 0 else { return 0 }
+        let base = count * 200
+        let last = contextCountTimes[context]?[code]?[word]
+            ?? 0
+        guard last > 0 else { return Int(Double(base) * 0.6) }
+        let ageDays = (boostNow - last) / 86400
+        if trackDepth > 0 {
+            if ageDays < 7 {
+                trackExpiry = min(trackExpiry, last + 7 * 86400)
+            } else if ageDays < 30 {
+                trackExpiry = min(trackExpiry, last + 30 * 86400)
+            }
+        }
+        let factor = ageDays < 7 ? 1.0 : (ageDays < 30 ? 0.6 : 0.3)
+        return Int(Double(base) * factor)
+    }
+
     /// Personal boost of a word under a code, for callers that
     /// must not override strong learning (local model rerank
     /// pins these into the top 3).
@@ -3921,6 +4071,29 @@ final class Engine {
             bigrams[previous]?.removeValue(forKey: word)
             if bigrams[previous]?.isEmpty == true {
                 bigrams.removeValue(forKey: previous)
+            }
+        }
+        // Context counts too: forgetting must forget in
+        // every context, or the word keeps its rank after
+        // the words it was picked after.
+        for context in Array(contextCounts.keys) {
+            for code in Array(
+                (contextCounts[context] ?? [:]).keys) {
+                contextCounts[context]?[code]?
+                    .removeValue(forKey: word)
+                contextCountTimes[context]?[code]?
+                    .removeValue(forKey: word)
+                if contextCounts[context]?[code]?.isEmpty
+                    == true {
+                    contextCounts[context]?
+                        .removeValue(forKey: code)
+                    contextCountTimes[context]?
+                        .removeValue(forKey: code)
+                }
+            }
+            if contextCounts[context]?.isEmpty == true {
+                contextCounts.removeValue(forKey: context)
+                contextCountTimes.removeValue(forKey: context)
             }
         }
         candidateCache.removeAll()
@@ -4013,6 +4186,17 @@ final class Engine {
         if dirty.contains(.bigrams) {
             let snapshot = bigrams
             jobs.append((.bigrams, bigramCountsURL,
+                         { try? JSONEncoder().encode(snapshot) }))
+        }
+        if dirty.contains(.contextCounts) {
+            let snapshot = contextCounts
+            jobs.append((.contextCounts, contextCountsURL,
+                         { try? JSONEncoder().encode(snapshot) }))
+        }
+        if dirty.contains(.contextCountTimes) {
+            let snapshot = contextCountTimes
+            jobs.append((.contextCountTimes,
+                         contextCountTimesURL,
                          { try? JSONEncoder().encode(snapshot) }))
         }
         Self.persistQueue.async { [weak self] in
@@ -4188,6 +4372,105 @@ final class Engine {
         schedulePersist()
     }
 
+    /// Remember that `word` was picked under `code` after
+    /// `previousWord`, so the same spot offers it higher
+    /// next time (contextBoost). Bounds mirror the other
+    /// tables, with hysteresis so pruning does not re-sort
+    /// on every pick once full: a (context, code) row
+    /// keeps 12 of 17+, and the whole table keeps the
+    /// 4000 most recent of 5000+ leaf entries (the
+    /// codeCounts pair cap class). Only candidate lists
+    /// that consulted this context are dropped, like
+    /// learnBigram; a whole-table prune drops everything
+    /// derived, like the bigram table prune.
+    private func learnContextUnlocked(
+        previousWord: String, code: String, word: String
+    ) {
+        let context = Self.contextKey(for: previousWord)
+        guard !context.isEmpty, code.count >= 2,
+              !word.isEmpty else { return }
+        contextCounts[context, default: [:]][code, default: [:]][word, default: 0] += 1
+        contextCountTimes[context, default: [:]][code, default: [:]][word] =
+            Date().timeIntervalSince1970
+        if let row = contextCounts[context]?[code],
+           row.count > 16 {
+            let times = contextCountTimes[context]?[code] ?? [:]
+            let keep = Set(row.sorted {
+                if $0.value != $1.value {
+                    return $0.value > $1.value
+                }
+                return (times[$0.key] ?? 0)
+                    > (times[$1.key] ?? 0)
+            }.prefix(12).map { $0.key })
+            contextCounts[context]?[code] =
+                row.filter { keep.contains($0.key) }
+            contextCountTimes[context]?[code] =
+                times.filter { keep.contains($0.key) }
+        }
+        let leafCount = contextCounts.values.reduce(0) {
+            $0 + $1.values.reduce(0) { $0 + $1.count }
+        }
+        if leafCount > 5000 {
+            var leaves: [(context: String, code: String,
+                          word: String, time: Double)] = []
+            for (context, byCode) in contextCounts {
+                for (code, row) in byCode {
+                    for word in row.keys {
+                        leaves.append((
+                            context, code, word,
+                            contextCountTimes[context]?[code]?[word]
+                                ?? 0))
+                    }
+                }
+            }
+            let keep = Set(leaves.sorted { $0.time > $1.time }
+                .prefix(4000).map {
+                    $0.context + "\u{1}" + $0.code
+                        + "\u{1}" + $0.word
+                })
+            for context in Array(contextCounts.keys) {
+                for code in Array(
+                    (contextCounts[context] ?? [:]).keys) {
+                    contextCounts[context]?[code] =
+                        contextCounts[context]?[code]?.filter {
+                            keep.contains(
+                                context + "\u{1}" + code
+                                    + "\u{1}" + $0.key)
+                        }
+                    contextCountTimes[context]?[code] =
+                        contextCountTimes[context]?[code]?
+                            .filter {
+                                keep.contains(
+                                    context + "\u{1}" + code
+                                        + "\u{1}" + $0.key)
+                            }
+                    if contextCounts[context]?[code]?.isEmpty
+                        == true {
+                        contextCounts[context]?
+                            .removeValue(forKey: code)
+                        contextCountTimes[context]?
+                            .removeValue(forKey: code)
+                    }
+                }
+                if contextCounts[context]?.isEmpty == true {
+                    contextCounts.removeValue(forKey: context)
+                    contextCountTimes.removeValue(
+                        forKey: context)
+                }
+            }
+            candidateCache.removeAll()
+            segmentRowsCache.removeAll()
+            lastBeam = nil
+            correctedRowsCache.removeAll()
+        } else {
+            let contextHash = context.hashValue
+            candidateCache.removeAll {
+                $0.prevs.contains(contextHash)
+            }
+        }
+        schedulePersist()
+    }
+
     /// Remember that `text` was picked for exactly `code`, so the
     /// same code offers it first next time even when the text is a
     /// composed sentence with no dictionary entry of its own.
@@ -4242,7 +4525,8 @@ final class Engine {
     }
 
     /// One locked entry for a candidate pick: code boost,
-    /// phrase memory, sentence words and the pair bigram.
+    /// context boost, phrase memory, sentence words and
+    /// the pair bigram.
     /// Four separate locked calls per pick each waited on any
     /// background search in flight. A mixed Chinese/English
     /// pick is remembered only as a phrase for its code.
@@ -4252,6 +4536,8 @@ final class Engine {
         defer { accessLock.unlock() }
         if !mixed {
             learnCodeUnlocked(code: code, word: text)
+            learnContextUnlocked(previousWord: previousWord,
+                                 code: code, word: text)
         }
         learnPhraseUnlocked(code: code, text: text)
         if !mixed {

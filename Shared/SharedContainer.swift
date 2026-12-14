@@ -94,6 +94,11 @@ enum SharedContainer {
         // that resolved to the legacy directory (no group)
         // still copies them when the group appears.
         "bigram_counts.json", "user_last_learned.json",
+        // Context learning tables (Engine.contextCounts);
+        // listed so a legacy-resolution launch still copies
+        // them when the group appears.
+        "user_context_counts.json",
+        "user_context_count_times.json",
     ]
 
     /// Everything the post-verification cleanup should remove

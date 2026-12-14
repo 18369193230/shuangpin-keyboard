@@ -43,11 +43,32 @@ Sample generation (written into samples.jsonl by --generate):
   use one fixed reading; the ranker has no per-sentence special case.
   User-reported misses can be appended as {"code","expect","source":"user"}.
 
+Addon packs (--addon-json, repeatable): upserts are merged into
+by_code and recorded in an overlay map {(code, word): shadow},
+mirroring Engine's overlay state. A key that displaced a base
+row keeps that base score as its shadow; a new addon word has
+shadow None. Every ranking lane (exact, beam segments, corrected
+rows, WORD_SCORE collocation) then scores rows through
+frequency_score(), the Engine.frequencyScore port below -- never
+by stored score, which for addon rows is source priority
+(8100-9200), not frequency. The old mode only floored beam rows
+whose upsert score exceeded 7000 and never merged the upserts,
+so it demoted common base words the packs also contain and
+reported 126/235 on the merged dictionary where a faithful
+simulation gives ~171/235. If --db already contains the addon
+rows (merged DB) and the same packs are passed again, a
+multi-syllable row whose stored score equals the upsert score
+above the daily ceiling is treated as already merged with an
+unknown shadow (neutral floor), matching the engine's lost-state
+behaviour; pass the base DB plus packs for exact shadows.
+
 Usage:
   python3 tools/eval_rank.py --db /tmp/dictcheck/natural-standard.db \
       --generate tools/eval/samples.jsonl
-  python3 tools/eval_rank.py --db /tmp/dictcheck/merged.db \
-      --samples tools/eval/samples.jsonl --boundary 9500
+  python3 tools/eval_rank.py --db /tmp/natural-standard-2026.12.14.1.db \
+      --samples tools/eval/samples.jsonl \
+      --addon-json natural-adult-addon.json \
+      --addon-json natural-poetry-addon-2026.12.11.1.json
 """
 import argparse
 import json
@@ -56,6 +77,9 @@ import sqlite3
 from collections import defaultdict
 
 NEUTRAL = 3500
+# Engine.dailyScoreCeiling: stored scores above this on a
+# multi-syllable code are addon source priority, not frequency.
+DAILY_CEILING = 7000
 COLLOCATION_CAP = 1000
 SENTENCE_BONUS_CAP = 2000
 
@@ -308,6 +332,151 @@ def load_db(path):
     return by_code, char_code
 
 
+def frequency_score(code, word, stored, overlay):
+    """Port of Engine.frequencyScore. Overlay rows score by their
+    shadow base score, or the neutral floor when the addon word
+    displaced nothing. A non-overlay multi-syllable row stored
+    above the daily ceiling is addon source priority whose
+    overlay state was lost, so it also floors; single characters
+    (len(code) == 2, e.g. 的 7886) are exempt.
+    """
+    key = (code, word)
+    if key in overlay:
+        shadow = overlay[key]
+        return shadow if shadow is not None else NEUTRAL
+    if len(code) > 2 and stored > DAILY_CEILING:
+        return NEUTRAL
+    return stored
+
+
+def fetch_exact(by_code, code, limit):
+    """Port of Engine.exact: top `limit` rows by stored score,
+    plus -- when that page came back full with addon-band scores
+    in it -- a second page of daily-band rows (stored <= ceiling)
+    so addon rows cannot push daily rows out of the fetch window
+    before frequency ranking sees them. by_code lists stay sorted
+    by stored score, as the SQL ORDER BY score DESC returns them.
+    """
+    rows = by_code.get(code, [])[:limit]
+    if len(rows) == limit and any(s > DAILY_CEILING for _, s in rows):
+        seen = {w for w, _ in rows}
+        daily = [r for r in by_code.get(code, [])
+                 if r[1] <= DAILY_CEILING][:limit]
+        rows = rows + [r for r in daily if r[0] not in seen]
+    return rows
+
+
+def exact_ranked(by_code, code, overlay, limit=50, keep=30):
+    """Exact lane as computeCandidates builds it: fetch `limit`
+    stored rows, re-rank by frequency, keep `keep`. Returns
+    [(word, frequency)]. Offline there is no user/code boost.
+    """
+    ranked = sorted(
+        ((w, frequency_score(code, w, s, overlay))
+         for w, s in fetch_exact(by_code, code, limit)),
+        key=lambda r: -r[1])
+    return ranked[:keep]
+
+
+def apply_addon_packs(by_code, overlay, paths):
+    """Merge addon pack upserts/deletes into by_code + overlay,
+    mirroring Engine.overlayMerge applied pack by pack. Same
+    (code, word) de-duplicates: the stored score becomes the
+    upsert's, the shadow stays the displaced base score (kept
+    across packs, never recaptured from an overlay row). A
+    multi-syllable row already stored at the upsert's above-
+    ceiling score means --db was already merged; its shadow is
+    unknowable here, so it floors like the engine's lost state.
+    Deletes only remove overlay rows and restore their shadow;
+    a delete for a key the overlay does not hold is ignored, so
+    it can never remove a plain base row. Returns stats.
+    """
+    stored_of = {}
+    for code, rows in by_code.items():
+        for word, score in rows:
+            stored_of[(code, word)] = score
+    stats = {"upserts": 0, "new": 0, "shadowed": 0,
+             "already_merged": 0, "equal_score": 0,
+             "deletes": 0, "deletes_ignored": 0}
+    touched = set()
+    for path in paths:
+        data = json.load(open(path, encoding="utf-8"))
+        for code, word, score in data.get("upserts", []):
+            score = int(score)
+            key = (code, word)
+            stats["upserts"] += 1
+            if key in overlay:
+                pass  # shadow already captured; keep it
+            elif key in stored_of:
+                if (stored_of[key] == score and len(code) > 2
+                        and score > DAILY_CEILING):
+                    overlay[key] = None
+                    stats["already_merged"] += 1
+                else:
+                    # stored == upsert at/below the ceiling is
+                    # ambiguous (base coincidence vs already-
+                    # merged DB); shadow = that score is exact
+                    # for the base case and an overestimate for
+                    # the merged case. Counted so the merged-DB
+                    # path is visible in the stats line.
+                    if stored_of[key] == score:
+                        stats["equal_score"] += 1
+                    overlay[key] = stored_of[key]
+                    stats["shadowed"] += 1
+            else:
+                overlay[key] = None
+                stats["new"] += 1
+            stored_of[key] = score
+            touched.add(code)
+        for code, word in data.get("deletes", []):
+            key = (code, word)
+            if key not in overlay:
+                stats["deletes_ignored"] += 1
+                continue
+            shadow = overlay.pop(key)
+            stats["deletes"] += 1
+            if shadow is None:
+                stored_of.pop(key, None)
+            else:
+                stored_of[key] = shadow
+            touched.add(code)
+    # Rebuild only touched codes, stored-score order restored.
+    by_word = defaultdict(list)
+    for (code, word), score in stored_of.items():
+        if code in touched:
+            by_word[code].append((word, score))
+    for code in touched:
+        rows = sorted(by_word.get(code, []), key=lambda r: -r[1])
+        if rows:
+            by_code[code] = rows
+        else:
+            by_code.pop(code, None)
+    stats["overlay_keys"] = len(overlay)
+    stats["overlay_shadowed"] = sum(
+        1 for v in overlay.values() if v is not None)
+    return stats
+
+
+def build_word_score(by_code, overlay):
+    """WORD_SCORE for collocation: best frequency-lane score per
+    word, words over 4 characters skipped -- the same content
+    Engine.buildWordFreqIndex writes (it reads stored scores for
+    non-overlay rows without the ceiling cap; the only such rows
+    above the ceiling in the base dictionary are 5-syllable
+    proper names the length skip already drops, so the unified
+    frequency_score mapping matches on shipped data).
+    """
+    out = {}
+    for code, rows in by_code.items():
+        for word, score in rows:
+            if len(word) > 4:
+                continue
+            freq = frequency_score(code, word, score, overlay)
+            if freq > out.get(word, 0):
+                out[word] = freq
+    return out
+
+
 def keep_rows(ranked, n):
     """Prefix n of an already score-sorted segment list.
     A segment is one code length, so every row has the same word
@@ -316,7 +485,7 @@ def keep_rows(ranked, n):
     return ranked[:n]
 
 
-def beam(code, by_code, boundary, bigram, addon_floor, keep=None,
+def beam(code, by_code, boundary, bigram, overlay, keep=None,
          bigram_cap=1000, stats=None):
     """Approximate Engine.bestSentences (clean only): dp indexed by
     landing syllable, prune dp[i+1] to 40 clean paths after position
@@ -339,10 +508,10 @@ def beam(code, by_code, boundary, bigram, addon_floor, keep=None,
             if i + length > syllables:
                 break
             seg = chars[i * 2:(i + length) * 2]
-            rows = by_code.get(seg, [])[:40]
+            rows = fetch_exact(by_code, seg, 40)
             ranked = []
             for word, score in rows:
-                freq = addon_floor.get((seg, word), score)
+                freq = frequency_score(seg, word, score, overlay)
                 ranked.append((word, freq - boundary))
             ranked.sort(key=lambda r: -r[1])
             n = keep.get(length, 8)
@@ -395,11 +564,11 @@ def by_code_best(by_code, word):
 WORD_SCORE = {}
 
 
-def top1(code, by_code, boundary, bigram, addon_floor, keep=None,
+def top1(code, by_code, boundary, bigram, overlay, keep=None,
          bigram_cap=1000):
-    exact = [w for w, _ in by_code.get(code, [])[:30]]
+    exact = [w for w, _ in exact_ranked(by_code, code, overlay)]
     syllables = len(code) // 2
-    sentences = beam(code, by_code, boundary, bigram, addon_floor,
+    sentences = beam(code, by_code, boundary, bigram, overlay,
                      keep=keep, bigram_cap=bigram_cap) if syllables >= 2 else []
     # Lane order from computeCandidates, 3+ syllables: exact top 5,
     # then 5 beam sentences, then the rest of exact. 2 syllables:
@@ -450,11 +619,12 @@ def inject_error(code, index):
     return code[:pos] + nb + code[pos + 1:]
 
 
-def corrected_rows(seg, by_code, boundary, penalty, addon_floor, n=4):
+def corrected_rows(seg, by_code, boundary, penalty, overlay, n=4):
     """Single-segment adjacent-key rows, penalised. The caller
-    decides which segment lengths may correct. Per variant only
-    the top 3 stored rows, matching Engine.fuzzyVariantRows
-    (LIMIT 3); keep 4 segment rows, matching
+    decides which segment lengths may correct. Per variant the
+    Engine.exact(limit: 3) fetch (stored top 3 plus the daily-
+    band page), matching Engine.fuzzyVariantRows; rows score by
+    frequency, keep 4 segment rows, matching
     Engine.correctedSegmentRows.
     """
     best = {}
@@ -464,15 +634,15 @@ def corrected_rows(seg, by_code, boundary, penalty, addon_floor, n=4):
             variant = chars.copy()
             variant[i] = nb
             vcode = "".join(variant)
-            for word, score in by_code.get(vcode, [])[:3]:
-                freq = addon_floor.get((vcode, word), score)
+            for word, score in fetch_exact(by_code, vcode, 3):
+                freq = frequency_score(vcode, word, score, overlay)
                 sc = freq - boundary - penalty
                 if word not in best or sc > best[word]:
                     best[word] = sc
     return sorted(best.items(), key=lambda r: -r[1])[:n]
 
 
-def beam_corrected(code, by_code, boundary, addon_floor, penalty,
+def beam_corrected(code, by_code, boundary, overlay, penalty,
                    correct_lengths, stats=None):
     """bestSentences plus one adjacent-key correction.
     State is (score, text, last, bonus, corrected). A path may
@@ -494,14 +664,15 @@ def beam_corrected(code, by_code, boundary, addon_floor, penalty,
             if i + length > syllables:
                 break
             seg = chars[i * 2:(i + length) * 2]
-            rows = by_code.get(seg, [])[:40]
+            rows = fetch_exact(by_code, seg, 40)
             ranked = sorted(
-                ((w, addon_floor.get((seg, w), s) - boundary) for w, s in rows),
+                ((w, frequency_score(seg, w, s, overlay) - boundary)
+                 for w, s in rows),
                 key=lambda r: -r[1])[:8]
             rows_by_len[length] = ranked
             if length in correct_lengths:
                 corr_by_len[length] = corrected_rows(
-                    seg, by_code, boundary, penalty, addon_floor)
+                    seg, by_code, boundary, penalty, overlay)
         for sc, text, last, bonus_used, corrected in dp[i]:
             for length, rows in rows_by_len.items():
                 j = i + length
@@ -544,8 +715,9 @@ def beam_corrected(code, by_code, boundary, addon_floor, penalty,
     return clean_out[:5], corr_out[:5]
 
 
-def assemble(code, by_code, boundary, exact_n, beam_n, sentences):
-    exact = [w for w, _ in by_code.get(code, [])[:30]]
+def assemble(code, by_code, boundary, exact_n, beam_n, sentences,
+             overlay=None):
+    exact = [w for w, _ in exact_ranked(by_code, code, overlay or {})]
     syllables = len(code) // 2
     if syllables >= 3:
         head = exact[:exact_n] + sentences[:beam_n] + exact[exact_n:]
@@ -585,7 +757,7 @@ RESERVE_GAP = 2600
 MERGE_GAP = 2600
 
 
-def assemble_full(code, by_code, boundary, addon_floor, penalty=None,
+def assemble_full(code, by_code, boundary, overlay, penalty=None,
                   reserve_gap=RESERVE_GAP, stats=None,
                   reserve_mode="gated", merge_gap=MERGE_GAP):
     """Lane assembly matching computeCandidates for 3+ syllables:
@@ -596,14 +768,17 @@ def assemble_full(code, by_code, boundary, addon_floor, penalty=None,
     Not simulated: learned phrases, mixed/English insert, partial
     and prefix lanes, whole-word fuzzy rows.
     """
-    exact_scored = by_code.get(code, [])[:30]
+    # Frequency-ranked exact rows; exact_scored scores are
+    # frequencies, so the reserve gate's exact-#5 reference below
+    # sits on the same scale as the engine's exactFifth.
+    exact_scored = exact_ranked(by_code, code, overlay)
     exact = [w for w, _ in exact_scored]
     syllables = len(code) // 2
     info = {"exact_n": len(exact), "corr_in_top5": False,
             "reserved": False, "corr_gap": None,
             "exact5_displaced": False, "merge_blocked": False}
     if syllables < 3:
-        sents = beam(code, by_code, boundary, {}, addon_floor) \
+        sents = beam(code, by_code, boundary, {}, overlay) \
             if syllables == 2 else []
         head = exact + sents[:1] if syllables == 2 else exact
         out, seen = [], set()
@@ -614,12 +789,12 @@ def assemble_full(code, by_code, boundary, addon_floor, penalty=None,
         return out, info
     if penalty is None:
         clean = [(t, None) for t in
-                 beam(code, by_code, boundary, {}, addon_floor,
+                 beam(code, by_code, boundary, {}, overlay,
                       stats=stats)]
         corr = []
     else:
         clean, corr = beam_corrected(
-            code, by_code, boundary, addon_floor, penalty, {1, 2},
+            code, by_code, boundary, overlay, penalty, {1, 2},
             stats=stats)
     if clean and corr:
         info["corr_gap"] = clean[0][1] - corr[0][1]
@@ -755,22 +930,22 @@ def load_bigram(path):
     return out
 
 
-def run(by_code, samples, boundary, bigram, addon_floor, keep=None,
+def run(by_code, samples, boundary, bigram, overlay, keep=None,
         bigram_cap=1000):
     ranked = [s for s in samples if s.get("kind") == "rank"]
     hit = top5 = 0
     detail = {}
     stats = {"expansions": 0, "final_states": 0, "calls": 0}
     for s in ranked:
-        got = top1(s["code"], by_code, boundary, bigram, addon_floor,
+        got = top1(s["code"], by_code, boundary, bigram, overlay,
                    keep=keep, bigram_cap=bigram_cap)
         ok = got == s["expect"] or (
             s["source"].startswith("regression") and got.startswith(s["expect"]))
         hit += int(ok)
         # top5 uses the same lane assembly as top1
-        exact = [w for w, _ in by_code.get(s["code"], [])[:30]]
+        exact = [w for w, _ in exact_ranked(by_code, s["code"], overlay)]
         syl = len(s["code"]) // 2
-        sents = beam(s["code"], by_code, boundary, bigram, addon_floor,
+        sents = beam(s["code"], by_code, boundary, bigram, overlay,
                      keep=keep, bigram_cap=bigram_cap) if syl >= 2 else []
         if syl >= 3:
             head = exact[:5] + sents[:5] + exact[5:]
@@ -795,7 +970,7 @@ def run(by_code, samples, boundary, bigram, addon_floor, keep=None,
     for s in ranked:
         if s["source"] != "sentence-list":
             continue
-        beam(s["code"], by_code, boundary, bigram, addon_floor,
+        beam(s["code"], by_code, boundary, bigram, overlay,
              keep=keep, bigram_cap=bigram_cap, stats=stats)
     return hit, top5, len(ranked), detail, stats
 
@@ -818,24 +993,31 @@ def main():
         generate(args.db, args.generate)
         return
     by_code, _ = load_db(args.db)
+    overlay = {}
+    if args.addon_json:
+        addon_stats = apply_addon_packs(by_code, overlay,
+                                        args.addon_json)
+        print(f"addon packs={len(args.addon_json)} "
+              f"upserts={addon_stats['upserts']} "
+              f"new={addon_stats['new']} "
+              f"shadowed={addon_stats['shadowed']} "
+              f"already_merged={addon_stats['already_merged']} "
+              f"equal_score={addon_stats['equal_score']} "
+              f"deletes={addon_stats['deletes']} "
+              f"deletes_ignored={addon_stats['deletes_ignored']} "
+              f"overlay_keys={addon_stats['overlay_keys']} "
+              f"overlay_shadowed={addon_stats['overlay_shadowed']}")
+    # Collocation index is built after the overlay lands, as in
+    # the engine; building it from stored scores would leak addon
+    # source priority into pair bonuses.
     global WORD_SCORE
-    WORD_SCORE = {}
-    for rows in by_code.values():
-        for word, score in rows:
-            if score > WORD_SCORE.get(word, 0):
-                WORD_SCORE[word] = score
-    addon_floor = {}
-    for path in args.addon_json:
-        data = json.load(open(path))
-        for code, word, score in data["upserts"]:
-            if int(score) > 7000:
-                addon_floor[(code, word)] = NEUTRAL
+    WORD_SCORE = build_word_score(by_code, overlay)
     bigram = load_bigram(args.bigram) if args.bigram else {}
     parts = [int(x) for x in args.keep.split(",")]
     keep = {i + 1: parts[i] for i in range(4)}
     samples = [json.loads(l) for l in open(args.samples, encoding="utf-8")]
     hit, top5, total, detail, stats = run(
-        by_code, samples, args.boundary, bigram, addon_floor,
+        by_code, samples, args.boundary, bigram, overlay,
         keep=keep, bigram_cap=args.bigram_cap)
     print(f"boundary={args.boundary} keep={args.keep} "
           f"bigram_cap={args.bigram_cap if bigram else 0} "
@@ -886,12 +1068,19 @@ def main():
                 rev_neighbours.setdefault(b, []).append(a)
         for noisy in sorted(k for k, v in by_code.items()
                             if len(k) == 6 and len(v) >= 5):
+            # >=5 exact rows on the frequency-ranked lane the
+            # reserve gate actually sees, not stored rows.
+            if len(exact_ranked(by_code, noisy, overlay)) < 5:
+                continue
             for pos, ch in enumerate(noisy):
                 for orig_ch in rev_neighbours.get(ch, []):
                     orig = noisy[:pos] + orig_ch + noisy[pos + 1:]
-                    if by_code.get(orig):
+                    # Not `ranked`: that name is the clean
+                    # sample list clean_stats closes over.
+                    orig_ranked = exact_ranked(by_code, orig, overlay)
+                    if orig_ranked:
                         inject_set.append(
-                            (noisy, by_code[orig][0][0], 3, True))
+                            (noisy, orig_ranked[0][0], 3, True))
 
         def inject_buckets(penalty, reserve_gap=RESERVE_GAP,
                            reserve_mode="gated",
@@ -901,7 +1090,7 @@ def main():
                        "exact5": [0, 0, 0], "all": [0, 0, 0]}
             for noisy, expect, syl, targeted in inject_set:
                 got, _info = assemble_full(
-                    noisy, by_code, args.boundary, addon_floor,
+                    noisy, by_code, args.boundary, overlay,
                     penalty=penalty, reserve_gap=reserve_gap,
                     reserve_mode=reserve_mode, merge_gap=merge_gap)
                 for key in (("exact5",) if targeted
@@ -917,9 +1106,9 @@ def main():
             flips = top1 = top5 = corr5 = reserved = displaced = 0
             for s in ranked:
                 base, _ = assemble_full(
-                    s["code"], by_code, args.boundary, addon_floor)
+                    s["code"], by_code, args.boundary, overlay)
                 got, info = assemble_full(
-                    s["code"], by_code, args.boundary, addon_floor,
+                    s["code"], by_code, args.boundary, overlay,
                     penalty=penalty, reserve_gap=reserve_gap,
                     reserve_mode=reserve_mode, merge_gap=merge_gap)
                 flips += int(bool(base and got)
@@ -1001,9 +1190,9 @@ def main():
             st_uni = {"expansions": 0, "calls": 0}
             for s in subset:
                 beam(s["code"], by_code, args.boundary, {},
-                     addon_floor, stats=st_clean)
+                     overlay, stats=st_clean)
                 beam_corrected(s["code"], by_code, args.boundary,
-                               addon_floor, 2600, {1, 2},
+                               overlay, 2600, {1, 2},
                                stats=st_uni)
             c = st_clean["expansions"] / max(st_clean["calls"], 1)
             u = st_uni["expansions"] / max(st_uni["calls"], 1)
