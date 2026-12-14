@@ -3934,9 +3934,9 @@ final class Engine {
                     var corr: [BeamState] = []
                     clean.reserveCapacity(32)
                     corr.reserveCapacity(4)
-                    for state in dp[i + 1].sorted {
+                    for state in dp[i + 1].sorted(by: {
                         $0.score > $1.score
-                    } {
+                    }) {
                         if state.corrected {
                             if corr.count < 4 { corr.append(state) }
                         } else if clean.count < 32 {
