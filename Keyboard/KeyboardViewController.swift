@@ -5321,20 +5321,34 @@ private var rerankWork: DispatchWorkItem?
         }
     }
 
-    /// Ask the configured large model for next-word suggestions.
-    /// Local candidates always come first; this fills in asynchronously.
-    /// Large-model words always lead the association bar, in the
-    /// order they were generated, ahead of local suggestions.
+    /// Cloud/LLM words merge behind the learned-bigram
+    /// head, ahead of model phrases and dictionary
+    /// collocations, capped at 3 bar slots so streaming
+    /// cloud words cannot push blue-diamond model
+    /// phrases (also capped at 3) off the 8-slot bar.
     private func insertLLMWord(_ word: String) {
         // Models love echoing the last committed word back; the
         // prompt forbids it, this enforces it.
         guard word != lastCommittedWord else { return }
+        let alreadyShown = assocSuggestions.contains(word)
+        let cloudShown = assocSuggestions.filter {
+            llmMarkedWords.contains($0)
+        }.count
+        guard alreadyShown || cloudShown < 3 else { return }
         llmMarkedWords.insert(word)
+        modelMarkedWords.remove(word)
         assocSuggestions.removeAll { $0 == word }
-        let insertAt = assocSuggestions.prefix(
-            while: { llmMarkedWords.contains($0) }).count
-        assocSuggestions.insert(word, at: insertAt)
+        let head = min(min(assocLearnedCount, 2),
+                       assocSuggestions.count)
+        let existing = assocSuggestions.dropFirst(head)
+            .prefix(while: { llmMarkedWords.contains($0) })
+            .count
+        assocSuggestions.insert(word, at: head + existing)
         assocSuggestions = Array(assocSuggestions.prefix(8))
+        llmMarkedWords.formIntersection(
+            Set(assocSuggestions))
+        modelMarkedWords.formIntersection(
+            Set(assocSuggestions))
     }
 
     /// Association context: last 64 chars, cut at the
@@ -5363,21 +5377,19 @@ private var rerankWork: DispatchWorkItem?
         return context.isEmpty ? nil : context
     }
 
-    /// On-device model phrases first (instant, offline,
-    /// blue-diamond marked); the cloud/LLM prediction is
-    /// only the fallback when the model is unavailable
-    /// or returns nothing.
+    /// On-device model phrases (instant, offline,
+    /// blue-diamond marked) and cloud/LLM prediction
+    /// (green-star marked) run in parallel and merge
+    /// into one bar; neither is the other's fallback.
+    /// Model-only fallback hid cloud suggestions
+    /// entirely whenever the model returned anything.
     private func scheduleAssociations() {
         guard let context = associationContext() else { return }
+        scheduleLLMPrediction()
         guard localRerankEnabled, hasFullAccess,
-              ModelInstaller.hasStepModel else {
-            scheduleLLMPrediction()
-            return
-        }
+              ModelInstaller.hasStepModel else { return }
         if let cached = modelAssocCache[context] {
-            if cached.isEmpty {
-                scheduleLLMPrediction()
-            } else {
+            if !cached.isEmpty {
                 insertModelPhrases(cached)
                 refreshTopBar()
             }
@@ -5399,9 +5411,7 @@ private var rerankWork: DispatchWorkItem?
             if self.modelAssocCache.count > 60 {
                 self.modelAssocCache.removeAll()
             }
-            if phrases.isEmpty {
-                self.scheduleLLMPrediction()
-            } else {
+            if !phrases.isEmpty {
                 self.insertModelPhrases(phrases)
                 self.refreshTopBar()
             }
@@ -5419,9 +5429,20 @@ private var rerankWork: DispatchWorkItem?
     /// instead of consuming a model slot.
     private func insertModelPhrases(_ phrases: [String]) {
         var merged: [String] = []
-        let head = Array(
-            assocSuggestions.prefix(assocLearnedCount))
+        // Cap the learned head's guaranteed slots at 2
+        // so cloud (3) and model (3) words always have
+        // room; extra learned words still fill the tail.
+        let head = Array(assocSuggestions.prefix(
+            min(assocLearnedCount, 2)))
         for word in head where !merged.contains(word) {
+            merged.append(word)
+        }
+        // Cloud words already on the bar keep their
+        // slots ahead of model phrases, so a late model
+        // result cannot push green stars off the bar.
+        for word in assocSuggestions
+        where llmMarkedWords.contains(word)
+            && !merged.contains(word) {
             merged.append(word)
         }
         var modelSlots = 0
