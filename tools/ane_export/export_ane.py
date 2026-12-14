@@ -34,7 +34,8 @@ PREFIX_SHAPES = (32, 96)                     # T, from empty prefix
 # with the score/prefix tiers. S=8 private-cache slots:
 # 1 fed context token + up to 5 fed generated tokens for a
 # 2-6 char phrase (every generated token is >=1 char).
-# allowed = full vocab (12288): phrase beam restricts to
+# allowed = ids 8..12287 (12280, the example builder
+# draws from VOCAB-8): phrase beam restricts to
 # pure-hanzi pieces on the keyboard side, which needs the
 # whole distribution, not a 256-id shortlist.
 STEP_SHAPES = ((16, 32, 8), (16, 96, 8))     # (B, P, S)
@@ -346,7 +347,7 @@ class AneRunner:
             out["new_key"], np.float32)[:, :, :, :len(pre)]
         pv[:, :, :, :len(pre)] = np.asarray(
             out["new_value"], np.float32)[:, :, :, :len(pre)]
-        allowed = np.arange(12288, dtype=np.int32)
+        allowed = np.arange(8, 12288, dtype=np.int32)
         # hypothesis: (score, text, fed_token, position,
         #              key_cache, value_cache)
         hyps = [(0.0, "", last, 0,
@@ -385,7 +386,7 @@ class AneRunner:
                     k2 = h[4].copy(); v2 = h[5].copy()
                     k2[:, :, h[3]] = nk[:, r, :, 0]
                     v2[:, :, h[3]] = nv[:, r, :, 0]
-                    cand.append((h[0] + float(logp[tid]), text,
+                    cand.append((h[0] + float(logp[tid - 8]), text,
                                  tid, h[3] + 1, k2, v2))
             cand.sort(key=lambda c: -c[0])
             hyps = []
