@@ -338,7 +338,7 @@ final class VimeMLReranker {
             prefix = [Self.bosID]
                 + Array(prefix.suffix(Self.maxContextTokens - 1))
         }
-        let prefixCount = prefix.count
+        var prefixCount = prefix.count
         // Suffix per candidate = joint tokens past the common
         // prefix. When the prefix was left-truncated the suffix
         // is unchanged; only the conditioning context shrinks.
@@ -353,10 +353,39 @@ final class VimeMLReranker {
         }
         guard !rows.isEmpty else { return nil }
 
-        let maxSuffix0 = rows.map(\.suffix.count).max() ?? 0
+        var maxSuffix0 = rows.map(\.suffix.count).max() ?? 0
         if aneMode {
-            let wantSmall = maxSuffix0 <= 8
+            var wantSmall = maxSuffix0 <= 8
                 && prefix.count - 1 <= 32
+            // Large tier costs ~+9MB net / ~+14MB tag88
+            // on device. Only a suffix/prefix that does
+            // not fit the small tier may upgrade, and
+            // only with real headroom: when avail is
+            // tight, stay small and truncate the context
+            // to the small prefix instead of switching
+            // (or skipping rerank entirely). 56MB is a
+            // behaviour threshold (2x the any-load gate
+            // in ensureANETier), not a claim about the
+            // extension's memory limit. Rows whose
+            // suffix cannot fit the small width are
+            // dropped from scoring; they keep engine
+            // order via nil entries.
+            if !wantSmall, aneTierSmall != false {
+                let availMB = Double(os_proc_available_memory())
+                    / 1_048_576
+                if availMB <= 56 {
+                    if prefix.count - 1 > 32 {
+                        prefix = [Self.bosID]
+                            + Array(prefix.suffix(32))
+                        prefixCount = prefix.count
+                    }
+                    rows = rows.filter { $0.suffix.count <= 8 }
+                    guard !rows.isEmpty else { return nil }
+                    maxSuffix0 = rows.map(\.suffix.count)
+                        .max() ?? 0
+                    wantSmall = true
+                }
+            }
             switch ensureANETier(small: wantSmall) {
             case .ready:
                 break

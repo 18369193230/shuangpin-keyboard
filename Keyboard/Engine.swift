@@ -3921,19 +3921,32 @@ final class Engine {
         }
         Self.persistQueue.async { [weak self] in
             let persistBeforeMB = PerfLog.footprintMB()
-            for (table, url, encode) in jobs {
-                let written = encode().flatMap {
-                    try? $0.write(to: url, options: .atomic)
-                } != nil
+            // One table at a time, dropping each snapshot
+            // closure (and its copy-on-write table) before
+            // encoding the next, inside its own pool:
+            // holding every dirty snapshot plus encoder
+            // temporaries for the whole batch set the
+            // persist peak the arena then kept. Only
+            // dirty tables are in jobs at all; a failed
+            // write re-marks its table dirty for retry,
+            // so no learning is dropped.
+            var pending = jobs
+            while !pending.isEmpty {
+                let (table, url, encode) = pending.removeFirst()
+                var written = false
+                autoreleasepool {
+                    written = encode().flatMap {
+                        try? $0.write(to: url, options: .atomic)
+                    } != nil
+                }
                 if !written {
-                    // Re-mark so the next persist retries
-                    // instead of silently dropping the table.
                     guard let self else { continue }
                     self.accessLock.lock()
                     self.dirtyTables.insert(table)
                     self.accessLock.unlock()
                 }
             }
+            malloc_zone_pressure_relief(nil, 0)
             PerfLog.recordStageDelta(
                 "persist", beforeMB: persistBeforeMB)
         }

@@ -343,6 +343,26 @@ private var rerankWork: DispatchWorkItem?
     private weak var spaceButton: KeyButton?
     private weak var returnButton: KeyButton?
     private weak var clipboardPanel: ClipboardPanelView?
+    /// F3 panel reuse: letters/numbers are built once per
+    /// VC and hidden/shown on switch instead of rebuilding
+    /// ~33 glass keys (plus layers/backing stores) every
+    /// time -- panelBuild delta accumulated ~0.4MB per
+    /// switch on device and the arena kept the peak.
+    /// Heavy panels (symbols/emoji/clipboard/settings)
+    /// are still built fresh and released on close.
+    private var lettersPanel: UIView?
+    private var numbersPanel: UIView?
+    private var heavyPanelView: UIView?
+    /// Weak refs belonging to the cached panels, restored
+    /// on reuse: building another panel overwrites
+    /// shift/toggle/space/returnButton, so without this
+    /// updateReturnKeyTitle/updateToggleTitles would
+    /// write to the wrong (or a dead) panel's keys.
+    private weak var lettersShiftButton: KeyButton?
+    private weak var lettersToggleButton: KeyButton?
+    private weak var lettersSpaceButton: KeyButton?
+    private weak var lettersReturnButton: KeyButton?
+    private weak var numbersReturnButton: KeyButton?
     private var stripButtons: [CandidateButton] = []
     private var stripPanStartOffset: CGFloat = 0
     private weak var numberSymbolScroll: UIScrollView?
@@ -552,6 +572,15 @@ private var rerankWork: DispatchWorkItem?
         if full {
             Engine.shared.clearCaches()
             VimeMLReranker.shared.release()
+            // Cached numbers panel is the one reclaimable
+            // panel under real pressure; letters stays
+            // (it is the panel typing returns to). Rebuilt
+            // on next 123 tap.
+            if panel != .numbers {
+                numbersPanel?.removeFromSuperview()
+                numbersPanel = nil
+                numbersReturnButton = nil
+            }
         } else {
             Engine.shared.trimCaches()
             VimeMLReranker.shared.trimPrefill()
@@ -1924,24 +1953,68 @@ private var rerankWork: DispatchWorkItem?
         // Full-page panels sit at the very top, giving the content the
         // 54pt the toolbar used to take.
         contentTopConstraint?.constant = fullPage ? -54 : 0
-        contentView.subviews.forEach { $0.removeFromSuperview() }
+        // F3: cached letters/numbers stay in the tree
+        // hidden (isHidden also drops them from hit
+        // testing); the previous heavy panel is released.
+        lettersPanel?.isHidden = newPanel != .letters
+        numbersPanel?.isHidden = newPanel != .numbers
+        heavyPanelView?.removeFromSuperview()
+        heavyPanelView = nil
         let built: UIView
         switch newPanel {
-        case .letters: built = buildLetters()
-        case .numbers: built = buildNumbers()
-        case .symbols: built = makeSymbolPanel()
-        case .emoji: built = makeEmojiPanel()
-        case .clipboard: built = makeClipboardPanel()
-        case .settings: built = makeSettingsPanel()
+        case .letters:
+            if let cached = lettersPanel {
+                built = cached
+                shiftButton = lettersShiftButton
+                toggleButton = lettersToggleButton
+                spaceButton = lettersSpaceButton
+                returnButton = lettersReturnButton
+                // Shift state may have changed while the
+                // panel was hidden (auto-cap, drag undo).
+                shiftButton?.setTitle(
+                    capsLock ? "\u{2B06}"
+                        : (shiftOn ? "\u{21EA}" : "\u{21E7}"))
+            } else {
+                built = buildLetters()
+                lettersPanel = built
+                lettersShiftButton = shiftButton
+                lettersToggleButton = toggleButton
+                lettersSpaceButton = spaceButton
+                lettersReturnButton = returnButton
+            }
+        case .numbers:
+            if let cached = numbersPanel {
+                built = cached
+                returnButton = numbersReturnButton
+            } else {
+                built = buildNumbers()
+                numbersPanel = built
+                numbersReturnButton = returnButton
+            }
+        case .symbols:
+            built = makeSymbolPanel()
+            heavyPanelView = built
+        case .emoji:
+            built = makeEmojiPanel()
+            heavyPanelView = built
+        case .clipboard:
+            built = makeClipboardPanel()
+            heavyPanelView = built
+        case .settings:
+            built = makeSettingsPanel()
+            heavyPanelView = built
         }
-        built.translatesAutoresizingMaskIntoConstraints = false
-        contentView.addSubview(built)
-        NSLayoutConstraint.activate([
-            built.topAnchor.constraint(equalTo: contentView.topAnchor),
-            built.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
-            built.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
-            built.trailingAnchor.constraint(equalTo: contentView.trailingAnchor)
-        ])
+        built.isHidden = false
+        if built.superview == nil {
+            built.translatesAutoresizingMaskIntoConstraints = false
+            contentView.addSubview(built)
+            NSLayoutConstraint.activate([
+                built.topAnchor.constraint(equalTo: contentView.topAnchor),
+                built.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+                built.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+                built.trailingAnchor.constraint(equalTo: contentView.trailingAnchor)
+            ])
+        }
         updateReturnKeyTitle()
         updateToggleTitles()
         refreshTopBar()
