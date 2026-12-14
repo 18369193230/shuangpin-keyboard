@@ -88,6 +88,7 @@ private final class CandidateButton: UIButton {
     }
     override init(frame: CGRect) {
         super.init(frame: frame)
+        PerfLog.liveCandidateButtons += 1
         // Same touch contract as letter keys: a candidate touch
         // still down must never block the next touch (expand zone
         // included) from being delivered.
@@ -95,6 +96,7 @@ private final class CandidateButton: UIButton {
         isMultipleTouchEnabled = true
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    deinit { PerfLog.liveCandidateButtons -= 1 }
 }
 
 /// Candidate strip scroll view. Two jobs, both invisible:
@@ -268,7 +270,8 @@ private var rerankWork: DispatchWorkItem?
     /// the buffer and the preview. Generation drops a result that
     /// a newer keystroke has already superseded.
     private let candidateQueue = DispatchQueue(
-        label: "shuangpin.candidates", qos: .userInteractive)
+        label: "shuangpin.candidates", qos: .userInteractive,
+        autoreleaseFrequency: .workItem)
     private let candidateStateLock = NSLock()
     private var candidateGeneration = 0
     private var heightConstraint: NSLayoutConstraint?
@@ -352,6 +355,9 @@ private var rerankWork: DispatchWorkItem?
     private var expandPanDragging = false
     private var expandPanMomentumUntil = Date.distantPast
     private var stripWidthCache: [String: CGFloat] = [:]
+    private var countedLive = false
+    private var memoryPressureSource:
+        DispatchSourceMemoryPressure?
     private var stripTrailingToExpand: NSLayoutConstraint?
     private var stripTrailingToClear: NSLayoutConstraint?
     private var stripTrailingToEdge: NSLayoutConstraint?
@@ -384,7 +390,11 @@ private var rerankWork: DispatchWorkItem?
     // MARK: - Lifecycle
 
     override func viewDidLoad() {
+        let loadBeforeMB = PerfLog.footprintMB()
         super.viewDidLoad()
+        countedLive = true
+        PerfLog.liveControllers += 1
+        startMemoryPressureMonitor()
         view.backgroundColor = UIColor(white: 0, alpha: 0.01)
         view.isMultipleTouchEnabled = true
         let savedHeight = Settings.keyboardHeight
@@ -433,9 +443,13 @@ private var rerankWork: DispatchWorkItem?
             self.scheduleCandidateRefresh()
         }
         PerfLog.recordLifecycle("viewDidLoad")
+        PerfLog.recordStageDelta("vcLoad",
+                                 beforeMB: loadBeforeMB)
     }
 
     deinit {
+        memoryPressureSource?.cancel()
+        if countedLive { PerfLog.liveControllers -= 1 }
         if let overlayObserver {
             NotificationCenter.default.removeObserver(
                 overlayObserver)
@@ -504,17 +518,48 @@ private var rerankWork: DispatchWorkItem?
 
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
+        trimMemory(full: true)
+    }
+
+    /// Memory-pressure events can arrive before UIKit's
+    /// warning (and while hidden); route them into the
+    /// same trim as the warning / hide paths.
+    private func startMemoryPressureMonitor() {
+        let source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler { [weak self] in
+            self?.trimMemory(full: true)
+        }
+        source.resume()
+        memoryPressureSource = source
+    }
+
+    /// Single reclaim entry (F2): memory warning, memory
+    /// pressure, and keyboard hide all land here instead
+    /// of three diverging cleanup lists. full = warning /
+    /// pressure (drop model + all engine caches); hide
+    /// keeps the warm half + loaded model for reappear.
+    private func trimMemory(full: Bool) {
         llmCache.removeAll()
         llmSentenceCache.removeAll()
+        llmTask?.cancel()
+        sentenceTask?.cancel()
         cloudTask?.cancel()
+        cloudTask = nil
         cloudCandidates = []
         cloudBuffer = nil
-        Engine.shared.clearCaches()
-        VimeMLReranker.shared.release()
-        malloc_zone_pressure_relief(nil, 0)
-        if panel != .clipboard {
+        stripWidthCache.removeAll()
+        if full {
+            Engine.shared.clearCaches()
+            VimeMLReranker.shared.release()
+        } else {
+            Engine.shared.trimCaches()
+            VimeMLReranker.shared.trimPrefill()
+        }
+        if !full || panel != .clipboard {
             ClipboardStore.shared.unload()
         }
+        malloc_zone_pressure_relief(nil, 0)
     }
 
     /// Occupancy line for PerfLog, published by the gear
@@ -551,22 +596,11 @@ private var rerankWork: DispatchWorkItem?
             Settings.hapticIntensity = hapticIntensity
         }
         leavesView.stop()
-        llmCache.removeAll()
-        llmSentenceCache.removeAll()
-        llmTask?.cancel()
-        sentenceTask?.cancel()
-        // Cloud task was the one in-flight request not
-        // cancelled on hide: it kept its response and the
-        // session buffers alive in the background.
-        cloudTask?.cancel()
-        cloudTask = nil
-        cloudCandidates = []
-        cloudBuffer = nil
-        VimeMLReranker.shared.trimPrefill()
         Engine.shared.flushLearning()
-        Engine.shared.trimCaches()
-        ClipboardStore.shared.unload()
-        malloc_zone_pressure_relief(nil, 0)
+        // Unified reclaim (see trimMemory): llm/sentence/
+        // cloud caches + tasks, strip widths, engine warm
+        // trim, prefill+zero KV, clipboard unload, arena.
+        trimMemory(full: false)
         pendingPaste = nil
         dismissResetPopup()
         super.viewWillDisappear(animated)
@@ -1863,6 +1897,7 @@ private var rerankWork: DispatchWorkItem?
         // once when the log is copied; arena return happens
         // on hide / memory warning / clipboard close
         // (ClipboardStore.unload), not per switch.
+        let panelBeforeMB = PerfLog.footprintMB()
         PerfLog.recordPanel("\(panel)->\(newPanel)",
                             phase: "before")
         // Panel close baseline: footprint before leaving
@@ -1921,6 +1956,8 @@ private var rerankWork: DispatchWorkItem?
                 malloc_zone_pressure_relief(nil, 0)
             }
             PerfLog.recordPanel(label, phase: "after")
+            PerfLog.recordStageDelta(
+                "panelBuild", beforeMB: panelBeforeMB)
             if let closingPanel {
                 PerfLog.recordPanelClose(
                     from: closingPanel,

@@ -92,7 +92,8 @@ enum ModelInstaller {
         "5cf1f50f39be5371c72c3b40c45525a81b04495cb3e3481ca248bbcc7e0d9259"
 
     private static let queue = DispatchQueue(
-        label: "shuangpin.model-installer", qos: .userInitiated)
+        label: "shuangpin.model-installer", qos: .userInitiated,
+        autoreleaseFrequency: .workItem)
     private static var installing = false
     private static let installingLock = NSLock()
 

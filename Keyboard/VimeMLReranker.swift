@@ -130,7 +130,8 @@ final class VimeMLReranker {
     private static let maxSuffixTokens = 32
 
     private let queue = DispatchQueue(
-        label: "shuangpin.vimeml", qos: .userInitiated)
+        label: "shuangpin.vimeml", qos: .userInitiated,
+        autoreleaseFrequency: .workItem)
     private var model: MLModel?
     private var prefixModel: MLModel?
     /// ANE package (v3) function models by name:
@@ -235,6 +236,7 @@ final class VimeMLReranker {
     func trimPrefill() {
         queue.async { [weak self] in
             self?.cachedPrefill = nil
+            self?.zeroKV = nil
         }
     }
 
@@ -872,8 +874,10 @@ final class VimeMLReranker {
                     let plan = try await MLComputePlan.load(
                         contentsOf: compiled,
                         configuration: config)
-                    parts.append(
-                        Self.summarize(plan: plan, name: name))
+                    autoreleasepool {
+                        parts.append(
+                            Self.summarize(plan: plan, name: name))
+                    }
                 } catch {
                     parts.append("\(name): plan failed "
                         + String(describing: error))

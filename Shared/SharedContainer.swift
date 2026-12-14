@@ -184,7 +184,8 @@ enum SharedContainer {
     }
 
     private static let migrationQueue = DispatchQueue(
-        label: "shuangpin.shared-migration", qos: .utility)
+        label: "shuangpin.shared-migration", qos: .utility,
+        autoreleaseFrequency: .workItem)
 
     /// Copy every non-transient item of `source` into
     /// `destination`, never overwriting an existing file:

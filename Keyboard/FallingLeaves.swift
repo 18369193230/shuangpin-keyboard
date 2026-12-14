@@ -297,7 +297,13 @@ final class FallingLeavesView: UIView {
         case .willow: rendered = willowLeafImage(color: color)
         case .mixed: rendered = mapleLeafImage(color: color)
         }
-        if let rendered { imageCache[key] = rendered }
+        if let rendered {
+            // Key space is style x color (small), but cap
+            // anyway: colors are continuous floats, so a
+            // future caller could mint unbounded keys.
+            if imageCache.count >= 40 { imageCache.removeAll() }
+            imageCache[key] = rendered
+        }
         return rendered
     }
 

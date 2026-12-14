@@ -110,6 +110,60 @@ enum PerfLog {
         malloc_zone_statistics(nil, &stats)
         return Double(stats.size_in_use) / 1_048_576
     }
+    /// Full malloc ledger, copied-log only: allocated minus
+    /// in-use is fragmentation / arena retention, in-use
+    /// climbing is live objects, max is the high-water mark.
+    static func mallocStatsLine() -> String {
+        var stats = malloc_statistics_t()
+        malloc_zone_statistics(nil, &stats)
+        func mb(_ v: Int) -> Double { Double(v) / 1_048_576 }
+        return String(
+            format: "malloc: blocksInUse=%d inUse=%.1f "
+                + "maxInUse=%.1f allocated=%.1f frag=%.1f",
+            Int(stats.blocks_in_use), mb(stats.size_in_use),
+            mb(stats.max_size_in_use),
+            mb(stats.size_allocated),
+            mb(stats.size_allocated - stats.size_in_use))
+    }
+    // Live-object counts (init/deinit pairs): old panels /
+    // keys / controllers really released, or accumulating?
+    // Main-thread view lifecycle only, except candidate
+    // buttons which are also created on the main thread.
+    static var liveControllers = 0
+    static var liveKeys = 0
+    static var liveCandidateButtons = 0
+    static var livePanelViews = 0
+    static func liveLine() -> String {
+        String(format: "live: vc=%d keys=%d candBtn=%d panels=%d",
+               liveControllers, liveKeys,
+               liveCandidateButtons, livePanelViews)
+    }
+    // Per-stage footprint delta accumulation (panel build /
+    // VC load / learning persist): sum + count + last, so
+    // baseline lift is attributed by operation class.
+    static var stageDeltaSum: [String: Double] = [:]
+    static var stageDeltaCount: [String: Int] = [:]
+    static var stageDeltaLast: [String: Double] = [:]
+    static func recordStageDelta(_ name: String,
+                                 beforeMB: Double) {
+        guard beforeMB > 0 else { return }
+        let delta = footprintMB() - beforeMB
+        stageDeltaSum[name, default: 0] += delta
+        stageDeltaCount[name, default: 0] += 1
+        stageDeltaLast[name] = delta
+    }
+    static func stageDeltaLine() -> String {
+        let parts = stageDeltaCount.keys.sorted().map {
+            name -> String in
+            String(format: "%@ sum=%.1f n=%d last=%.2f",
+                   name, stageDeltaSum[name] ?? 0,
+                   stageDeltaCount[name] ?? 0,
+                   stageDeltaLast[name] ?? 0)
+        }
+        return "stagedelta: "
+            + (parts.isEmpty ? "none"
+               : parts.joined(separator: " | "))
+    }
     /// Headroom before jetsam, for reference only: the
     /// real limit is not a fixed number we may assume,
     /// footprint + available is only an estimate of it.
@@ -355,7 +409,11 @@ enum PerfLog {
         let loadHistory = UserDefaults.standard
             .stringArray(forKey: "vimeml_load_ms_history")
             ?? []
+        let mallocLine = mallocStatsLine()
+        let liveObjectsLine = liveLine()
+        let stageLine = stageDeltaLine()
         var lines: [String] = [appGroupLine, memLine,
+                mallocLine, liveObjectsLine, stageLine,
                 String(format: "clipboard: items=%d textKB=%.0f "
                     + "fileKB=%.0f loaded=%d",
                     clipboardCount,

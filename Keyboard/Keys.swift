@@ -93,6 +93,7 @@ final class KeyButton: UIControl {
 
     init(title: String, alternate: String? = nil, hint: String? = nil, fontSize: CGFloat = 22, bold: Bool = false) {
         super.init(frame: .zero)
+        PerfLog.liveKeys += 1
         isExclusiveTouch = false
         isMultipleTouchEnabled = true
         layer.cornerRadius = 11
@@ -130,6 +131,7 @@ final class KeyButton: UIControl {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    deinit { PerfLog.liveKeys -= 1 }
 
     func setTitle(_ title: String) { mainLabel.text = title }
     func setTitleColor(_ color: UIColor) { mainLabel.textColor = color }
@@ -548,6 +550,7 @@ final class DeleteKey: UIControl {
 
     init() {
         super.init(frame: .zero)
+        PerfLog.liveKeys += 1
         isExclusiveTouch = false
         layer.cornerRadius = 11
         layer.borderWidth = 0.5
@@ -567,6 +570,7 @@ final class DeleteKey: UIControl {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    deinit { PerfLog.liveKeys -= 1 }
 
     private var shadowPathSize: CGSize = .zero
 

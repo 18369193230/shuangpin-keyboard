@@ -3853,7 +3853,8 @@ final class Engine {
     /// writing the (ever-growing) tables on the main thread 1s after
     /// every pause was a recurring hitch that worsened with use.
     private static let persistQueue =
-        DispatchQueue(label: "shuangpin.persist", qos: .utility)
+        DispatchQueue(label: "shuangpin.persist", qos: .utility,
+                      autoreleaseFrequency: .workItem)
 
     private func persistNow() {
         accessLock.lock()
@@ -3919,6 +3920,7 @@ final class Engine {
                          { try? JSONEncoder().encode(snapshot) }))
         }
         Self.persistQueue.async { [weak self] in
+            let persistBeforeMB = PerfLog.footprintMB()
             for (table, url, encode) in jobs {
                 let written = encode().flatMap {
                     try? $0.write(to: url, options: .atomic)
@@ -3932,6 +3934,8 @@ final class Engine {
                     self.accessLock.unlock()
                 }
             }
+            PerfLog.recordStageDelta(
+                "persist", beforeMB: persistBeforeMB)
         }
     }
 

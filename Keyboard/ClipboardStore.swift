@@ -68,7 +68,8 @@ final class ClipboardStore {
     /// so a journal append can never interleave with the
     /// load that merges and clears the journal.
     private static let ioQueue =
-        DispatchQueue(label: "shuangpin.clipboard-io", qos: .utility)
+        DispatchQueue(label: "shuangpin.clipboard-io", qos: .utility,
+                      autoreleaseFrequency: .workItem)
 
     /// Start decoding the history in the background (once,
     /// until unload). Call when the panel opens, not on

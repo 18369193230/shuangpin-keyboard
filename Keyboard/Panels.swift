@@ -33,6 +33,7 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        PerfLog.livePanelViews += 1
 
         titleLabel.font = .systemFont(ofSize: 15)
         titleLabel.textColor = .secondaryLabel
@@ -103,6 +104,7 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
         selectCategory(1)
     }
 
+    deinit { PerfLog.livePanelViews -= 1 }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     private func selectCategory(_ index: Int) {
@@ -214,6 +216,7 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        PerfLog.livePanelViews += 1
 
         let backButton = UIButton(type: .system)
         backButton.setImage(UIImage(systemName: "chevron.up"), for: .normal)
@@ -287,6 +290,7 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
         ])
     }
 
+    deinit { PerfLog.livePanelViews -= 1 }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     @objc private func segmentChanged() { reload() }
@@ -1005,6 +1009,7 @@ final class SettingsPanelView: UIView {
 
     init(intensity: Double, hasFullAccess: Bool) {
         super.init(frame: .zero)
+        PerfLog.livePanelViews += 1
 
         let heightTitle = UILabel()
         heightTitle.text = "键盘高度"
@@ -1137,6 +1142,7 @@ final class SettingsPanelView: UIView {
         updateValueLabel()
     }
 
+    deinit { PerfLog.livePanelViews -= 1 }
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
@@ -1269,6 +1275,7 @@ final class SymbolPanelView: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        PerfLog.livePanelViews += 1
 
         // Quick strip, as in the screenshot.
         let quickSymbols = ["?", "“", "”", ":", "。", ".", "(", ")"]
@@ -1380,6 +1387,7 @@ final class SymbolPanelView: UIView {
         reloadGrid()
     }
 
+    deinit { PerfLog.livePanelViews -= 1 }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     private func makeButton(_ title: String, boxed: Bool = true) -> UIButton {
