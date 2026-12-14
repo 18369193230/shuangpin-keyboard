@@ -238,7 +238,7 @@ final class VimeMLReranker {
     /// next 2-6 hanzi chars after `context` with the step
     /// functions (v4 package). Completion on main queue
     /// with top-5 phrases, or nil when unavailable (old
-    /// package, memory tight, thermal, any failure) --
+    /// package, thermal, any failure) --
     /// caller keeps local association. Never blocks the
     /// caller; runs on the same serial queue as rerank so
     /// the two never infer concurrently.
@@ -253,6 +253,10 @@ final class VimeMLReranker {
             autoreleasepool {
                 phrases = self.phrasesLocked(context: context)
             }
+            // Beam transients (step inputs/outputs, per-row
+            // KV boxes) are dead here; hand arena pages
+            // back instead of sitting on the peak.
+            malloc_zone_pressure_relief(nil, 0)
             let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000
             PerfLog.phraseLine = String(
                 format: "phrase: n=%d %.0fms mem=%.1fMB %@",
@@ -275,12 +279,11 @@ final class VimeMLReranker {
         guard ModelInstaller.hasStepModel,
               Date() >= aneLoadFailedUntil,
               #available(iOS 18, *) else { return false }
-        // Association is optional garnish: only start a
-        // load with real headroom (same 56MB behaviour
-        // threshold as the large-tier upgrade gate).
-        let availMB = Double(os_proc_available_memory())
-            / 1_048_576
-        guard availMB > 56 else { return false }
+        // No available-memory gate: association must run.
+        // The jetsam kill was transient beam allocation
+        // (per-candidate KV copies, ~113MB at step 2),
+        // fixed in phrasesLocked by sharing one KV box
+        // per row; skipping when tight only hid that.
         switch ensureANETier(small: small) {
         case .ready: break
         default: return false
@@ -309,13 +312,34 @@ final class VimeMLReranker {
         }
     }
 
+    /// One step-KV per beam row, shared by reference.
+    /// Every expansion of a row carries the identical
+    /// updated KV (the new slot depends on the fed
+    /// token, not on the chosen next token), so copying
+    /// [Float] caches per candidate was pure waste:
+    /// 221KB x up to 512 candidates = ~113MB transient
+    /// at beam step 2, retained again by `finished` --
+    /// the inference-time jetsam kill. Candidates now
+    /// share the row's box; at most 16 boxes live.
+    private final class PhraseCache {
+        var key: [Float]
+        var value: [Float]
+        init(count: Int) {
+            key = [Float](repeating: 0, count: count)
+            value = [Float](repeating: 0, count: count)
+        }
+        init(copying other: PhraseCache) {
+            key = other.key
+            value = other.value
+        }
+    }
+
     private struct PhraseHyp {
         var score: Double
         var text: String
         var fedToken: Int32
         var position: Int
-        var keyCache: [Float]
-        var valueCache: [Float]
+        var cache: PhraseCache
     }
 
     /// Beam decode, queue only. Mirrors the export
@@ -329,19 +353,11 @@ final class VimeMLReranker {
               ModelInstaller.hasStepModel,
               ensureLoaded(), let tokenizer, aneMode
         else { return nil }
-        let availMB = Double(os_proc_available_memory())
-            / 1_048_576
-        guard availMB > 56 else { return nil }
         var tokens = [Self.bosID]
             + tokenizer.encode(context).map(Int32.init)
         // Prefill slots: small tier holds 32, large 96.
-        // Truncate context from the left to the resident
-        // tier when memory does not allow upgrading.
-        var small = tokens.count - 1 <= 32
-        if !small, aneTierSmall != false, availMB <= 56 {
-            tokens = [Self.bosID] + Array(tokens.suffix(32))
-            small = true
-        }
+        // No available-memory gate (see ensureStep).
+        let small = tokens.count - 1 <= 32
         guard ensureStep(small: small) else { return nil }
         let large = aneTierSmall != true
         let slots = large ? 96 : 32
@@ -394,65 +410,75 @@ final class VimeMLReranker {
                 shape: [1], dataType: .int32)
             prefixLength[0] = NSNumber(
                 value: prefillTokens.count)
-            // Private cache per hypothesis, flat
-            // [layer][head][slot][64]; S=8 slots.
+            // Private cache per row, flat
+            // [layer][head][slot][64]; S=8 slots. One
+            // shared PhraseCache box per row (see its
+            // comment): 16 boxes x 221KB worst case,
+            // not one copy per candidate.
             let cacheCount = 9 * 6 * 8 * 64
             var hyps = [PhraseHyp(
                 score: 0, text: "",
                 fedToken: tokens[tokens.count - 1],
                 position: 0,
-                keyCache: [Float](
-                    repeating: 0, count: cacheCount),
-                valueCache: [Float](
-                    repeating: 0, count: cacheCount))]
-            var finished: [PhraseHyp] = []
+                cache: PhraseCache(count: cacheCount))]
+            // Finished phrases keep score+text only;
+            // retaining their KV caches accumulated
+            // ~113MB per beam step until decode end.
+            var finished: [(score: Double, text: String)] = []
+            // Step inputs allocated once, refilled per
+            // step: key/value caches are 1.77MB each,
+            // reallocating them 6x only churned arena.
+            // Synchronous prediction has returned before
+            // the next refill, so reuse is safe.
+            let inputIDs = try MLMultiArray(
+                shape: [16, 1], dataType: .int32)
+            let positionArr = try MLMultiArray(
+                shape: [16], dataType: .int32)
+            let keyCacheArr = try MLMultiArray(
+                shape: [9, 16, 6, 8, 64].map {
+                    NSNumber(value: $0)
+                }, dataType: .float32)
+            let valueCacheArr = try MLMultiArray(
+                shape: [9, 16, 6, 8, 64].map {
+                    NSNumber(value: $0)
+                }, dataType: .float32)
+            // Stride-aware writes: MLMultiArray storage
+            // is not guaranteed contiguous (ANE-backed
+            // arrays may pad rows), and raw contiguous
+            // indexing past a padded row reads/writes
+            // out of bounds.
+            let idPtr = inputIDs.dataPointer
+                .assumingMemoryBound(to: Int32.self)
+            let posPtr = positionArr.dataPointer
+                .assumingMemoryBound(to: Int32.self)
+            let kcPtr = keyCacheArr.dataPointer
+                .assumingMemoryBound(to: Float.self)
+            let vcPtr = valueCacheArr.dataPointer
+                .assumingMemoryBound(to: Float.self)
+            let idStride = inputIDs.strides.first?
+                .intValue ?? 1
+            let posStride = positionArr.strides.first?
+                .intValue ?? 1
+            let kcStrides = keyCacheArr.strides.map(
+                \.intValue)
+            let vcStrides = valueCacheArr.strides.map(
+                \.intValue)
+            guard kcStrides.count == 5,
+                  vcStrides.count == 5 else {
+                throw CocoaError(.featureUnsupported)
+            }
             for _ in 0..<6 {
-                var stepOut: (logits: MLMultiArray,
-                              lse: MLMultiArray,
-                              newKey: MLMultiArray,
-                              newValue: MLMultiArray)?
+                var candidates: [PhraseHyp] = []
+                var stepOK = true
+                // Prediction outputs (logits 0.79MB, new
+                // KV 0.44MB) are consumed and released
+                // inside the pool; only lightweight
+                // candidates sharing per-row KV boxes
+                // escape it.
                 try autoreleasepool {
-                    let rows = (0..<16).map {
-                        hyps[min($0, hyps.count - 1)]
-                    }
-                    let inputIDs = try MLMultiArray(
-                        shape: [16, 1], dataType: .int32)
-                    let position = try MLMultiArray(
-                        shape: [16], dataType: .int32)
-                    let keyCache = try MLMultiArray(
-                        shape: [9, 16, 6, 8, 64].map {
-                            NSNumber(value: $0)
-                        }, dataType: .float32)
-                    let valueCache = try MLMultiArray(
-                        shape: [9, 16, 6, 8, 64].map {
-                            NSNumber(value: $0)
-                        }, dataType: .float32)
-                    // Stride-aware writes: MLMultiArray
-                    // storage is not guaranteed contiguous
-                    // (ANE-backed arrays may pad rows), and
-                    // raw contiguous indexing past a padded
-                    // row reads/writes out of bounds.
-                    let idPtr = inputIDs.dataPointer
-                        .assumingMemoryBound(to: Int32.self)
-                    let posPtr = position.dataPointer
-                        .assumingMemoryBound(to: Int32.self)
-                    let kcPtr = keyCache.dataPointer
-                        .assumingMemoryBound(to: Float.self)
-                    let vcPtr = valueCache.dataPointer
-                        .assumingMemoryBound(to: Float.self)
-                    let idStride = inputIDs.strides.first?
-                        .intValue ?? 1
-                    let posStride = position.strides.first?
-                        .intValue ?? 1
-                    let kcStrides = keyCache.strides.map(
-                        \.intValue)
-                    let vcStrides = valueCache.strides.map(
-                        \.intValue)
-                    guard kcStrides.count == 5,
-                          vcStrides.count == 5 else {
-                        throw CocoaError(.featureUnsupported)
-                    }
-                    for (row, hyp) in rows.enumerated() {
+                    // Rows past hyps.count keep stale
+                    // values; their logits are never read.
+                    for (row, hyp) in hyps.enumerated() {
                         idPtr[row * idStride] = hyp.fedToken
                         posPtr[row * posStride] =
                             Int32(hyp.position)
@@ -474,11 +500,11 @@ final class VimeMLReranker {
                                         kcPtr[kcDst
                                             + slot * kcStrides[3]
                                             + d * kcStrides[4]] =
-                                            hyp.keyCache[src + i]
+                                            hyp.cache.key[src + i]
                                         vcPtr[vcDst
                                             + slot * vcStrides[3]
                                             + d * vcStrides[4]] =
-                                            hyp.valueCache[src + i]
+                                            hyp.cache.value[src + i]
                                     }
                                 }
                             }
@@ -489,11 +515,11 @@ final class VimeMLReranker {
                             "input_ids": MLFeatureValue(
                                 multiArray: inputIDs),
                             "position": MLFeatureValue(
-                                multiArray: position),
+                                multiArray: positionArr),
                             "key_cache": MLFeatureValue(
-                                multiArray: keyCache),
+                                multiArray: keyCacheArr),
                             "value_cache": MLFeatureValue(
-                                multiArray: valueCache),
+                                multiArray: valueCacheArr),
                             "prefix_length": MLFeatureValue(
                                 multiArray: prefixLength),
                             "prefix_key": MLFeatureValue(
@@ -514,89 +540,93 @@ final class VimeMLReranker {
                             for: "new_key")?.multiArrayValue,
                           let newValue = output.featureValue(
                             for: "new_value")?.multiArrayValue
-                    else { throw CocoaError(.featureUnsupported) }
-                    stepOut = (logits, lse, newKey, newValue)
-                }
-                guard let stepOut else { return nil }
-                // Validate shape/dtype before any raw
-                // pointer read. ANE outputs may carry
-                // padded strides; assuming contiguous
-                // [16,12280] logits (or [9,16,6,1,64]
-                // new KV) walks off the allocation on
-                // later rows -- the suspected inference
-                // crash. Fail closed to local association
-                // on any mismatch instead.
-                func shapeOK(_ a: MLMultiArray,
-                             _ dims: [Int]) -> Bool {
-                    a.dataType == .float32
-                        && a.shape.map(\.intValue) == dims
-                        && a.strides.count == dims.count
-                }
-                guard shapeOK(stepOut.logits, [16, 12280]),
-                      stepOut.lse.dataType == .float32,
-                      stepOut.lse.shape.first?.intValue == 16,
-                      !stepOut.lse.strides.isEmpty,
-                      stepOut.newKey.dataType == .float32,
-                      stepOut.newValue.dataType == .float32,
-                      stepOut.newKey.shape.count == 5,
-                      stepOut.newValue.shape.count == 5,
-                      stepOut.newKey.shape[0].intValue == 9,
-                      stepOut.newKey.shape[1].intValue == 16,
-                      stepOut.newKey.shape[2].intValue == 6,
-                      stepOut.newKey.shape[4].intValue == 64,
-                      stepOut.newValue.shape.map(\.intValue)
-                          == stepOut.newKey.shape.map(\.intValue),
-                      stepOut.newKey.strides.count == 5,
-                      stepOut.newValue.strides.count == 5
-                else { return nil }
-                let logitsPtr = stepOut.logits.dataPointer
-                    .assumingMemoryBound(to: Float.self)
-                let lsePtr = stepOut.lse.dataPointer
-                    .assumingMemoryBound(to: Float.self)
-                let nkPtr = stepOut.newKey.dataPointer
-                    .assumingMemoryBound(to: Float.self)
-                let nvPtr = stepOut.newValue.dataPointer
-                    .assumingMemoryBound(to: Float.self)
-                let logitStrides = stepOut.logits.strides
-                    .map(\.intValue)
-                let lseStride = stepOut.lse.strides[0]
-                    .intValue
-                let nkStrides = stepOut.newKey.strides
-                    .map(\.intValue)
-                let nvStrides = stepOut.newValue.strides
-                    .map(\.intValue)
-                var candidates: [PhraseHyp] = []
-                for (row, hyp) in hyps.enumerated() {
-                    // Top-32 hanzi expansions per row by
-                    // log-prob; full scan of the hanzi
-                    // list is ~10k compares, trivial.
-                    var top: [(score: Double, id: Int32,
-                               text: String, chars: Int)] = []
-                    top.reserveCapacity(33)
-                    let base = row * logitStrides[0]
-                    let lse = Double(
-                        lsePtr[row * lseStride])
-                    for token in tokenizer.hanziTokens
-                    where hyp.text.count + token.chars <= 6
-                        && token.id >= 8
-                        && token.id < 12288 {
-                        let score = hyp.score
-                            + Double(logitsPtr[base
-                                + (Int(token.id) - 8)
-                                    * logitStrides[1]]) - lse
-                        if top.count < 32
-                            || score > top[top.count - 1].score {
-                            top.append((score, token.id,
-                                        token.text, token.chars))
-                            top.sort { $0.score > $1.score }
-                            if top.count > 32 {
-                                top.removeLast()
+                    else {
+                        stepOK = false
+                        return
+                    }
+                    // Validate shape/dtype before any raw
+                    // pointer read. ANE outputs may carry
+                    // padded strides; assuming contiguous
+                    // [16,12280] logits (or [9,16,6,1,64]
+                    // new KV) walks off the allocation on
+                    // later rows. Fail closed to local
+                    // association on any mismatch instead.
+                    func shapeOK(_ a: MLMultiArray,
+                                 _ dims: [Int]) -> Bool {
+                        a.dataType == .float32
+                            && a.shape.map(\.intValue) == dims
+                            && a.strides.count == dims.count
+                    }
+                    guard shapeOK(logits, [16, 12280]),
+                          lse.dataType == .float32,
+                          lse.shape.first?.intValue == 16,
+                          !lse.strides.isEmpty,
+                          newKey.dataType == .float32,
+                          newValue.dataType == .float32,
+                          newKey.shape.count == 5,
+                          newValue.shape.count == 5,
+                          newKey.shape[0].intValue == 9,
+                          newKey.shape[1].intValue == 16,
+                          newKey.shape[2].intValue == 6,
+                          newKey.shape[4].intValue == 64,
+                          newValue.shape.map(\.intValue)
+                              == newKey.shape.map(\.intValue),
+                          newKey.strides.count == 5,
+                          newValue.strides.count == 5
+                    else {
+                        stepOK = false
+                        return
+                    }
+                    let logitsPtr = logits.dataPointer
+                        .assumingMemoryBound(to: Float.self)
+                    let lsePtr = lse.dataPointer
+                        .assumingMemoryBound(to: Float.self)
+                    let nkPtr = newKey.dataPointer
+                        .assumingMemoryBound(to: Float.self)
+                    let nvPtr = newValue.dataPointer
+                        .assumingMemoryBound(to: Float.self)
+                    let logitStrides = logits.strides
+                        .map(\.intValue)
+                    let lseStride = lse.strides[0].intValue
+                    let nkStrides = newKey.strides
+                        .map(\.intValue)
+                    let nvStrides = newValue.strides
+                        .map(\.intValue)
+                    candidates.reserveCapacity(hyps.count * 32)
+                    for (row, hyp) in hyps.enumerated() {
+                        // Top-32 hanzi expansions per row
+                        // by log-prob; full scan of the
+                        // hanzi list is ~10k compares.
+                        var top: [(score: Double, id: Int32,
+                                   text: String, chars: Int)] = []
+                        top.reserveCapacity(33)
+                        let base = row * logitStrides[0]
+                        let lseValue = Double(
+                            lsePtr[row * lseStride])
+                        for token in tokenizer.hanziTokens
+                        where hyp.text.count + token.chars <= 6
+                            && token.id >= 8
+                            && token.id < 12288 {
+                            let score = hyp.score
+                                + Double(logitsPtr[base
+                                    + (Int(token.id) - 8)
+                                        * logitStrides[1]])
+                                - lseValue
+                            if top.count < 32
+                                || score > top[top.count - 1].score {
+                                top.append((score, token.id,
+                                            token.text,
+                                            token.chars))
+                                top.sort { $0.score > $1.score }
+                                if top.count > 32 {
+                                    top.removeLast()
+                                }
                             }
                         }
-                    }
-                    for entry in top {
-                        var keyCache = hyp.keyCache
-                        var valueCache = hyp.valueCache
+                        if top.isEmpty { continue }
+                        // One updated KV box for the whole
+                        // row, shared by all its expansions.
+                        let box = PhraseCache(copying: hyp.cache)
                         for layer in 0..<9 {
                             for head in 0..<6 {
                                 // new KV slot 0 only
@@ -611,29 +641,32 @@ final class VimeMLReranker {
                                 let dst = ((layer * 6 + head)
                                     * 8 + hyp.position) * 64
                                 for d in 0..<64 {
-                                    keyCache[dst + d] =
+                                    box.key[dst + d] =
                                         nkPtr[nkSrc
                                             + d * nkStrides[4]]
-                                    valueCache[dst + d] =
+                                    box.value[dst + d] =
                                         nvPtr[nvSrc
                                             + d * nvStrides[4]]
                                 }
                             }
                         }
-                        candidates.append(PhraseHyp(
-                            score: entry.score,
-                            text: hyp.text + entry.text,
-                            fedToken: entry.id,
-                            position: hyp.position + 1,
-                            keyCache: keyCache,
-                            valueCache: valueCache))
+                        for entry in top {
+                            candidates.append(PhraseHyp(
+                                score: entry.score,
+                                text: hyp.text + entry.text,
+                                fedToken: entry.id,
+                                position: hyp.position + 1,
+                                cache: box))
+                        }
                     }
                 }
+                guard stepOK else { return nil }
                 candidates.sort { $0.score > $1.score }
                 hyps = []
                 for candidate in candidates {
                     if candidate.text.count >= 2 {
-                        finished.append(candidate)
+                        finished.append(
+                            (candidate.score, candidate.text))
                     }
                     if candidate.text.count < 6,
                        hyps.count < 16 {
