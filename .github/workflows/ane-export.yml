@@ -48,7 +48,7 @@ jobs:
         run: |
           /tmp/venv/bin/python tools/ane_export/export_ane.py \
             --vimeml /tmp/VimeML --bundle /tmp/bundle \
-            --current /tmp/current --out /tmp/ane-out
+            --current /tmp/current --out /tmp/ane-out --variants int8c
           du -sh /tmp/ane-out/*
           cat /tmp/ane-out/report.json
 

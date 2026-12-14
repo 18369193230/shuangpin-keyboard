@@ -30,6 +30,14 @@ import numpy as np
 
 SCORE_SHAPES = ((16, 8, 32), (16, 32, 96))   # (B, T, P)
 PREFIX_SHAPES = (32, 96)                     # T, from empty prefix
+# Phrase prediction (association) step functions, aligned
+# with the score/prefix tiers. S=8 private-cache slots:
+# 1 fed context token + up to 5 fed generated tokens for a
+# 2-6 char phrase (every generated token is >=1 char).
+# allowed = full vocab (12288): phrase beam restricts to
+# pure-hanzi pieces on the keyboard side, which needs the
+# whole distribution, not a 256-id shortlist.
+STEP_SHAPES = ((16, 32, 8), (16, 96, 8))     # (B, P, S)
 LAYERS, HEADS, HEAD_DIM = 9, 6, 64
 
 CASES = [
@@ -177,6 +185,19 @@ def export_variant(model, za, vocab, weights, outdir):
                      ("input_ids", "targets", "prefix_length",
                       "prefix_key", "prefix_value"),
                      ["target_logprobs"], ex))
+    za.ALLOWED = za.VOCAB
+    for shape in STEP_SHAPES:
+        name = za.step_name(*shape)
+        ex = za.example("step", shape, "bt")
+        graph = za.graph(model, "step", "bt")
+        with torch.inference_mode():
+            traced = torch.jit.trace(graph, ex)
+        jobs.append((name, traced,
+                     ("input_ids", "position", "key_cache",
+                      "value_cache", "prefix_length",
+                      "prefix_key", "prefix_value", "allowed"),
+                     ["logsumexp", "allowed_logits",
+                      "new_key", "new_value"], ex))
     for t in PREFIX_SHAPES:
         name = f"prefix_t{t}"
         ex = example_prefix(t, vocab)
@@ -256,6 +277,11 @@ class AneRunner:
             self.models[name] = ct.models.MLModel(
                 str(Path(package) / "model.mlpackage"),
                 compute_units=cu, function_name=name)
+        for shape in STEP_SHAPES:
+            name = f"step_b{shape[0]}_p{shape[1]}_s{shape[2]}"
+            self.models[name] = ct.models.MLModel(
+                str(Path(package) / "model.mlpackage"),
+                compute_units=cu, function_name=name)
 
     def scores(self, head, conts):
         # head includes BOS; prefill head[:-1], feed head[-1]+suffix
@@ -291,6 +317,95 @@ class AneRunner:
         lp = np.asarray(lp, np.float64)
         return [float(lp[r, :len(c)].sum())
                 for r, c in enumerate(conts)]
+
+
+    def phrases(self, processor, context, beam_width=16):
+        """Mirror of the keyboard phrase beam: prefill all
+        but the last context token, step-feed the last one,
+        then beam-decode pure-hanzi pieces to 2-6 chars."""
+        import re
+        hanzi = []
+        for i in range(processor.vocab_size()):
+            piece = processor.id_to_piece(i)
+            if piece and re.fullmatch(r"[\u4e00-\u9fff]+", piece):
+                hanzi.append((i, piece))
+        ctx = [2] + processor.encode(context)
+        pre, last = ctx[:-1], ctx[-1]
+        t_pref = 32 if len(pre) <= 32 else 96
+        ids = np.zeros((1, t_pref), np.int32)
+        ids[0, :len(pre)] = pre
+        zero = np.zeros((LAYERS, 1, HEADS, 1, HEAD_DIM), np.float32)
+        out = self.models[f"prefix_t{t_pref}"].predict({
+            "input_ids": ids,
+            "prefix_length": np.array([0], np.int32),
+            "prefix_key": zero, "prefix_value": zero})
+        p = t_pref
+        pk = np.zeros((LAYERS, 1, HEADS, p, HEAD_DIM), np.float32)
+        pv = np.zeros_like(pk)
+        pk[:, :, :, :len(pre)] = np.asarray(
+            out["new_key"], np.float32)[:, :, :, :len(pre)]
+        pv[:, :, :, :len(pre)] = np.asarray(
+            out["new_value"], np.float32)[:, :, :, :len(pre)]
+        allowed = np.arange(12288, dtype=np.int32)
+        # hypothesis: (score, text, fed_token, position,
+        #              key_cache, value_cache)
+        hyps = [(0.0, "", last, 0,
+                 np.zeros((LAYERS, HEADS, 8, HEAD_DIM), np.float32),
+                 np.zeros((LAYERS, HEADS, 8, HEAD_DIM), np.float32))]
+        finished = []
+        for _ in range(6):
+            rows = (hyps * 16)[:16]
+            kc = np.zeros((LAYERS, 16, HEADS, 8, HEAD_DIM), np.float32)
+            vc = np.zeros_like(kc)
+            for r, h in enumerate(rows):
+                kc[:, r] = h[4]; vc[:, r] = h[5]
+            out = self.models[f"step_b16_p{p}_s8"].predict({
+                "input_ids": np.array(
+                    [[h[2]] for h in rows], np.int32),
+                "position": np.array(
+                    [h[3] for h in rows], np.int32),
+                "key_cache": kc, "value_cache": vc,
+                "prefix_length": np.array([len(pre)], np.int32),
+                "prefix_key": pk, "prefix_value": pv,
+                "allowed": allowed})
+            logits = np.asarray(out["allowed_logits"], np.float64)
+            lse = np.asarray(out["logsumexp"], np.float64)
+            nk = np.asarray(out["new_key"], np.float32)
+            nv = np.asarray(out["new_value"], np.float32)
+            cand = []
+            for r, h in enumerate(rows[:len(hyps)]):
+                logp = logits[r] - lse[r]
+                top = np.argpartition(
+                    -logp[[i for i, _ in hanzi]], 32)[:32]
+                for t in top:
+                    tid, piece = hanzi[t]
+                    text = h[1] + piece
+                    if len(text) > 6:
+                        continue
+                    k2 = h[4].copy(); v2 = h[5].copy()
+                    k2[:, :, h[3]] = nk[:, r, :, 0]
+                    v2[:, :, h[3]] = nv[:, r, :, 0]
+                    cand.append((h[0] + float(logp[tid]), text,
+                                 tid, h[3] + 1, k2, v2))
+            cand.sort(key=lambda c: -c[0])
+            hyps = []
+            for c in cand:
+                if len(c[1]) >= 2:
+                    finished.append(c)
+                if len(c[1]) < 6 and len(hyps) < beam_width:
+                    hyps.append(c)
+            if not hyps:
+                break
+        finished.sort(key=lambda c: -c[0])
+        out_phrases = []
+        for c in finished:
+            if any(c[1].startswith(o) or o.startswith(c[1])
+                   for o in out_phrases):
+                continue
+            out_phrases.append(c[1])
+            if len(out_phrases) >= 5:
+                break
+        return out_phrases
 
 
 class CurrentRunner:
@@ -355,7 +470,8 @@ def plan_summary(package):
         # MLComputePlan has no function_name in coremltools 9.0;
         # plan each function by making it the default in a copy.
         names = [f"score_b{b}_t{t}_p{p}" for b, t, p in SCORE_SHAPES] \
-            + [f"prefix_t{t}" for t in PREFIX_SHAPES]
+            + [f"prefix_t{t}" for t in PREFIX_SHAPES] \
+            + [f"step_b{b}_p{p}_s{s}" for b, p, s in STEP_SHAPES]
         for fname in names:
             desc = ct.utils.MultiFunctionDescriptor()
             for n in names:
@@ -412,6 +528,7 @@ def main():
     ap.add_argument("--bundle", required=True)
     ap.add_argument("--current")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--variants", default="int8c,fp16")
     a = ap.parse_args()
 
     lm, model = load_model(a.vimeml, a.bundle)
@@ -431,12 +548,23 @@ def main():
     runners = {}
     if a.current:
         runners["current_int8b32_cpu"] = CurrentRunner(a.current).scores
-    for weights in ("int8c", "fp16"):
+    for weights in a.variants.split(","):
         pkg = out / f"bt-{weights}-iofp32"
         info = export_variant(model, za, vocab, weights, pkg)
         runner = AneRunner(pkg, "CPU_AND_NE")
         runners[f"ane_{weights}"] = runner.scores
         info["plan"] = plan_summary(pkg)
+        if weights == "int8c":
+            samples = {}
+            for ctx in ("我们一起", "今天天气", "我觉得这个方案",
+                        "手机没电", "明天早上八点"):
+                t0 = time.perf_counter()
+                samples[ctx] = {
+                    "phrases": runner.phrases(lm.processor, ctx),
+                    "ms": round(
+                        (time.perf_counter() - t0) * 1000, 1)}
+                print("phrase", ctx, samples[ctx], flush=True)
+            info["phrase_samples"] = samples
         report["variants"][weights] = info
 
     for label, fn in runners.items():
