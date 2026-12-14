@@ -42,6 +42,8 @@ private struct HomeView: View {
     @State private var dictionaryMessage = ""
     @State private var modelBusy = false
     @State private var modelMessage = ""
+    @State private var gramBusy = false
+    @State private var gramMessage = ""
     @State private var clipboardStatsText = ""
     @State private var clipboardBusy = false
     @State private var clipboardMessage = ""
@@ -394,6 +396,18 @@ private struct HomeView: View {
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
+                    Button(gramButtonTitle) {
+                        installGram()
+                    }
+                    .disabled(gramBusy)
+                    if !gramMessage.isEmpty {
+                        Text(gramMessage)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    Text("语法模型来自万象拼音 RIME-LMDG（amzxyz，CC BY 4.0），已蒸馏瘦身；下载后键盘用搭配片段辅助候选排序，不发送任何数据。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 } else {
                     // No App Group container: files still live
                     // in the keyboard, so fall back to the
@@ -613,6 +627,33 @@ private struct HomeView: View {
         return ModelInstaller.hasModelFiles
             ? "更新本地大模型到ANE版（约18MB）"
             : "下载本地大模型（约18MB）"
+    }
+
+    private var gramButtonTitle: String {
+        if gramBusy { return "语法模型下载中…" }
+        return GramInstaller.isInstalled
+            ? "语法模型已安装（万象，重新下载约55MB）"
+            : "下载语法模型（万象，约55MB）"
+    }
+
+    private func installGram() {
+        gramBusy = true
+        gramMessage = "正在下载…"
+        GramInstaller.install { progress in
+            switch progress {
+            case .downloading(let fraction):
+                gramMessage = String(
+                    format: "正在下载… %.0f%%", fraction * 100)
+            case .installing:
+                gramMessage = "正在校验…"
+            case .done:
+                gramBusy = false
+                gramMessage = "已安装，下次打开键盘自动生效"
+            case .failed(let message):
+                gramBusy = false
+                gramMessage = "下载失败：\(message)"
+            }
+        }
     }
 
     private func installModel() {

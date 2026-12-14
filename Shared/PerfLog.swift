@@ -93,6 +93,11 @@ enum PerfLog {
         get { lock.lock(); defer { lock.unlock() }; return _phraseLine }
         set { lock.lock(); _phraseLine = newValue; lock.unlock() }
     }
+    private static var _gramLine: String = ""
+    static var gramLine: String {
+        get { lock.lock(); defer { lock.unlock() }; return _gramLine }
+        set { lock.lock(); _gramLine = newValue; lock.unlock() }
+    }
     private static var _rerankErrorCount: Int = 0
     static var rerankErrorCount: Int {
         get { lock.lock(); defer { lock.unlock() }; return _rerankErrorCount }
@@ -551,6 +556,7 @@ enum PerfLog {
                     + " vcDeinit=\(controllerDeinitCount)",
                 aneLine.isEmpty ? "ane: n/a" : aneLine,
                 phraseLine.isEmpty ? "phrase: n/a" : phraseLine,
+                gramLine.isEmpty ? "gram: n/a" : gramLine,
                 String(format: "rerankErr: n=%d last=%@",
                        rerankErrorCount,
                        rerankLastError.isEmpty

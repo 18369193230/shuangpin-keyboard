@@ -693,6 +693,7 @@ private var rerankWork: DispatchWorkItem?
             scheduleCandidateRefresh()
         }
         VimeMLReranker.shared.reloadIfModelChanged()
+        GramModel.shared.reloadIfChanged()
         // User approved deleting legacy container backups;
         // deleteLegacyFiles refuses until dicts/model/
         // learning all exist in the shared container.
@@ -4181,8 +4182,12 @@ private var rerankWork: DispatchWorkItem?
         // typing. When the device is already hot, skip it --
         // engine order stands until it cools down.
         let thermal = ProcessInfo.processInfo.thermalState
+        // Thermal serious/critical skips the neural model
+        // only; the gram lookup is a few hundred mmap probes
+        // and still runs (see the join below).
+        let thermalSkip = thermal == .serious
+            || thermal == .critical
         guard localRerankEnabled, hasFullAccess,
-              thermal != .serious, thermal != .critical,
               snapshot.count >= 4, candidatesBuffer == snapshot,
               candidates.count > 1 else { return }
         // 16, not 10: the ANE score function has a fixed
@@ -4234,19 +4239,31 @@ private var rerankWork: DispatchWorkItem?
         let pinned = head.filter {
             (boosts[$0.text] ?? 0) >= 1000
         }.map(\.text)
-        VimeMLReranker.shared.score(
-            context: context,
-            candidates: head.map(\.text)
-        ) { [weak self] scores, meta in
+        // Gram (Wanxiang collocation) scores join the model
+        // scores as a second signal in the blend below.
+        // Both completions land on the main queue; whichever
+        // arrives second applies the reorder. Gram alone
+        // still reranks when the model is unavailable (not
+        // downloaded, thermal skip): collocation evidence
+        // does not need the neural model to be useful, and
+        // on the 13 Pro Max it is the cheaper signal.
+        var gramScores: [Double]?
+        var modelResult: ([Double?]?, String)?
+        let applyRerank = { [weak self] (
+            scores: [Double?]?, meta: String
+        ) in
             guard let self, generation == self.rerankGeneration,
                   self.buffer == snapshot,
                   self.candidatesBuffer == snapshot
             else { return }
-            guard let scores else {
+            let gram = gramScores ?? []
+            guard scores != nil || !gram.isEmpty else {
                 PerfLog.recordRerankDetail(
                     "\(snapshot) scores=nil \(meta)")
                 return
             }
+            let effectiveScores = scores
+                ?? [Double?](repeating: nil, count: head.count)
             // Reorder only within the same consumed length.
             // The model score is a sum of per-token log probs,
             // so a single character (fewer terms, all closer
@@ -4258,7 +4275,7 @@ private var rerankWork: DispatchWorkItem?
             // candidates covering the same amount.
             var order = self.candidates.map(\.text)
             let scoredSlots = head.indices.filter {
-                scores[$0] != nil
+                effectiveScores[$0] != nil || !gram.isEmpty
             }
             // Lane isolation (scheme A): correction guesses
             // (fuzzy / corrected beam) reorder only among
@@ -4320,12 +4337,21 @@ private var rerankWork: DispatchWorkItem?
                 // touched; pins below still apply.
                 let beamBest = slots.filter {
                     head[$0].source == .beamClean
-                }.compactMap { scores[$0] }.max()
+                }.compactMap { effectiveScores[$0] }.max()
                 func blend(_ slot: Int) -> Double {
-                    let model = scores[slot] ?? 0
+                    let model = effectiveScores[slot] ?? 0
                     var key = model
                         * Self.rerankWeight(for: head[slot].source)
                         + Double(head[slot].score)
+                    // Gram term: collocation score in [0, 2],
+                    // same for every lane (lane isolation
+                    // above still applies, so a correction
+                    // guess with a strong fragment cannot
+                    // cross into exact slots -- 就是他了 is
+                    // exactly that trap).
+                    if slot < gram.count {
+                        key += Self.rerankGramWeight * gram[slot]
+                    }
                     if head[slot].source == .beamClean,
                        let beamBest {
                         key -= Self.rerankBeamWeight
@@ -4400,7 +4426,8 @@ private var rerankWork: DispatchWorkItem?
             }
             PerfLog.recordRerankDetail(Self.rerankDetailText(
                 buffer: snapshot, context: context, meta: meta,
-                head: head, scores: scores, boosts: boosts,
+                head: head, scores: effectiveScores,
+                gramScores: gram, boosts: boosts,
                 pinned: pinned, order: order,
                 changed: order != self.candidates.map(\.text)))
             guard order != self.candidates.map(\.text) else {
@@ -4418,6 +4445,31 @@ private var rerankWork: DispatchWorkItem?
                     buffer: snapshot, top: order,
                     applied: applied)
                 self.refreshTopBar()
+            }
+        }
+        GramModel.shared.score(
+            context: context,
+            candidates: head.map(\.text)
+        ) { scores in
+            gramScores = scores
+            if let modelResult {
+                applyRerank(modelResult.0, modelResult.1)
+            }
+        }
+        if thermalSkip {
+            modelResult = (nil, "thermal")
+            if gramScores != nil {
+                applyRerank(nil, "thermal")
+            }
+        } else {
+            VimeMLReranker.shared.score(
+                context: context,
+                candidates: head.map(\.text)
+            ) { scores, meta in
+                modelResult = (scores, meta)
+                if gramScores != nil {
+                    applyRerank(scores, meta)
+                }
             }
         }
     }
@@ -4454,6 +4506,18 @@ private var rerankWork: DispatchWorkItem?
     private static let rerankExactWeight = 200.0
     private static let rerankBeamWeight = 200.0
     private static let rerankCorrectionWeight = 200.0
+
+    /// Gram collocation weight in the rerank blend
+    /// (blend += weight * gramScore, gramScore in [0, 2]).
+    /// Conservative first value: the verified error-case
+    /// gaps are 0.31-0.50 gram units, so 300 contributes
+    /// roughly 100-150 blend points -- enough to break
+    /// near-ties the engine and model leave, not enough to
+    /// overturn a clear frequency verdict alone. Fit it on
+    /// the replay set (the gram-weight sweep in
+    /// tools/replay_rerank.py over the g= field) once
+    /// enough device logs accumulate; do not tune by feel.
+    private static let rerankGramWeight = 300.0
 
     private static func rerankWeight(
         for source: Candidate.Source
@@ -4501,6 +4565,7 @@ private var rerankWork: DispatchWorkItem?
     private static func rerankDetailText(
         buffer: String, context: String, meta: String,
         head: [Candidate], scores: [Double?],
+        gramScores: [Double],
         boosts: [String: Int], pinned: [String],
         order: [String], changed: Bool
     ) -> String {
@@ -4541,16 +4606,23 @@ private var rerankWork: DispatchWorkItem?
                     penalty = rerankBeamWeight * max(0, best - logp
                         - rerankOverrideMargin)
                 }
+                let gramTerm = index < gramScores.count
+                    ? rerankGramWeight * gramScores[index] : 0
                 line += String(format: " m=%.2f bl=%.0f", logp,
                                logp * rerankWeight(
                                    for: candidate.source)
                                    + Double(candidate.score)
+                                   + gramTerm
                                    - penalty)
                 if penalty > 0 {
                     line += String(format: " ov=-%.0f", penalty)
                 }
             } else {
                 line += " m=-"
+            }
+            if index < gramScores.count {
+                line += String(format: " g=%.2f",
+                               gramScores[index])
             }
             if let boost = boosts[candidate.text], boost > 0 {
                 line += " L=\(boost)"

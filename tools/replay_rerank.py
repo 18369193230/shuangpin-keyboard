@@ -14,13 +14,15 @@ What it parses (Shared/PerfLog.swift + rerankDetailText):
       tier=<small|large|-> ctxTok=N prefix=N[(cut32)] sufMax=N \
       drop=A+B/<head> [pin=w1,w2]
     b<before>>a<after> <text> c<consumed> <exact|beam|fuzzy|corr|phrase> \
-        e=<engine score> m=<model logp>|m=- [bl=<blend>] [ov=-<penalty>] [L=<boost>]
+        e=<engine score> m=<model logp>|m=- [bl=<blend>] [ov=-<penalty>]
+        [g=<gram collocation score>] [L=<boost>]
   #<seq> <buffer> scores=nil <meta>     (counted, skipped)
 
 Replay mirrors KeyboardViewController.runRerank: candidates
 reorder only inside their (consumed, isCorrection) group, where
 fuzzy/corr are the correction lane and exact/beam/phrase are
-not; blend = e + w*m, beam sentences additionally pay
+not; blend = e + w*m + gram_w*g (gram_w=300 shipped, g absent
+in pre-gram logs counts as 0), beam sentences additionally pay
 w_override * max(0, bestBeamLogpInGroup - m - margin); pinned
 words (header pin=) are then moved into the top 3. Candidates
 with m=- keep their slot. Only the logged head (top 10) can
@@ -38,6 +40,9 @@ Parameter sweeps:
     whose new top-1 beats the engine top-1's blend by less than
     the gate is not applied at all (whole list stays engine
     order). This is a hypothetical gate, not shipped behaviour;
+  gram weight in {0,150,300,450,600} at w=200 (300 shipped;
+    entries logged before the gram model have no g= and are
+    unaffected by this sweep);
   head truncation {10,16}: 10 is the logged head and replays
     as-is; 16 cannot be simulated from this log -- candidates
     11-16 and their e/m are never recorded -- so it is reported
@@ -71,6 +76,7 @@ from collections import defaultdict
 CORRECTION_SOURCES = {"fuzzy", "corr"}
 SHIPPED_W = 200
 SHIPPED_MARGIN = 2.0
+SHIPPED_GRAM_W = 300
 
 HEADER_RE = re.compile(
     r'^#(\d+)\s+(\S+)\s+changed=(true|false)\s+'
@@ -82,6 +88,7 @@ CAND_RE = re.compile(
     r'(?:\s+m=(-?\d+(?:\.\d+)?|-))?'
     r'(?:\s+bl=(-?\d+(?:\.\d+)?))?'
     r'(?:\s+ov=(-?\d+(?:\.\d+)?))?'
+    r'(?:\s+g=(-?\d+(?:\.\d+)?))?'
     r'(?:\s+L=(\d+))?\s*$')
 SEG_RE = re.compile(
     r'^([a-z]+)\s+->\s+(?:rerank\[(applied|not-applied)\]:\s+)?(.+)$')
@@ -150,7 +157,9 @@ def parse_log(text):
                      else float(m.group(7)),
                 "bl": None if m.group(8) is None else float(m.group(8)),
                 "ov": None if m.group(9) is None else float(m.group(9)),
-                "boost": int(m.group(10)) if m.group(10) else 0,
+                "g": None if m.group(10) is None
+                     else float(m.group(10)),
+                "boost": int(m.group(11)) if m.group(11) else 0,
             })
     for entry in entries:
         entry["candidates"].sort(key=lambda c: c["before"])
@@ -193,24 +202,29 @@ def infer_picks(entries):
         entry["pick_how"] = "next-ctx-append"
 
 
-def blend_scores(entry, weight_for, override_w, margin):
+def blend_scores(entry, weight_for, override_w, margin,
+                 gram_w=SHIPPED_GRAM_W):
     """{candidate index: blend} for scored candidates.
     weight_for(source) -> model weight for that lane."""
     cands = entry["candidates"]
     groups = defaultdict(list)
     for idx, c in enumerate(cands):
-        if c["m"] is not None:
+        if c["m"] is not None or c["g"] is not None:
             groups[(c["consumed"],
                     c["source"] in CORRECTION_SOURCES)].append(idx)
     blends = {}
     for idxs in groups.values():
         beam_best = max((cands[i]["m"] for i in idxs
-                         if cands[i]["source"] == "beam"),
+                         if cands[i]["source"] == "beam"
+                         and cands[i]["m"] is not None),
                         default=None)
         for i in idxs:
             c = cands[i]
-            key = c["e"] + weight_for(c["source"]) * c["m"]
-            if c["source"] == "beam" and beam_best is not None:
+            key = (c["e"]
+                   + weight_for(c["source"]) * (c["m"] or 0)
+                   + gram_w * (c["g"] or 0))
+            if (c["source"] == "beam" and beam_best is not None
+                    and c["m"] is not None):
                 key -= override_w * max(
                     0.0, beam_best - c["m"] - margin)
             blends[i] = key
@@ -218,10 +232,12 @@ def blend_scores(entry, weight_for, override_w, margin):
 
 
 def replay_order(entry, weight_for, override_w=SHIPPED_W,
-                 margin=SHIPPED_MARGIN, gate=0):
+                 margin=SHIPPED_MARGIN, gate=0,
+                 gram_w=SHIPPED_GRAM_W):
     """Replayed candidate texts in order (logged head only)."""
     cands = entry["candidates"]
-    blends = blend_scores(entry, weight_for, override_w, margin)
+    blends = blend_scores(entry, weight_for, override_w,
+                          margin, gram_w)
     order = list(range(len(cands)))
     groups = defaultdict(list)
     for idx in blends:
@@ -257,7 +273,8 @@ def replay_order(entry, weight_for, override_w=SHIPPED_W,
 
 
 def evaluate(entries, weight_for, override_w=SHIPPED_W,
-             margin=SHIPPED_MARGIN, gate=0):
+             margin=SHIPPED_MARGIN, gate=0,
+             gram_w=SHIPPED_GRAM_W):
     """Changed rates over all entries; accuracy only over
     entries with an inferred pick."""
     changed = top_changed = 0
@@ -265,7 +282,7 @@ def evaluate(entries, weight_for, override_w=SHIPPED_W,
     for entry in entries:
         before = [c["text"] for c in entry["candidates"]]
         after = replay_order(entry, weight_for, override_w,
-                             margin, gate)
+                             margin, gate, gram_w)
         changed += int(after != before)
         top_changed += int(bool(after and before)
                            and after[0] != before[0])
@@ -331,7 +348,8 @@ def main():
             e["candidates"], key=lambda c: c["after"])]
         replayed = replay_order(e, lambda s: SHIPPED_W)
         match += int(logged == replayed)
-    print(f"baseline replay (w=200, margin=2) reproduces logged "
+    print(f"baseline replay (w=200, margin=2, gram_w=300) "
+          f"reproduces logged "
           f"order: {match}/{len(entries)}")
     results["baseline_match"] = [match, len(entries)]
 
@@ -382,6 +400,14 @@ def main():
         r = evaluate(entries, lambda s: SHIPPED_W, gate=gate)
         results["gate"][gate] = r
         print("  " + fmt_row(f"gate={gate}", r))
+
+    print("\ngram weight at w=200 (300 shipped; pre-gram "
+          "logs have no g= and do not move):")
+    results["gram_w"] = {}
+    for gw in (0, 150, 300, 450, 600):
+        r = evaluate(entries, lambda s: SHIPPED_W, gram_w=gw)
+        results["gram_w"][gw] = r
+        print("  " + fmt_row(f"gram_w={gw}", r))
 
     print("\nhead truncation:")
     r = evaluate(entries, lambda s: SHIPPED_W)

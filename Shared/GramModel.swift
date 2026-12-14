@@ -1,0 +1,448 @@
+import CryptoKit
+import Foundation
+
+/// Wanxiang grammar model (RIME-LMDG by amzxyz, CC BY 4.0),
+/// distilled offline from the 384MB upstream .gram into a
+/// ~55MB mmap hash table (tools/build_gram_distill.c):
+/// collocation fragments of length 3/4/6/7 above per-length
+/// value thresholds, common characters only. The host app
+/// downloads it into the App Group shared container like
+/// the VimeML package; the keyboard only mmaps it. Clean
+/// file pages are external/reclaimable, so resident cost is
+/// the pages actually touched, not the file size -- the
+/// same arrangement as wordfreq.bin and the overlay index,
+/// and the reason this also fits the 13 Pro Max.
+///
+/// Scoring: for each candidate character position, the best
+/// attested fragment ending at that position (lengths
+/// 3/4/6/7, spanning left context + candidate), value
+/// normalized by a per-length baseline and capped at 2,
+/// averaged over the candidate. A fragment ending at the
+/// position is what discriminates the character actually
+/// chosen there; max-over-all-substrings let context-heavy
+/// fragments shared by every candidate dominate. Verified
+/// offline against the distilled file: 打起字来 0.81 vs
+/// 打起自来 0.45, 什么来着 1.50 vs 什么来这 1.00,
+/// 那个什么来着 1.00 vs 那个身呢来转 0.00.
+enum GramInstaller {
+    /// Bump when the distilled file format or filter
+    /// changes; recorded in the shared suite so the
+    /// keyboard can tell a fresh install from a stale one.
+    static let gramVersion = 1
+
+    static var installedVersion: Int {
+        Settings.defaults.integer(
+            forKey: "gram_model_version")
+    }
+
+    static var fileURL: URL {
+        SharedContainer.modelDirectory()
+            .appendingPathComponent("wanxiang-gram-v1.bin")
+    }
+
+    static var isInstalled: Bool {
+        installedVersion >= gramVersion
+            && FileManager.default.fileExists(
+                atPath: fileURL.path)
+    }
+
+    enum Progress {
+        case downloading(Double)
+        case installing
+        case done
+        case failed(String)
+    }
+
+    private static let packageURL = URL(
+        string: "https://model.jtcdm.xyz/wanxiang-gram-v1.bin")!
+    private static let packageSHA256 =
+        "448278b82e1ec01c72c957188c3911a2bf65e1999ec8ef87f772d04b9fe16c01"
+
+    private static let queue = DispatchQueue(
+        label: "shuangpin.gram-installer", qos: .userInitiated,
+        autoreleaseFrequency: .workItem)
+    private static var installing = false
+    private static let installingLock = NSLock()
+
+    /// Download + install into the shared container.
+    /// Progress fires on the main queue. One install at a
+    /// time, mirroring ModelInstaller.
+    static func install(
+        progress: @escaping (Progress) -> Void
+    ) {
+        installingLock.lock()
+        let busy = installing
+        if !busy { installing = true }
+        installingLock.unlock()
+        guard !busy else {
+            DispatchQueue.main.async {
+                progress(.failed("正在下载中，请稍候"))
+            }
+            return
+        }
+        let report: (Progress) -> Void = { value in
+            DispatchQueue.main.async { progress(value) }
+        }
+        queue.async {
+            defer {
+                installingLock.lock()
+                installing = false
+                installingLock.unlock()
+            }
+            do {
+                try downloadAndInstall(report: report)
+                report(.done)
+            } catch {
+                report(.failed(String(describing: error)))
+            }
+        }
+    }
+
+    private static func downloadAndInstall(
+        report: @escaping (Progress) -> Void
+    ) throws {
+        let dir = SharedContainer.modelDirectory()
+        try FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        report(.downloading(0))
+        let downloaded = try download(report: report)
+        defer {
+            try? FileManager.default.removeItem(at: downloaded)
+        }
+        report(.installing)
+        guard try sha256Hex(ofFileAt: downloaded)
+                == packageSHA256 else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        // Swap only after the hash verifies. The keyboard
+        // may hold the old file mapped; replacing the path
+        // does not disturb the mapping, and it reopens on
+        // next appear when the recorded version changes.
+        let staging = dir.appendingPathComponent(
+            ".wanxiang-gram-v1.bin.staging")
+        try? FileManager.default.removeItem(at: staging)
+        try FileManager.default.copyItem(
+            at: downloaded, to: staging)
+        try? FileManager.default.removeItem(at: fileURL)
+        try FileManager.default.moveItem(
+            at: staging, to: fileURL)
+        Settings.defaults.set(
+            gramVersion, forKey: "gram_model_version")
+    }
+
+    /// Blocking download on the installer queue, bridging
+    /// URLSession delegate callbacks (progress + the
+    /// move-out-of-temp-location requirement). Same shape
+    /// as ModelInstaller's, with a longer resource timeout
+    /// for the 55MB file.
+    private static func download(
+        report: @escaping (Progress) -> Void
+    ) throws -> URL {
+        let semaphore = DispatchSemaphore(value: 0)
+        var result: Result<URL, Error>?
+        let delegate = DownloadDelegate(
+            directory: SharedContainer.modelDirectory(),
+            report: report
+        ) { outcome in
+            result = outcome
+            semaphore.signal()
+        }
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 300
+        let session = URLSession(
+            configuration: config, delegate: delegate,
+            delegateQueue: nil)
+        let task = session.downloadTask(with: packageURL)
+        task.resume()
+        if semaphore.wait(timeout: .now() + 310) == .timedOut {
+            task.cancel()
+            session.invalidateAndCancel()
+            throw CocoaError(.fileReadUnknown)
+        }
+        session.invalidateAndCancel()
+        return try result!.get()
+    }
+
+    private final class DownloadDelegate: NSObject,
+        URLSessionDownloadDelegate {
+        private let directory: URL
+        private let report: (Progress) -> Void
+        private let finish: (Result<URL, Error>) -> Void
+        private var finished = false
+        private let lock = NSLock()
+
+        init(directory: URL,
+             report: @escaping (Progress) -> Void,
+             finish: @escaping (Result<URL, Error>) -> Void) {
+            self.directory = directory
+            self.report = report
+            self.finish = finish
+        }
+
+        private func complete(_ result: Result<URL, Error>) {
+            lock.lock()
+            let already = finished
+            finished = true
+            lock.unlock()
+            if !already { finish(result) }
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            downloadTask: URLSessionDownloadTask,
+            didWriteData bytesWritten: Int64,
+            totalBytesWritten: Int64,
+            totalBytesExpectedToWrite: Int64
+        ) {
+            guard totalBytesExpectedToWrite > 0 else { return }
+            report(.downloading(
+                Double(totalBytesWritten)
+                    / Double(totalBytesExpectedToWrite)))
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            downloadTask: URLSessionDownloadTask,
+            didFinishDownloadingTo location: URL
+        ) {
+            do {
+                try FileManager.default.createDirectory(
+                    at: directory,
+                    withIntermediateDirectories: true)
+                let target = directory.appendingPathComponent(
+                    "gram-package.bin")
+                try? FileManager.default.removeItem(at: target)
+                try FileManager.default.moveItem(
+                    at: location, to: target)
+                complete(.success(target))
+            } catch {
+                complete(.failure(error))
+            }
+        }
+
+        func urlSession(
+            _ session: URLSession, task: URLSessionTask,
+            didCompleteWithError error: Error?
+        ) {
+            if let error { complete(.failure(error)) }
+        }
+    }
+
+    /// SHA-256 of a file in 1MB chunks, never whole-file.
+    private static func sha256Hex(ofFileAt url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let chunk = handle.readData(ofLength: 1 << 20)
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize()
+            .map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// Read-only mmap access to the distilled gram table.
+/// All state is confined to `queue`; scoring runs there so
+/// cold page faults never stall the main thread, and the
+/// completion fires on the main queue like the model
+/// reranker's. Fails closed: any missing/corrupt file
+/// scores as unavailable and candidates keep engine order.
+final class GramModel {
+    static let shared = GramModel()
+
+    private let queue = DispatchQueue(
+        label: "shuangpin.gram", qos: .userInitiated,
+        autoreleaseFrequency: .workItem)
+    private var data: Data?
+    private var slotCount: UInt64 = 0
+    private var loadedVersion: Int?
+    private var loadFailedVersion: Int?
+
+    private init() {}
+
+    /// Drop the mapping when the host app installed a new
+    /// version; the next score reopens lazily. Cheap suite
+    /// read when nothing changed, called on appear.
+    func reloadIfChanged() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            if self.loadedVersion != nil,
+               self.loadedVersion
+                   != GramInstaller.installedVersion {
+                self.data = nil
+                self.slotCount = 0
+                self.loadedVersion = nil
+                self.loadFailedVersion = nil
+            }
+        }
+    }
+
+    /// Per-candidate gram scores in [0, 2], or [] when the
+    /// gram file is not installed / fails validation.
+    /// Completion runs on the main queue.
+    func score(context: String, candidates: [String],
+               completion: @escaping ([Double]) -> Void) {
+        queue.async { [weak self] in
+            guard let self else {
+                DispatchQueue.main.async { completion([]) }
+                return
+            }
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let scores = self.scoreLocked(
+                context: context, candidates: candidates)
+            let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+            PerfLog.gramLine = scores.isEmpty
+                ? "gram: n/a"
+                : String(
+                    format: "gram: n=%d %.2fms mem=%.1fMB top=%.2f",
+                    scores.count, ms, PerfLog.footprintMB(),
+                    scores.max() ?? 0)
+            DispatchQueue.main.async { completion(scores) }
+        }
+    }
+
+    private func scoreLocked(
+        context: String, candidates: [String]
+    ) -> [Double] {
+        guard ensureLoaded(), let data else { return [] }
+        let contextTail = Array(context.suffix(6))
+        return data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return [] }
+            let bytes = base.assumingMemoryBound(
+                to: UInt8.self)
+            return candidates.map { candidate in
+                Self.gramScore(
+                    contextTail: contextTail,
+                    candidate: Array(candidate),
+                    bytes: bytes, slotCount: slotCount)
+            }
+        }
+    }
+
+    private func ensureLoaded() -> Bool {
+        if data != nil { return true }
+        let version = GramInstaller.installedVersion
+        guard version >= GramInstaller.gramVersion,
+              loadFailedVersion != version else { return false }
+        do {
+            let mapped = try Data(
+                contentsOf: GramInstaller.fileURL,
+                options: .alwaysMapped)
+            guard mapped.count > 64,
+                  String(decoding: mapped.prefix(8),
+                         as: UTF8.self) == "SPGRAM01"
+            else { throw CocoaError(.fileReadCorruptFile) }
+            let slots = mapped.withUnsafeBytes { raw -> UInt64 in
+                guard let base = raw.baseAddress else { return 0 }
+                var value: UInt64 = 0
+                for i in 0..<8 {
+                    value |= UInt64(base.load(
+                        fromByteOffset: 16 + i,
+                        as: UInt8.self)) << (8 * i)
+                }
+                return value
+            }
+            guard slots > 0,
+                  UInt64(mapped.count) == 64 + slots * 4
+            else { throw CocoaError(.fileReadCorruptFile) }
+            data = mapped
+            slotCount = slots
+            loadedVersion = version
+            return true
+        } catch {
+            // One attempt per installed version: a corrupt
+            // file must not be re-mapped on every rerank.
+            loadFailedVersion = version
+            return false
+        }
+    }
+
+    /// Mean over candidate positions of the best fragment
+    /// ending at that position (see file header). Fragment
+    /// lengths 3/4/6/7 match the distilled filter; length 5
+    /// was dropped at distill time and is never queried.
+    private static func gramScore(
+        contextTail: [Character], candidate: [Character],
+        bytes: UnsafePointer<UInt8>, slotCount: UInt64
+    ) -> Double {
+        guard !candidate.isEmpty else { return 0 }
+        let combined = contextTail + candidate
+        var sum = 0.0
+        for position in contextTail.count..<combined.count {
+            var best = 0.0
+            for length in [3, 4, 6, 7] {
+                let start = position - length + 1
+                guard start >= 0 else { continue }
+                let fragment = combined[start...position]
+                if let value = lookup(
+                    fragment: fragment, bytes: bytes,
+                    slotCount: slotCount) {
+                    best = max(best, value - baseline(length))
+                }
+            }
+            sum += min(max(best, 0), 2)
+        }
+        return sum / Double(candidate.count)
+    }
+
+    /// Per-length value baselines: upstream values carry a
+    /// length bonus (length-4 fragments cluster at 16-18.4,
+    /// length-3 at 13-16), so raw values are not comparable
+    /// across lengths. Baselines sit near each length's
+    /// cluster floor, leaving a 0-2.5 discriminative range.
+    private static func baseline(_ length: Int) -> Double {
+        switch length {
+        case 3: return 12.5
+        case 4: return 16.0
+        case 6: return 17.5
+        case 7: return 20.0
+        default: return 99
+        }
+    }
+
+    /// Hash-table probe. Slot layout and hash must match
+    /// tools/build_gram_distill.c exactly: FNV-1a 64 over
+    /// the fragment UTF-8 bytes, splitmix64 finalizer,
+    /// index = h % slotCount, fingerprint = top 20 bits,
+    /// slot = fingerprint << 12 | value*100. A 20-bit
+    /// fingerprint keeps false hits around 2e-6 per lookup
+    /// (measured 7 hits / 200k random fragments, true
+    /// fragments included).
+    private static func lookup(
+        fragment: ArraySlice<Character>,
+        bytes: UnsafePointer<UInt8>, slotCount: UInt64
+    ) -> Double? {
+        var hash: UInt64 = 14695981039346656037
+        for character in fragment {
+            for byte in String(character).utf8 {
+                hash ^= UInt64(byte)
+                hash &*= 1099511628211
+            }
+        }
+        hash ^= hash >> 30
+        hash &*= 0xbf58476d1ce4e5b9
+        hash ^= hash >> 27
+        hash &*= 0x94d049bb133111eb
+        hash ^= hash >> 31
+        var fingerprint = UInt32(hash >> 44)
+        if fingerprint == 0 { fingerprint = 1 }
+        var index = hash % slotCount
+        // Bounded probe: a corrupt table must not loop.
+        for _ in 0..<slotCount {
+            let offset = 64 + Int(index) * 4
+            let slot = UInt32(bytes[offset])
+                | UInt32(bytes[offset + 1]) << 8
+                | UInt32(bytes[offset + 2]) << 16
+                | UInt32(bytes[offset + 3]) << 24
+            if slot == 0 { return nil }
+            if slot >> 12 == fingerprint {
+                return Double(slot & 0xFFF) / 100.0
+            }
+            index = (index + 1) % slotCount
+        }
+        return nil
+    }
+}

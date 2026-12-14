@@ -2888,6 +2888,21 @@ final class Engine {
                 for row in exactRows.dropFirst(5) {
                     add(row.0, buffer.count, row.1)
                 }
+                // Beam sentences past the merged lane ride
+                // the tail: exact order is untouched, but
+                // the rerank head (top 16) can now reach a
+                // sentence the engine ranked 6th-16th and
+                // promote it through the gate when model +
+                // gram agree it belongs. Without this the
+                // wider dp pool changed nothing the rerank
+                // could see.
+                // (add() dedups the ones already placed in
+                // the merged lane, which may hold fewer than
+                // 5 clean sentences when corrections merge.)
+                for sentence in sentences {
+                    add(sentence.0, buffer.count, sentence.1,
+                        source: .beamClean)
+                }
                 for row in fuzzyRows {
                     add(row.0, buffer.count, row.1, source: .fuzzy)
                 }
@@ -3533,9 +3548,11 @@ final class Engine {
     /// ~2.6x the clean expansions per keystroke. Unified measures
     /// 2463 vs 1540 expansions/sentence (1.60x, eval_rank.py
     /// --inject; 2603 vs 1629 on 3+ syllables, same ratio).
-    /// Pruning: correction on keeps 32 clean + 8 corrected per
+    /// Pruning: correction on keeps 32 clean + 4 corrected per
     /// landing position so an early correction is not pruned
-    /// away; correction off keeps the original 40 clean.
+    /// away; correction off keeps 32 clean. The final clean
+    /// list keeps 16 sentences: the merged lane shows 5, the
+    /// rest ride the candidate tail for the rerank head.
     /// Clean rows carry codeBoost and learned phrases; corrected
     /// rows carry neither (the word was learned, if at all, under
     /// its correct code, not the mistyped segment code).
@@ -3707,13 +3724,19 @@ final class Engine {
                         .sorted { $0.0 > $1.0 }
                     let corr = dp[i + 1].filter { $0.4 }
                         .sorted { $0.0 > $1.0 }
-                    // Beam width halved (32+8 -> 16+4): eval
-                    // top1/top5 unchanged, typo recovery 78->75/129.
-                    dp[i + 1] = Array(clean.prefix(16))
+                    // Clean pool back to 32 (was halved to
+                    // 16+4 for speed): the gram + model rerank
+                    // can only rescue a sentence that survived
+                    // pruning, and 打起字来 never reached the
+                    // candidate list at 16. Corrected stays 4:
+                    // typo recovery was 75/129 at 16+4 vs
+                    // 78/129 at 32+8, and the corrected lane
+                    // is not what the wider clean pool feeds.
+                    dp[i + 1] = Array(clean.prefix(32))
                         + Array(corr.prefix(4))
                 } else {
                     dp[i + 1] = Array(dp[i + 1]
-                        .sorted { $0.0 > $1.0 }.prefix(20))
+                        .sorted { $0.0 > $1.0 }.prefix(32))
                 }
             }
         }
@@ -3735,7 +3758,7 @@ final class Engine {
                     $0.1) }
             .sorted { $0.0 > $1.0 }.filter {
                 !$0.1.isEmpty && seenClean.insert($0.1).inserted
-            }.prefix(5).map { ($0.1, $0.0) }
+            }.prefix(16).map { ($0.1, $0.0) }
         var seenCorr = Set<String>()
         let corrected = dp[syllables].filter { $0.4 }
             .sorted { $0.0 > $1.0 }
