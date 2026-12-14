@@ -9,6 +9,12 @@ private final class CandidateButton: UIButton {
     /// Word whose personal frequency a long press resets. Nil for
     /// punctuation/calc/paste buttons sharing the strip.
     var resetWord: String?
+    /// Expand-grid pooled buttons only: the width
+    /// constraint created on first use, whose constant
+    /// is updated on reuse. Adding a fresh width/height
+    /// pair per rebuild (the old code, on fresh buttons)
+    /// would accumulate constraints on a pooled button.
+    var expandWidthConstraint: NSLayoutConstraint?
     /// Set when long-press reset fired, so the expanded grid's
     /// touchUpInside action does not also select the word on release.
     var didLongPressReset = false
@@ -385,6 +391,26 @@ private var rerankWork: DispatchWorkItem?
     private weak var lettersReturnButton: KeyButton?
     private weak var numbersReturnButton: KeyButton?
     private var stripButtons: [CandidateButton] = []
+    /// Expand-grid pools. Every grid rebuild (each
+    /// keystroke while expanded, each filter/tab tap)
+    /// used to allocate a fresh CandidateButton + long-
+    /// press recognizer per candidate (up to ~200 with
+    /// prefix partials), fresh row stacks, separators
+    /// and sidebar buttons, then free the previous set
+    /// -- the largest repeated alloc/free cycle on the
+    /// typing path, interleaved with resident model /
+    /// dictionary allocations. Pools are retained only
+    /// while the view tree lives: tearDownViewTree and
+    /// a full memory trim (grid closed) drop them, so a
+    /// retained idle controller holds none of this.
+    private var expandButtonPool: [CandidateButton] = []
+    private var expandRowPool: [UIStackView] = []
+    private var expandSeparatorPool: [UIView] = []
+    private var expandSidebarPool: [UIButton] = []
+    private var expandButtonCursor = 0
+    private var expandRowCursor = 0
+    private var expandSeparatorCursor = 0
+    private var expandSidebarCursor = 0
     private var stripPanStartOffset: CGFloat = 0
     private weak var numberSymbolScroll: UIScrollView?
     private var symbolPanStartOffset: CGFloat = 0
@@ -592,6 +618,13 @@ private var rerankWork: DispatchWorkItem?
             $0.removeFromSuperview()
         }
         expandSidebar.subviews.forEach { $0.removeFromSuperview() }
+        // Expand pools die with the tree (see pool note):
+        // a retained controller must not keep ~200 pooled
+        // candidate buttons alive off-screen.
+        expandButtonPool = []
+        expandRowPool = []
+        expandSeparatorPool = []
+        expandSidebarPool = []
         // Toolbar / punctuation children (recreated by
         // setupTopBar on rebuild).
         toolbarStack.arrangedSubviews.forEach {
@@ -647,10 +680,19 @@ private var rerankWork: DispatchWorkItem?
                 }
                 root.subviews.forEach { $0.removeFromSuperview() }
             }
+            // Return the detached tree's arena pages:
+            // teardown on disappear already relieves, but
+            // a controller deiniting without a final
+            // disappear (or after it) left its freed tree
+            // sitting in the arena.
             if Thread.isMainThread {
                 detach()
+                malloc_zone_pressure_relief(nil, 0)
             } else {
-                DispatchQueue.main.async(execute: detach)
+                DispatchQueue.main.async {
+                    detach()
+                    malloc_zone_pressure_relief(nil, 0)
+                }
             }
         }
         if countedLive { PerfLog.liveControllers -= 1 }
@@ -781,6 +823,15 @@ private var rerankWork: DispatchWorkItem?
                 numbersPanel?.removeFromSuperview()
                 numbersPanel = nil
                 numbersReturnButton = nil
+            }
+            // Idle expand pools are reclaimable under
+            // pressure; an open grid keeps its buttons.
+            // Rebuilt (re-pooled) on next expansion.
+            if !candidateExpanded {
+                expandButtonPool = []
+                expandRowPool = []
+                expandSeparatorPool = []
+                expandSidebarPool = []
             }
             // Retained idle controllers (other host
             // apps' sessions) hold whole view trees;
@@ -1321,6 +1372,88 @@ private var rerankWork: DispatchWorkItem?
         refreshTopBar()
     }
 
+
+    // MARK: - Expand-grid pools (see expandButtonPool)
+
+    @objc private func expandSidebarTapped(_ sender: UIButton) {
+        expandFilterConsumed = sender.tag
+        refreshTopBar()
+    }
+
+    private func nextExpandSidebarButton() -> UIButton {
+        if expandSidebarCursor < expandSidebarPool.count {
+            let button = expandSidebarPool[expandSidebarCursor]
+            expandSidebarCursor += 1
+            return button
+        }
+        let button = UIButton(type: .system)
+        button.titleLabel?.font = .systemFont(ofSize: 16)
+        button.setTitleColor(.label, for: .normal)
+        button.titleLabel?.adjustsFontSizeToFitWidth = true
+        // Target-action with the consumed count in tag:
+        // a fresh UIAction per rebuild would stack on a
+        // pooled button (no remove-all API).
+        button.addTarget(self,
+                         action: #selector(expandSidebarTapped(_:)),
+                         for: .touchUpInside)
+        expandSidebarPool.append(button)
+        expandSidebarCursor += 1
+        return button
+    }
+
+    private func nextExpandRow() -> UIStackView {
+        if expandRowCursor < expandRowPool.count {
+            let row = expandRowPool[expandRowCursor]
+            expandRowCursor += 1
+            return row
+        }
+        let row = UIStackView()
+        row.axis = .horizontal
+        row.spacing = 0
+        row.alignment = .center
+        expandRowPool.append(row)
+        expandRowCursor += 1
+        return row
+    }
+
+    private func nextExpandSeparator(
+        gridWidth: CGFloat) -> UIView {
+        let separator: UIView
+        if expandSeparatorCursor < expandSeparatorPool.count {
+            separator = expandSeparatorPool[expandSeparatorCursor]
+            // Width tracks the grid (rotation); replace
+            // the old width constraint instead of stacking
+            // a new one on the pooled view each rebuild.
+            separator.constraints
+                .filter { $0.firstAttribute == .width }
+                .forEach { $0.isActive = false }
+        } else {
+            separator = UIView()
+            separator.backgroundColor = UIColor.separator
+            separator.heightAnchor.constraint(
+                equalToConstant: 0.5).isActive = true
+            expandSeparatorPool.append(separator)
+        }
+        expandSeparatorCursor += 1
+        separator.widthAnchor.constraint(
+            equalToConstant: gridWidth).isActive = true
+        return separator
+    }
+
+    private func nextExpandButton() -> CandidateButton {
+        if expandButtonCursor < expandButtonPool.count {
+            let button = expandButtonPool[expandButtonCursor]
+            expandButtonCursor += 1
+            return button
+        }
+        let button = makeCandidateButton()
+        button.heightAnchor.constraint(
+            equalToConstant: 50).isActive = true
+        expandButtonPool.append(button)
+        expandButtonCursor += 1
+        return button
+    }
+
     /// Expanded candidate grid (下拉选词): all candidates laid out in
     /// rows over the keyboard area instead of one long horizontal strip.
     private func refreshExpandOverlay() {
@@ -1440,7 +1573,19 @@ private var rerankWork: DispatchWorkItem?
         }
         if !rest.isEmpty { pairs.append(rest) }
         expandCodeLabel.text = pairs.joined(separator: "'")
-        expandStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        // Empty old rows before reuse so pooled buttons
+        // are never still arranged in a previous row when
+        // handed out again; rows/separators/buttons all
+        // stay in their pools.
+        for arranged in expandStack.arrangedSubviews {
+            (arranged as? UIStackView)?.arrangedSubviews
+                .forEach { $0.removeFromSuperview() }
+            arranged.removeFromSuperview()
+        }
+        expandButtonCursor = 0
+        expandRowCursor = 0
+        expandSeparatorCursor = 0
+        expandSidebarCursor = 0
         // Left sidebar: 全部 + one entry per syllable; tapping a syllable
         // filters to candidates covering up to that syllable.
         expandSidebar.subviews.forEach { $0.removeFromSuperview() }
@@ -1449,21 +1594,15 @@ private var rerankWork: DispatchWorkItem?
         let sidebarItemHeight: CGFloat = 42
         for (itemIndex, title) in sidebarItems.enumerated() {
             let consumed = itemIndex * 2
-            let button = UIButton(type: .system)
+            let button = nextExpandSidebarButton()
             button.setTitle(title, for: .normal)
-            button.titleLabel?.font = .systemFont(ofSize: 16)
-            button.setTitleColor(.label, for: .normal)
+            button.tag = consumed
             button.backgroundColor = expandFilterConsumed == consumed
                 ? UIColor.systemGray4
                 : UIColor(white: 0, alpha: 0.01)
-            button.titleLabel?.adjustsFontSizeToFitWidth = true
             button.frame = CGRect(
                 x: 0, y: CGFloat(itemIndex) * sidebarItemHeight,
                 width: 64, height: sidebarItemHeight)
-            button.addAction(UIAction { [weak self] _ in
-                self?.expandFilterConsumed = consumed
-                self?.refreshTopBar()
-            }, for: .touchUpInside)
             expandSidebar.addSubview(button)
         }
         expandSidebar.contentSize = CGSize(
@@ -1516,13 +1655,8 @@ private var rerankWork: DispatchWorkItem?
             guard let row = currentRow else { return }
             rowCount += 1
             self.expandStack.addArrangedSubview(row)
-            let separator = UIView()
-            separator.backgroundColor = UIColor.separator
-            separator.heightAnchor.constraint(
-                equalToConstant: 0.5).isActive = true
-            separator.widthAnchor.constraint(
-                equalToConstant: gridWidth).isActive = true
-            self.expandStack.addArrangedSubview(separator)
+            self.expandStack.addArrangedSubview(
+                self.nextExpandSeparator(gridWidth: gridWidth))
             currentRow = nil
             usedWidth = 0
         }
@@ -1541,13 +1675,20 @@ private var rerankWork: DispatchWorkItem?
                 flushRow()
             }
             if currentRow == nil {
-                let row = UIStackView()
-                row.axis = .horizontal
-                row.spacing = 0
-                row.alignment = .center
-                currentRow = row
+                currentRow = nextExpandRow()
             }
-            let button = candidateButton(title: candidate.text)
+            // Pooled button, reconfigured in full: every
+            // property a previous grid cell mutated
+            // (title, font, color, insets, shrink, reset
+            // word, long-press flag, handler below) is
+            // reset here so reuse cannot leak stale state.
+            // Touch contract (14pt / 0.49s / suppressTap /
+            // 1% fill) is untouched.
+            let button = nextExpandButton()
+            styleStripButton(button, title: candidate.text,
+                             green: false, semibold: false)
+            button.resetWord = candidate.text
+            button.didLongPressReset = false
             // Whole cell must be a real touch surface, not just
             // the glyphs: invisible 1% fill over the full cell,
             // no visible border.
@@ -1584,10 +1725,16 @@ private var rerankWork: DispatchWorkItem?
                     self.selectCandidate(candidate)
                 }
             }
-            button.widthAnchor.constraint(
-                equalToConstant: cellWidth).isActive = true
-            button.heightAnchor.constraint(
-                equalToConstant: 50).isActive = true
+            if let width = button.expandWidthConstraint {
+                width.constant = cellWidth
+            } else {
+                let width = button.widthAnchor.constraint(
+                    equalToConstant: cellWidth)
+                width.isActive = true
+                button.expandWidthConstraint = width
+            }
+            // Height constraint installed once at pool
+            // creation (nextExpandButton).
             currentRow?.addArrangedSubview(button)
             usedWidth += cellWidth
         }
@@ -1617,9 +1764,23 @@ private var rerankWork: DispatchWorkItem?
     }
 
     /// Flat monochrome toolbar icon (SF Symbol), no emoji.
+    /// Rendered settings logo per appearance, cached
+    /// process-wide: setupTopBar re-runs on every view-
+    /// tree rebuild (each appear after teardown) and
+    /// re-rendering allocated a renderer + bitmap each
+    /// time for an identical 33.6pt image.
+    private static var settingsLogoCache: [Bool: UIImage] = [:]
+
     private func updateSettingsLogo() {
         guard let settingsButton else { return }
         let dark = traitCollection.userInterfaceStyle == .dark
+        if let cached = Self.settingsLogoCache[dark] {
+            settingsButton.setImage(cached, for: .normal)
+            settingsButton.imageView?.contentMode = .scaleAspectFill
+            settingsButton.clipsToBounds = true
+            settingsButton.imageEdgeInsets = .zero
+            return
+        }
         if let raw = UIImage(named: dark ? "logo-dark" : "logo-light") {
             let size = CGSize(width: 33.6, height: 33.6)
             let image = UIGraphicsImageRenderer(size: size).image { context in
@@ -1630,8 +1791,9 @@ private var rerankWork: DispatchWorkItem?
                 context.cgContext.clip()
                 raw.draw(in: rect)
             }
-            settingsButton.setImage(
-                image.withRenderingMode(.alwaysOriginal), for: .normal)
+            let rendered = image.withRenderingMode(.alwaysOriginal)
+            Self.settingsLogoCache[dark] = rendered
+            settingsButton.setImage(rendered, for: .normal)
             settingsButton.imageView?.contentMode = .scaleAspectFill
             settingsButton.clipsToBounds = true
             settingsButton.imageEdgeInsets = .zero
@@ -2124,13 +2286,6 @@ private var rerankWork: DispatchWorkItem?
         return button
     }
 
-    private func candidateButton(title: String) -> CandidateButton {
-        let button = makeCandidateButton()
-        styleStripButton(button, title: title, green: false, semibold: false)
-        button.resetWord = title
-        return button
-    }
-
     /// Replace the typed expression in the text field with the candidate.
     private func selectCalcCandidate(_ title: String) {
         for _ in calcBuffer { textDocumentProxy.deleteBackward() }
@@ -2216,6 +2371,16 @@ private var rerankWork: DispatchWorkItem?
             ? 0 : PerfLog.footprintMB()
         let closingClipboard = panel == .clipboard
             && newPanel != .clipboard
+        // Leaving any heavy panel frees its whole tree
+        // below (symbols/emoji/settings/clipboard are
+        // built fresh per open). Only clipboard used to
+        // return those arena pages; the others sat in
+        // the arena as fragmentation. Heavy-panel closes
+        // are not the typing hot path (letters<->numbers
+        // still never sweeps), so relieve on all of them
+        // in the next-runloop snapshot below.
+        let closingHeavy = heavyPanelView != nil
+            && panel != newPanel
         if closingClipboard {
             ClipboardStore.shared.unload()
         }
@@ -2311,12 +2476,13 @@ private var rerankWork: DispatchWorkItem?
         refreshTopBar()
         // Snapshot after the old panel is out of the tree;
         // next runloop so its deallocation has landed.
-        // Closing the clipboard is the one switch that
-        // drops a decoded history, so it also returns the
-        // arena pages; other switches do not sweep.
+        // Closing a heavy panel drops its tree (and, for
+        // clipboard, the decoded history), so it returns
+        // the arena pages; letters<->numbers switches,
+        // which only hide/show cached panels, do not.
         let label = "\(newPanel)"
         DispatchQueue.main.async {
-            if closingClipboard {
+            if closingHeavy {
                 malloc_zone_pressure_relief(nil, 0)
             }
             PerfLog.recordPanel(label, phase: "after")

@@ -2,12 +2,41 @@ import UIKit
 
 // MARK: - Emoji panel
 
+private final class EmojiCell: UICollectionViewCell {
+    let label = UILabel()
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        label.font = .systemFont(ofSize: 30)
+        label.textAlignment = .center
+        label.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.topAnchor.constraint(equalTo: contentView.topAnchor),
+            label.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+            label.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            label.trailingAnchor.constraint(equalTo: contentView.trailingAnchor)
+        ])
+    }
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        label.text = nil
+    }
+}
+
 final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionViewDelegateFlowLayout {
     var onPick: ((String) -> Void)?
     var onBack: (() -> Void)?
     var onDelete: (() -> Void)?
 
-    private let categories: [(icon: String, title: String, emojis: [String])] = [
+    // Static: building this per panel open allocated
+    // ~1000 one-emoji Strings (Array(...).map) that were
+    // freed on close, interleaved with the resident
+    // keyboard/model allocations -- pure arena churn.
+    // The table never changes; recents stay dynamic.
+    private static let categories: [(icon: String, title: String, emojis: [String])] = [
         ("clock", "最近使用", []),
         ("face.smiling", "表情符号与人物", Array("😀😁😂🤣😊😍😘😎🤔😴😭😱🥺😤😡🙂🙃😉😌😋😛😜🤪😝🤑🤗🤭🫢🫣🤫🤔🫡🤐🤨😐😑😶🫥😏😒🙄😬🤥🫨🙂‍↔️🙂‍↕️😌😔😪🤤😴😷🤒🤕🤢🤮🤧🥵🥶🥴😵🤯🤠🥳🥸😎🤓🧐😕🫤😟🙁☹️😮😯😲😳🥺🥹😦😧😨😰😥😢😭😱😖😣😞😓😩😫🥱😤😡😠🤬😈👿💀☠️💩🤡👹👺👻👽👾🤖😺😸😹😻😼😽🙀😿😾🙈🙉🙊").map { String($0) }),
         ("pawprint", "动物与自然", Array("🐶🐱🐭🐹🐰🦊🐻🐼🐨🐯🦁🐮🐷🐸🐵🙈🙉🙊🐒🐔🐧🐦🐤🦆🦅🦉🦇🐺🐗🐴🦄🐝🪱🐛🦋🐌🐞🐜🦟🦗🕷️🦂🐢🐍🦎🦖🦕🐙🦑🦐🦞🦀🐡🐠🐟🐬🐳🐋🦈🐊🐅🐆🦓🦍🦧🐘🦛🦏🐪🐫🦒🦘🦬🐃🐂🐄🐎🐖🐏🐑🦙🐐🦌🐕🐩🦮🐕‍🦺🐈🐈‍⬛🪶🐓🦃🦤🦚🦜🦢🦩🕊️🐇🦝🦨🦡🦦🦥🐁🐀🐿️🦔🌵🎄🌲🌳🌴🪵🌱🌿☘️🍀🎍🪴🎋🍃🍂🍁🍄🐚🪨🌾💐🌷🌹🥀🌺🌸🌼🌻").map { String($0) }),
@@ -24,7 +53,7 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
         set { UserDefaults.standard.set(newValue, forKey: "recent_emojis") }
     }
     private var currentEmojis: [String] {
-        selectedCategory == 0 ? recents : categories[selectedCategory].emojis
+        selectedCategory == 0 ? recents : Self.categories[selectedCategory].emojis
     }
 
     private let titleLabel = UILabel()
@@ -48,7 +77,7 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
         collectionView.backgroundColor = .clear
         collectionView.dataSource = self
         collectionView.delegate = self
-        collectionView.register(UICollectionViewCell.self, forCellWithReuseIdentifier: "emoji")
+        collectionView.register(EmojiCell.self, forCellWithReuseIdentifier: "emoji")
         collectionView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(collectionView)
 
@@ -70,7 +99,7 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
         delete.widthAnchor.constraint(equalToConstant: 52).isActive = true
 
         var barViews: [UIView] = [back]
-        for (index, category) in categories.enumerated() {
+        for (index, category) in Self.categories.enumerated() {
             let button = UIButton(type: .system)
             button.setImage(UIImage(systemName: category.icon), for: .normal)
             button.tag = index
@@ -109,7 +138,7 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
 
     private func selectCategory(_ index: Int) {
         selectedCategory = index
-        titleLabel.text = categories[index].title
+        titleLabel.text = Self.categories[index].title
         for (i, button) in categoryButtons.enumerated() {
             button.tintColor = i == index ? .label : .tertiaryLabel
             button.backgroundColor = i == index
@@ -133,13 +162,14 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
 
     func collectionView(_ collectionView: UICollectionView,
                         cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
-        let cell = collectionView.dequeueReusableCell(withReuseIdentifier: "emoji", for: indexPath)
-        cell.contentView.subviews.forEach { $0.removeFromSuperview() }
-        let label = UILabel(frame: cell.contentView.bounds)
-        label.text = currentEmojis[indexPath.item]
-        label.font = .systemFont(ofSize: 30)
-        label.textAlignment = .center
-        cell.contentView.addSubview(label)
+        // Reused cell with a persistent label: the old
+        // dequeue-then-rebuild created a UILabel (plus
+        // backing store) for every cell on every scroll
+        // pass and category switch.
+        let cell = collectionView.dequeueReusableCell(
+            withReuseIdentifier: "emoji",
+            for: indexPath) as! EmojiCell
+        cell.label.text = currentEmojis[indexPath.item]
         return cell
     }
 
@@ -195,6 +225,287 @@ private final class WordPickerCell: UICollectionViewCell {
             ? UIColor.systemGreen.withAlphaComponent(0.35)
             : .clear
     }
+}
+
+
+/// One reusable clipboard card. The subtree (peek stack,
+/// action buttons, card, label, more button, pan) is
+/// built once; configure() only swaps text, visibility
+/// and callbacks. The old cellForRow dequeued a bare
+/// cell and rebuilt ~10 views + ~15 constraints + 3
+/// buttons with fresh UIAction closures for every row
+/// on every scroll pass -- allocation churn interleaved
+/// with resident allocations, i.e. arena fragmentation.
+/// Visible layout, tags (98 closed / 99 revealed, read
+/// by didSelectRow) and the pan contract are unchanged.
+private final class ClipboardCell: UITableViewCell {
+    var onAction: ((Int) -> Void)?
+    var onMore: (() -> Void)?
+    let cardPan = UIPanGestureRecognizer()
+
+    private let peekOuter = UIView()
+    private let peekInner = UIView()
+    private let actions = UIStackView()
+    private let card = UIView()
+    private let label = UILabel()
+    private let more = UIButton(type: .system)
+
+    override init(style: UITableViewCell.CellStyle,
+                  reuseIdentifier: String?) {
+        super.init(style: style,
+                   reuseIdentifier: reuseIdentifier)
+        backgroundColor = .clear
+        selectionStyle = .none
+        for (peek, offset) in [(peekOuter, CGFloat(10)),
+                               (peekInner, CGFloat(5))] {
+            peek.backgroundColor = UIColor {
+                $0.userInterfaceStyle == .dark
+                    ? UIColor(white: 1, alpha: 0.10)
+                    : UIColor(white: 1, alpha: 0.45) }
+            peek.layer.cornerRadius = 14
+            peek.translatesAutoresizingMaskIntoConstraints = false
+            contentView.addSubview(peek)
+            NSLayoutConstraint.activate([
+                peek.topAnchor.constraint(
+                    equalTo: contentView.topAnchor,
+                    constant: 4 + offset),
+                peek.bottomAnchor.constraint(
+                    equalTo: contentView.bottomAnchor,
+                    constant: -4 + offset),
+                peek.leadingAnchor.constraint(
+                    equalTo: contentView.leadingAnchor,
+                    constant: 12 + offset),
+                peek.trailingAnchor.constraint(
+                    equalTo: contentView.trailingAnchor,
+                    constant: -12 - offset)
+            ])
+        }
+        // Action buttons behind the card; tapping the
+        // more button slides the card left to reveal
+        // them, same look as swiping left.
+        actions.axis = .horizontal
+        actions.spacing = 8
+        actions.translatesAutoresizingMaskIntoConstraints = false
+        let specs: [(String, UIColor)] = [
+            ("+ 常用语", .systemGray4),
+            ("选词", .systemGray4),
+            ("删除", .systemRed)
+        ]
+        for (index, spec) in specs.enumerated() {
+            let button = UIButton(type: .system)
+            button.setTitle(spec.0, for: .normal)
+            button.setTitleColor(
+                spec.0 == "删除" ? .white : .label,
+                for: .normal)
+            button.titleLabel?.font = .systemFont(ofSize: 15)
+            button.backgroundColor = spec.1
+            button.layer.cornerRadius = 14
+            button.widthAnchor.constraint(
+                equalToConstant: 68).isActive = true
+            button.addAction(UIAction { [weak self] _ in
+                self?.onAction?(index)
+            }, for: .touchUpInside)
+            actions.addArrangedSubview(button)
+        }
+        contentView.addSubview(actions)
+        NSLayoutConstraint.activate([
+            actions.topAnchor.constraint(
+                equalTo: contentView.topAnchor, constant: 6),
+            actions.bottomAnchor.constraint(
+                equalTo: contentView.bottomAnchor, constant: -6),
+            actions.trailingAnchor.constraint(
+                equalTo: contentView.trailingAnchor, constant: -16)
+        ])
+        card.tag = 98
+        card.backgroundColor = UIColor {
+            $0.userInterfaceStyle == .dark
+                ? UIColor(white: 0.22, alpha: 1)
+                : UIColor(white: 0.92, alpha: 1) }
+        card.layer.cornerRadius = 16
+        card.layer.borderWidth = 0.5
+        card.layer.borderColor =
+            UIColor(white: 1, alpha: 0.18).cgColor
+        card.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(card)
+        cardPan.addTarget(self, action: #selector(cardPanned(_:)))
+        cardPan.cancelsTouchesInView = true
+        card.addGestureRecognizer(cardPan)
+        label.font = .systemFont(ofSize: 16)
+        label.numberOfLines = 1
+        label.lineBreakMode = .byTruncatingTail
+        label.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(label)
+        more.setImage(UIImage(systemName: "ellipsis"),
+                      for: .normal)
+        more.tintColor = .secondaryLabel
+        more.transform = CGAffineTransform(rotationAngle: .pi / 2)
+        more.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(more)
+        // One persistent action; in phrases mode the
+        // menu is the primary action and onMore is nil,
+        // so this cannot fire a stale handler.
+        more.addAction(UIAction { [weak self] _ in
+            self?.onMore?()
+        }, for: .touchUpInside)
+        NSLayoutConstraint.activate([
+            card.topAnchor.constraint(
+                equalTo: contentView.topAnchor, constant: 4),
+            card.bottomAnchor.constraint(
+                equalTo: contentView.bottomAnchor, constant: -4),
+            card.leadingAnchor.constraint(
+                equalTo: contentView.leadingAnchor, constant: 12),
+            card.trailingAnchor.constraint(
+                equalTo: contentView.trailingAnchor, constant: -12),
+            label.leadingAnchor.constraint(
+                equalTo: card.leadingAnchor, constant: 16),
+            label.centerYAnchor.constraint(
+                equalTo: card.centerYAnchor),
+            label.trailingAnchor.constraint(
+                equalTo: more.leadingAnchor, constant: -4),
+            // Hit area fills the card's full height and
+            // right edge; the glyph stays centered in it.
+            more.trailingAnchor.constraint(
+                equalTo: card.trailingAnchor),
+            more.topAnchor.constraint(equalTo: card.topAnchor),
+            more.bottomAnchor.constraint(
+                equalTo: card.bottomAnchor),
+            more.widthAnchor.constraint(equalToConstant: 44)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        onAction = nil
+        onMore = nil
+        label.text = nil
+        more.menu = nil
+        card.tag = 98
+        card.transform = .identity
+    }
+
+    func configure(text: String, folded: Bool,
+                   showingPhrases: Bool, menu: UIMenu?) {
+        // Preview only: handing UILabel a multi-KB log
+        // makes CoreText lay out the whole string for a
+        // one-line truncated label, per visible cell.
+        // The full text is untouched in the store and
+        // onPick inserts it.
+        label.text = String(text.prefix(120))
+            .replacingOccurrences(of: "\n", with: " ")
+        peekOuter.isHidden = !folded
+        peekInner.isHidden = !folded
+        actions.isHidden = showingPhrases || folded
+        cardPan.isEnabled = !showingPhrases
+        card.tag = 98
+        card.transform = .identity
+        more.menu = menu
+        more.showsMenuAsPrimaryAction = showingPhrases
+    }
+
+    func closeCard() {
+        guard card.tag == 99 else { return }
+        card.tag = 98
+        UIView.animate(withDuration: 0.25) {
+            self.card.transform = .identity
+        }
+    }
+
+    func toggleCard() {
+        let revealed = card.transform.tx != 0
+        card.tag = revealed ? 98 : 99
+        UIView.animate(withDuration: 0.25) {
+            self.card.transform = revealed
+                ? .identity
+                : CGAffineTransform(translationX: -228, y: 0)
+        }
+    }
+
+    // Swipe-left on a card: +常用语 / 选词 / 删除.
+    // The horizontal-only gate lives in the panel's
+    // gestureRecognizerShouldBegin (delegate), as before.
+    @objc private func cardPanned(
+        _ gesture: UIPanGestureRecognizer) {
+        let t = gesture.translation(in: card)
+        switch gesture.state {
+        case .changed:
+            if abs(t.y) > abs(t.x) + 10 { return }
+            let base: CGFloat = card.tag == 99 ? -228 : 0
+            let x = min(0, max(-228, base + t.x))
+            card.transform =
+                CGAffineTransform(translationX: x, y: 0)
+        case .ended, .cancelled:
+            let open = card.transform.tx < -80
+            card.tag = open ? 99 : 98
+            UIView.animate(withDuration: 0.25) {
+                self.card.transform = open
+                    ? CGAffineTransform(
+                        translationX: -228, y: 0)
+                    : .identity
+            }
+        default:
+            break
+        }
+    }
+}
+
+/// Reusable section header (昨天 / 以下为 N 天前）:
+/// viewForHeaderInSection used to build a container,
+/// label, two rules and their constraints fresh on
+/// every display.
+private final class ClipboardHeaderView:
+    UITableViewHeaderFooterView {
+    private let label = UILabel()
+    override init(reuseIdentifier: String?) {
+        super.init(reuseIdentifier: reuseIdentifier)
+        backgroundView = UIView()
+        backgroundView?.backgroundColor = .clear
+        contentView.backgroundColor = .clear
+        label.font = .systemFont(ofSize: 12)
+        label.textColor = .tertiaryLabel
+        label.textAlignment = .center
+        label.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(label)
+        for side in [0, 1] {
+            let line = UIView()
+            line.backgroundColor = UIColor.separator
+            line.translatesAutoresizingMaskIntoConstraints = false
+            contentView.addSubview(line)
+            NSLayoutConstraint.activate([
+                line.centerYAnchor.constraint(
+                    equalTo: contentView.centerYAnchor),
+                line.heightAnchor.constraint(
+                    equalToConstant: 0.5),
+                side == 0
+                    ? line.leadingAnchor.constraint(
+                        equalTo: contentView.leadingAnchor,
+                        constant: 40)
+                    : line.trailingAnchor.constraint(
+                        equalTo: contentView.trailingAnchor,
+                        constant: -40),
+                side == 0
+                    ? line.trailingAnchor.constraint(
+                        equalTo: label.leadingAnchor,
+                        constant: -10)
+                    : line.leadingAnchor.constraint(
+                        equalTo: label.trailingAnchor,
+                        constant: 10)
+            ])
+        }
+        NSLayoutConstraint.activate([
+            label.centerXAnchor.constraint(
+                equalTo: contentView.centerXAnchor),
+            label.centerYAnchor.constraint(
+                equalTo: contentView.centerYAnchor)
+        ])
+    }
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+    func configure(title: String) { label.text = title }
 }
 
 // MARK: - Clipboard panel
@@ -263,7 +574,10 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
         tableView.separatorStyle = .none
         tableView.dataSource = self
         tableView.delegate = self
-        tableView.register(UITableViewCell.self, forCellReuseIdentifier: "clip")
+        tableView.register(ClipboardCell.self,
+                           forCellReuseIdentifier: "clip")
+        tableView.register(ClipboardHeaderView.self,
+                           forHeaderFooterViewReuseIdentifier: "clipHeader")
         tableView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(tableView)
 
@@ -435,39 +749,10 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
                    viewForHeaderInSection section: Int) -> UIView? {
         guard !showingPhrases else { return nil }
         if sections[section].title == "今天" { return nil }
-        let container = UIView()
-        let label = UILabel()
-        label.text = sections[section].title
-        label.font = .systemFont(ofSize: 12)
-        label.textColor = .tertiaryLabel
-        label.textAlignment = .center
-        label.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(label)
-        for side in [0, 1] {
-            let line = UIView()
-            line.backgroundColor = UIColor.separator
-            line.translatesAutoresizingMaskIntoConstraints = false
-            container.addSubview(line)
-            NSLayoutConstraint.activate([
-                line.centerYAnchor.constraint(equalTo: container.centerYAnchor),
-                line.heightAnchor.constraint(equalToConstant: 0.5),
-                side == 0
-                    ? line.leadingAnchor.constraint(
-                        equalTo: container.leadingAnchor, constant: 40)
-                    : line.trailingAnchor.constraint(
-                        equalTo: container.trailingAnchor, constant: -40),
-                side == 0
-                    ? line.trailingAnchor.constraint(
-                        equalTo: label.leadingAnchor, constant: -10)
-                    : line.leadingAnchor.constraint(
-                        equalTo: label.trailingAnchor, constant: 10)
-            ])
-        }
-        NSLayoutConstraint.activate([
-            label.centerXAnchor.constraint(equalTo: container.centerXAnchor),
-            label.centerYAnchor.constraint(equalTo: container.centerYAnchor)
-        ])
-        return container
+        let header = tableView.dequeueReusableHeaderFooterView(
+            withIdentifier: "clipHeader") as! ClipboardHeaderView
+        header.configure(title: sections[section].title)
+        return header
     }
 
     func tableView(_ tableView: UITableView,
@@ -481,168 +766,60 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-        let cell = tableView.dequeueReusableCell(withIdentifier: "clip", for: indexPath)
-        cell.contentView.subviews.forEach { $0.removeFromSuperview() }
-        cell.backgroundColor = .clear
-        cell.selectionStyle = .none
-
+        let cell = tableView.dequeueReusableCell(
+            withIdentifier: "clip",
+            for: indexPath) as! ClipboardCell
         let text = showingPhrases ? phrases[indexPath.row]
             : itemText(section: indexPath.section,
                        row: indexPath.row)
-
-        if isFoldedStack(indexPath) {
-            for offset in [10, 5] as [CGFloat] {
-                let peek = UIView()
-                peek.backgroundColor = UIColor { $0.userInterfaceStyle == .dark
-                    ? UIColor(white: 1, alpha: 0.10)
-                    : UIColor(white: 1, alpha: 0.45) }
-                peek.layer.cornerRadius = 14
-                peek.translatesAutoresizingMaskIntoConstraints = false
-                cell.contentView.addSubview(peek)
-                NSLayoutConstraint.activate([
-                    peek.topAnchor.constraint(
-                        equalTo: cell.contentView.topAnchor, constant: 4 + offset),
-                    peek.bottomAnchor.constraint(
-                        equalTo: cell.contentView.bottomAnchor, constant: -4 + offset),
-                    peek.leadingAnchor.constraint(
-                        equalTo: cell.contentView.leadingAnchor, constant: 12 + offset),
-                    peek.trailingAnchor.constraint(
-                        equalTo: cell.contentView.trailingAnchor, constant: -12 - offset)
-                ])
-            }
-        }
-        // Action buttons behind the card; tapping ⋮ slides the card
-        // left to reveal them, same look as swiping left.
-        if !showingPhrases, !isFoldedStack(indexPath) {
-            let actions = UIStackView()
-            actions.axis = .horizontal
-            actions.spacing = 8
-            actions.translatesAutoresizingMaskIntoConstraints = false
-            let closeCard: () -> Void = { [weak cell] in
-                guard let card = cell?.contentView.subviews
-                    .first(where: { $0.tag == 99 }) else { return }
-                card.tag = 98
-                UIView.animate(withDuration: 0.25) { card.transform = .identity }
-            }
-            let specs: [(String, UIColor, () -> Void)] = [
-                ("+ 常用语", .systemGray4, { [weak self] in
-                    closeCard()
-                    guard let self, !self.phrases.contains(text) else { return }
+        // The pan delegate (horizontal-only gate) is the
+        // panel; assigning it per configure is idempotent.
+        cell.cardPan.delegate = self
+        if showingPhrases {
+            cell.onAction = nil
+            cell.onMore = nil
+            cell.configure(
+                text: text, folded: false,
+                showingPhrases: true,
+                menu: UIMenu(children: [
+                    UIAction(title: "删除",
+                             image: UIImage(
+                                systemName: "trash"),
+                             attributes: .destructive) {
+                        [weak self] _ in
+                        guard let self else { return }
+                        var list = self.phrases
+                        list.removeAll { $0 == text }
+                        self.phrases = list
+                        self.reload()
+                    }
+                ]))
+        } else {
+            cell.onAction = { [weak self, weak cell] index in
+                guard let self else { return }
+                switch index {
+                case 0:
+                    cell?.closeCard()
+                    guard !self.phrases.contains(text)
+                    else { return }
                     self.phrases = [text] + self.phrases
                     self.reload()
-                }),
-                ("选词", .systemGray4, { [weak self] in
-                    closeCard()
-                    self?.showWordPicker(text)
-                }),
-                ("删除", .systemRed, { [weak self] in
-                    if let index = ClipboardStore.shared.items
+                case 1:
+                    cell?.closeCard()
+                    self.showWordPicker(text)
+                default:
+                    if let found = ClipboardStore.shared.items
                         .firstIndex(where: { $0.text == text }) {
-                        ClipboardStore.shared.remove(at: index)
+                        ClipboardStore.shared.remove(at: found)
                     }
-                    self?.reload()
-                })
-            ]
-            for (title, color, handler) in specs {
-                let button = UIButton(type: .system)
-                button.setTitle(title, for: .normal)
-                button.setTitleColor(title == "删除" ? .white : .label,
-                                     for: .normal)
-                button.titleLabel?.font = .systemFont(ofSize: 15)
-                button.backgroundColor = color
-                button.layer.cornerRadius = 14
-                button.widthAnchor.constraint(equalToConstant: 68).isActive = true
-                button.addAction(UIAction { _ in handler() },
-                                 for: .touchUpInside)
-                actions.addArrangedSubview(button)
-            }
-            cell.contentView.addSubview(actions)
-            NSLayoutConstraint.activate([
-                actions.topAnchor.constraint(
-                    equalTo: cell.contentView.topAnchor, constant: 6),
-                actions.bottomAnchor.constraint(
-                    equalTo: cell.contentView.bottomAnchor, constant: -6),
-                actions.trailingAnchor.constraint(
-                    equalTo: cell.contentView.trailingAnchor, constant: -16)
-            ])
-        }
-        let card = UIView()
-        card.tag = 98
-        card.backgroundColor = UIColor { $0.userInterfaceStyle == .dark
-            ? UIColor(white: 0.22, alpha: 1)
-            : UIColor(white: 0.92, alpha: 1) }
-        card.layer.cornerRadius = 16
-        card.layer.borderWidth = 0.5
-        card.layer.borderColor = UIColor(white: 1, alpha: 0.18).cgColor
-        card.translatesAutoresizingMaskIntoConstraints = false
-        cell.contentView.addSubview(card)
-        if !showingPhrases {
-            let pan = UIPanGestureRecognizer(
-                target: self, action: #selector(cardPanned(_:)))
-            pan.delegate = self
-            pan.cancelsTouchesInView = true
-            card.addGestureRecognizer(pan)
-        }
-
-        let label = UILabel()
-        // Preview only: handing UILabel a multi-KB log makes
-        // CoreText lay out the whole string for a one-line
-        // truncated label, per visible cell. The full text
-        // is untouched in the store and onPick inserts it.
-        label.text = String(text.prefix(120))
-            .replacingOccurrences(of: "\n", with: " ")
-        label.font = .systemFont(ofSize: 16)
-        label.numberOfLines = 1
-        label.lineBreakMode = .byTruncatingTail
-        label.translatesAutoresizingMaskIntoConstraints = false
-        card.addSubview(label)
-
-        let more = UIButton(type: .system)
-        more.setImage(UIImage(systemName: "ellipsis"), for: .normal)
-        more.tintColor = .secondaryLabel
-        more.transform = CGAffineTransform(rotationAngle: .pi / 2)
-        more.translatesAutoresizingMaskIntoConstraints = false
-        card.addSubview(more)
-        if showingPhrases {
-            more.menu = UIMenu(children: [
-                UIAction(title: "删除", image: UIImage(systemName: "trash"),
-                         attributes: .destructive) { [weak self] _ in
-                    guard let self else { return }
-                    var list = self.phrases
-                    list.removeAll { $0 == text }
-                    self.phrases = list
                     self.reload()
                 }
-            ])
-        } else {
-            more.addAction(UIAction { [weak card] _ in
-                guard let card else { return }
-                let revealed = card.transform.tx != 0
-                card.tag = revealed ? 98 : 99
-                UIView.animate(withDuration: 0.25) {
-                    card.transform = revealed
-                        ? .identity
-                        : CGAffineTransform(translationX: -228, y: 0)
-                }
-            }, for: .touchUpInside)
+            }
+            cell.onMore = { [weak cell] in cell?.toggleCard() }
+            cell.configure(text: text,
+                           folded: isFoldedStack(indexPath),
+                           showingPhrases: false, menu: nil)
         }
-        more.showsMenuAsPrimaryAction = showingPhrases
-
-        NSLayoutConstraint.activate([
-            card.topAnchor.constraint(equalTo: cell.contentView.topAnchor, constant: 4),
-            card.bottomAnchor.constraint(equalTo: cell.contentView.bottomAnchor, constant: -4),
-            card.leadingAnchor.constraint(equalTo: cell.contentView.leadingAnchor, constant: 12),
-            card.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -12),
-            label.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
-            label.centerYAnchor.constraint(equalTo: card.centerYAnchor),
-            label.trailingAnchor.constraint(equalTo: more.leadingAnchor, constant: -4),
-            // Hit area fills the card's full height and right
-            // edge; the ⋮ glyph stays visually centered in it.
-            more.trailingAnchor.constraint(equalTo: card.trailingAnchor),
-            more.topAnchor.constraint(equalTo: card.topAnchor),
-            more.bottomAnchor.constraint(equalTo: card.bottomAnchor),
-            more.widthAnchor.constraint(equalToConstant: 44)
-        ])
         return cell
     }
 
@@ -1160,6 +1337,25 @@ final class SettingsPanelView: UIView {
 
 // MARK: - Symbol panel (layout follows the reference screenshot)
 
+/// Symbol key with a replaceable tap handler, so grid
+/// buttons can be pooled across category switches
+/// instead of allocating up to ~90 UIButtons (plus
+/// layers/shadows/UIActions) per reloadGrid and freeing
+/// the previous set. One persistent UIAction reads the
+/// current handler; reuse never stacks actions.
+private final class SymbolButton: UIButton {
+    var onTapAction: (() -> Void)?
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        addAction(UIAction { [weak self] _ in
+            self?.onTapAction?()
+        }, for: .touchUpInside)
+    }
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+}
+
 final class SymbolPanelView: UIView {
     var onPick: ((String) -> Void)?
     var onBack: (() -> Void)?
@@ -1171,9 +1367,12 @@ final class SymbolPanelView: UIView {
         let symbols: [String]
     }
 
-    private var categories: [Category] {
-        [
-            Category(label: "🕘", symbols: recentSymbols),
+    // Static fixed table. This was a computed property:
+    // every access (init, each reloadGrid, each category
+    // tap) rebuilt all ~600 symbol Strings and category
+    // arrays, then freed them -- arena churn per tap.
+    // Only the recents category (index 0) is dynamic.
+    private static let fixedCategories: [Category] = [
             Category(label: "中", symbols: [
                 "_", "—", ";", "#", "%", "&", "^", "*", "+", "=",
                 "-", "/", ":", "~", "(", ")", "…", "@", "“", "”",
@@ -1255,8 +1454,7 @@ final class SymbolPanelView: UIView {
                 "↔", "↕", "⇒", "⇔", "※", "§", "¶", "†", "‡", "•",
                 "·", "‥", "…", "‾", "¯", "ˉ", "ˇ", "ˋ", "´", "¨"
             ])
-        ]
-    }
+    ]
 
     private var selectedCategory = 1
     private let gridStack = UIStackView()
@@ -1285,13 +1483,11 @@ final class SymbolPanelView: UIView {
         quickRow.distribution = .fillEqually
         for symbol in quickSymbols {
             let button = makeButton(symbol, boxed: false)
-            button.addAction(UIAction { [weak self] _ in self?.pick(symbol) },
-                             for: .touchUpInside)
+            button.onTapAction = { [weak self] in self?.pick(symbol) }
             quickRow.addArrangedSubview(button)
         }
         let close = makeButton("×", boxed: false)
-        close.addAction(UIAction { [weak self] _ in self?.onBack?() },
-                        for: .touchUpInside)
+        close.onTapAction = { [weak self] in self?.onBack?() }
         quickRow.addArrangedSubview(close)
         quickRow.translatesAutoresizingMaskIntoConstraints = false
         addSubview(quickRow)
@@ -1325,9 +1521,9 @@ final class SymbolPanelView: UIView {
         categoryStack.spacing = 4
         categoryStack.translatesAutoresizingMaskIntoConstraints = false
         categoryScroll.addSubview(categoryStack)
-        for (index, category) in categories.enumerated() {
+        for (index, label) in (["🕘"] + Self.fixedCategories.map(\.label)).enumerated() {
             let button = UIButton(type: .system)
-            button.setTitle(category.label, for: .normal)
+            button.setTitle(label, for: .normal)
             button.titleLabel?.font = .systemFont(ofSize: 17)
             button.setTitleColor(.label, for: .normal)
             button.layer.cornerRadius = 8
@@ -1390,8 +1586,8 @@ final class SymbolPanelView: UIView {
     deinit { PerfLog.livePanelViews -= 1 }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    private func makeButton(_ title: String, boxed: Bool = true) -> UIButton {
-        let button = UIButton(type: .system)
+    private func makeButton(_ title: String, boxed: Bool = true) -> SymbolButton {
+        let button = SymbolButton(type: .system)
         button.setTitle(title, for: .normal)
         button.titleLabel?.font = .systemFont(ofSize: 20)
         button.titleLabel?.adjustsFontSizeToFitWidth = true
@@ -1423,61 +1619,134 @@ final class SymbolPanelView: UIView {
         reloadGrid()
     }
 
+
+    // Grid pools, retained for the panel's lifetime
+    // (the panel itself is released on close, pools with
+    // it). Cursors reset per reloadGrid; a pooled view
+    // is only ever in one row at a time because the old
+    // rows are emptied before any reuse below.
+    private var gridButtonPool: [SymbolButton] = []
+    private var gridRowPool: [UIStackView] = []
+    private var gridSpacerPool: [UIView] = []
+    private var gridButtonCursor = 0
+    private var gridRowCursor = 0
+    private var gridSpacerCursor = 0
+
+    private func nextGridRow() -> UIStackView {
+        if gridRowCursor < gridRowPool.count {
+            let row = gridRowPool[gridRowCursor]
+            gridRowCursor += 1
+            return row
+        }
+        let row = UIStackView()
+        row.axis = .horizontal
+        row.spacing = 6
+        row.distribution = .fillEqually
+        row.heightAnchor.constraint(
+            equalToConstant: 48).isActive = true
+        gridRowPool.append(row)
+        gridRowCursor += 1
+        return row
+    }
+
+    private func nextGridSpacer() -> UIView {
+        if gridSpacerCursor < gridSpacerPool.count {
+            let spacer = gridSpacerPool[gridSpacerCursor]
+            gridSpacerCursor += 1
+            return spacer
+        }
+        let spacer = UIView()
+        gridSpacerPool.append(spacer)
+        gridSpacerCursor += 1
+        return spacer
+    }
+
+    /// Pooled boxed button reconfigured in place. Every
+    /// property reloadGrid ever mutates (title, font
+    /// size, background, handler) is reset here, so a
+    /// button that was the gray 123/delete key cannot
+    /// leak that styling into a symbol slot.
+    private func nextGridButton(
+        _ title: String, special: Bool = false,
+        action: @escaping () -> Void) -> SymbolButton {
+        let button: SymbolButton
+        if gridButtonCursor < gridButtonPool.count {
+            button = gridButtonPool[gridButtonCursor]
+        } else {
+            button = makeButton(title)
+            gridButtonPool.append(button)
+        }
+        gridButtonCursor += 1
+        button.setTitle(title, for: .normal)
+        button.titleLabel?.font = .systemFont(
+            ofSize: special && title == "123" ? 16 : 20)
+        button.backgroundColor = special
+            ? UIColor { traits in
+                traits.userInterfaceStyle == .dark
+                    ? UIColor.systemGray4
+                    : UIColor(red: 0.67, green: 0.70,
+                              blue: 0.74, alpha: 1)
+            }
+            : UIColor { traits in
+                traits.userInterfaceStyle == .dark
+                    ? UIColor.systemGray5 : .white
+            }
+        button.onTapAction = action
+        return button
+    }
+
     private func reloadGrid() {
         for (index, button) in categoryButtons.enumerated() {
             button.backgroundColor = index == selectedCategory
                 ? UIColor.systemGreen.withAlphaComponent(0.25) : .clear
         }
-        gridStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        let symbols = categories[selectedCategory].symbols
+        // Empty old rows before reuse: pooled buttons /
+        // spacers must not still sit in a previous row
+        // when nextGrid* hands them out again.
+        for arranged in gridStack.arrangedSubviews {
+            (arranged as? UIStackView)?.arrangedSubviews
+                .forEach { $0.removeFromSuperview() }
+            arranged.removeFromSuperview()
+        }
+        gridButtonCursor = 0
+        gridRowCursor = 0
+        gridSpacerCursor = 0
+        let symbols = selectedCategory == 0
+            ? recentSymbols
+            : Self.fixedCategories[selectedCategory - 1].symbols
         let columns = 10
         var index = 0
         while index < symbols.count {
-            let row = UIStackView()
-            row.axis = .horizontal
-            row.spacing = 6
-            row.distribution = .fillEqually
-            row.heightAnchor.constraint(equalToConstant: 48).isActive = true
+            let row = nextGridRow()
             // Chinese category last row matches the screenshot:
             // 123 key, common punctuation, wide delete.
             if selectedCategory == 1, index == 20 {
-                let numbers = makeButton("123")
-                numbers.titleLabel?.font = .systemFont(ofSize: 16)
-                numbers.backgroundColor = UIColor { traits in
-                    traits.userInterfaceStyle == .dark
-                        ? UIColor.systemGray4
-                        : UIColor(red: 0.67, green: 0.70, blue: 0.74, alpha: 1)
-                }
-                numbers.addAction(UIAction { [weak self] _ in self?.onNumbers?() },
-                                  for: .touchUpInside)
-                row.addArrangedSubview(numbers)
+                row.addArrangedSubview(nextGridButton(
+                    "123", special: true) { [weak self] in
+                    self?.onNumbers?()
+                })
                 for symbol in symbols[index...] {
-                    let button = makeButton(symbol)
-                    button.addAction(UIAction { [weak self] _ in self?.pick(symbol) },
-                                     for: .touchUpInside)
-                    row.addArrangedSubview(button)
+                    row.addArrangedSubview(nextGridButton(
+                        symbol) { [weak self] in
+                        self?.pick(symbol)
+                    })
                 }
-                let delete = makeButton("⌫")
-                delete.backgroundColor = UIColor { traits in
-                    traits.userInterfaceStyle == .dark
-                        ? UIColor.systemGray4
-                        : UIColor(red: 0.67, green: 0.70, blue: 0.74, alpha: 1)
-                }
-                delete.addAction(UIAction { [weak self] _ in self?.onDelete?() },
-                                 for: .touchUpInside)
-                row.addArrangedSubview(delete)
+                row.addArrangedSubview(nextGridButton(
+                    "⌫", special: true) { [weak self] in
+                    self?.onDelete?()
+                })
                 gridStack.addArrangedSubview(row)
                 break
             }
             for symbol in symbols[index..<min(index + columns, symbols.count)] {
-                let button = makeButton(symbol)
-                button.addAction(UIAction { [weak self] _ in self?.pick(symbol) },
-                                 for: .touchUpInside)
-                row.addArrangedSubview(button)
+                row.addArrangedSubview(nextGridButton(
+                    symbol) { [weak self] in
+                    self?.pick(symbol)
+                })
             }
             // Pad short rows so key widths stay uniform.
             while row.arrangedSubviews.count < columns {
-                row.addArrangedSubview(UIView())
+                row.addArrangedSubview(nextGridSpacer())
             }
             gridStack.addArrangedSubview(row)
             index += columns
@@ -1487,28 +1756,6 @@ final class SymbolPanelView: UIView {
 }
 
 extension ClipboardPanelView: UIGestureRecognizerDelegate {
-    @objc func cardPanned(_ gesture: UIPanGestureRecognizer) {
-        guard let card = gesture.view else { return }
-        let t = gesture.translation(in: card)
-        switch gesture.state {
-        case .changed:
-            if abs(t.y) > abs(t.x) + 10 { return }
-            let base: CGFloat = card.tag == 99 ? -228 : 0
-            let x = min(0, max(-228, base + t.x))
-            card.transform = CGAffineTransform(translationX: x, y: 0)
-        case .ended, .cancelled:
-            let open = card.transform.tx < -80
-            card.tag = open ? 99 : 98
-            UIView.animate(withDuration: 0.25) {
-                card.transform = open
-                    ? CGAffineTransform(translationX: -228, y: 0)
-                    : .identity
-            }
-        default:
-            break
-        }
-    }
-
     func gestureRecognizer(
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer

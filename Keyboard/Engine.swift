@@ -2791,6 +2791,7 @@ final class Engine {
 
         let syllables = buffer.count / 2
         var correctedSentences: [(String, Int)] = []
+        var deferredFuzzy: [(String, Int)] = []
         var cleanSentenceBest: Int?
         var exactFifth: (String, Int)?
         if buffer.count % 2 == 0 {
@@ -2919,8 +2920,29 @@ final class Engine {
                     add(sentence.0, buffer.count, sentence.1,
                         source: .beamClean)
                 }
+                // Front-lane gate for typo guesses. Exact rows
+                // already all precede fuzzy, so pollution only
+                // happens when exact is sparse (gltb: 2 exact
+                // rows, then 包头/摇头/过头 filled the strip).
+                // A credible typo target is a common word: its
+                // penalised score (frequency - 2600) stays high.
+                // Weak guesses defer behind the partial lane --
+                // still in the list and the expanded panel,
+                // just not occupying the front strip on clean
+                // input. Blind test (3000 random 2-syllable
+                // codes, merged packs): fuzzy slots in top 6
+                // 3.81 -> 1.30 per code; typo recovery (800
+                // injected adjacent-key errors on common words)
+                // top5 722/800 unchanged. A frequency-scaled
+                // penalty was measured and rejected: it pushed
+                // intended words under the gate (top5 628/800).
                 for row in fuzzyRows {
-                    add(row.0, buffer.count, row.1, source: .fuzzy)
+                    if row.1 >= 2200 {
+                        add(row.0, buffer.count, row.1,
+                            source: .fuzzy)
+                    } else {
+                        deferredFuzzy.append(row)
+                    }
                 }
             }
             // Partial words: choose the first word, keep the rest composing.
@@ -2952,6 +2974,9 @@ final class Engine {
                 }
             }
             PerfLog.recordStage("partial", stageT0)
+            for row in deferredFuzzy {
+                add(row.0, buffer.count, row.1, source: .fuzzy)
+            }
         }
         // Odd length: one letter into the next syllable. Candidates for
         // the completed part must still show (long sentences went blank

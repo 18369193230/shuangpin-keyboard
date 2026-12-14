@@ -102,7 +102,6 @@ final class VimeMLReranker {
                 self.aneMode = false
                 self.aneTierSmall = nil
                 self.cachedPrefill = nil
-                self.zeroKV = nil
                 self.aneLoadFailedUntil = .distantPast
                 self.tokenizer = nil
                 self.loadedVersion = nil
@@ -160,16 +159,17 @@ final class VimeMLReranker {
     /// was pure repeated CPU (heat). Queue only.
     private var cachedPrefill: (tokens: [Int32], key: MLMultiArray,
                                 value: MLMultiArray)?
-    /// Shared all-zero KV at the resident tier's fixed
-    /// slot count, for the no-prefill case. padKV used to
-    /// allocate two fresh zero arrays (large tier
-    /// ~1.3MB each) on every such rerank. Sharing one
-    /// instance as both key and value is safe here even
-    /// if prediction wrote into its inputs (unverified):
-    /// this path always sends prefix_length 0, so every
-    /// KV slot is masked out and the values are never
-    /// read. Only the resident tier's size is kept.
-    private var zeroKV: (slots: Int, array: MLMultiArray)?
+    /// All-zero KV for the no-prefill case is allocated
+    /// per use and NOT cached: at the large tier the
+    /// cached copy was 1.3MB resident for a path taken
+    /// only when the shared prefix is just BOS (sentence
+    /// start), while cachedPrefill (2.6MB) is resident
+    /// at the same time for the common path. One array
+    /// serves as both key and value (prefix_length 0
+    /// masks every slot, so values are never read), and
+    /// a 1.3MB allocation is mmap-backed -- freed pages
+    /// return to the OS instead of fragmenting the
+    /// malloc arena the way small churn does.
     /// ANE tier load failure backoff (in-memory): without
     /// it, a failing ANE load with no legacy package to
     /// fall back to retried the full MLModel load on
@@ -333,6 +333,27 @@ final class VimeMLReranker {
             key = other.key
             value = other.value
         }
+        /// Overwrite contents reusing this box's existing
+        /// array storage (memcpy), for recycled boxes.
+        /// Plain assignment would share the source buffer
+        /// (COW) and copy on first mutation anyway --
+        /// a fresh 221KB allocation per array.
+        func copyContents(from other: PhraseCache) {
+            key.withUnsafeMutableBufferPointer { dst in
+                other.key.withUnsafeBufferPointer { src in
+                    dst.baseAddress?.update(
+                        from: src.baseAddress!,
+                        count: min(dst.count, src.count))
+                }
+            }
+            value.withUnsafeMutableBufferPointer { dst in
+                other.value.withUnsafeBufferPointer { src in
+                    dst.baseAddress?.update(
+                        from: src.baseAddress!,
+                        count: min(dst.count, src.count))
+                }
+            }
+        }
     }
 
     private struct PhraseHyp {
@@ -468,6 +489,15 @@ final class VimeMLReranker {
                   vcStrides.count == 5 else {
                 throw CocoaError(.featureUnsupported)
             }
+            // Recycled KV boxes from the previous beam
+            // step. Each step creates one updated box per
+            // row (16 x 442KB) and the previous step's
+            // boxes die; without recycling that is ~36MB
+            // of alloc/free churn per association call,
+            // interleaved with the resident model. The
+            // pool is local to this decode -- nothing is
+            // retained between calls.
+            var boxPool: [PhraseCache] = []
             for _ in 0..<6 {
                 var candidates: [PhraseHyp] = []
                 var stepOK = true
@@ -649,7 +679,17 @@ final class VimeMLReranker {
                         if top.isEmpty { continue }
                         // One updated KV box for the whole
                         // row, shared by all its expansions.
-                        let box = PhraseCache(copying: hyp.cache)
+                        // Recycled boxes copy in place
+                        // (memcpy into existing storage).
+                        let box: PhraseCache
+                        if let recycled = boxPool.popLast() {
+                            recycled.copyContents(
+                                from: hyp.cache)
+                            box = recycled
+                        } else {
+                            box = PhraseCache(
+                                copying: hyp.cache)
+                        }
                         for layer in 0..<9 {
                             for head in 0..<6 {
                                 // new KV slot 0 only
@@ -684,6 +724,18 @@ final class VimeMLReranker {
                     }
                 }
                 guard stepOK else { return nil }
+                // Previous step's boxes are dead now:
+                // candidates carry this step's fresh boxes,
+                // finished keeps score+text only. Recycle
+                // them (deduped -- expansions of one row
+                // share a box) for the next step instead
+                // of freeing 16 x 442KB and reallocating.
+                var recycledIDs = Set<ObjectIdentifier>()
+                for hyp in hyps
+                where recycledIDs.insert(
+                    ObjectIdentifier(hyp.cache)).inserted {
+                    boxPool.append(hyp.cache)
+                }
                 candidates.sort { $0.score > $1.score }
                 // Same text via different tokenizations
                 // (or different parents) must not burn
@@ -791,7 +843,6 @@ final class VimeMLReranker {
     func trimPrefill() {
         queue.async { [weak self] in
             self?.cachedPrefill = nil
-            self?.zeroKV = nil
         }
     }
 
@@ -812,7 +863,6 @@ final class VimeMLReranker {
             self?.aneMode = false
             self?.aneTierSmall = nil
             self?.cachedPrefill = nil
-            self?.zeroKV = nil
             self?.tokenizer = nil
             malloc_zone_pressure_relief(nil, 0)
         }
@@ -995,7 +1045,6 @@ final class VimeMLReranker {
                 aneMode = false
                 aneModels = [:]
                 aneTierSmall = nil
-                zeroKV = nil
                 do {
                     guard #available(iOS 18, *) else {
                         return nil
@@ -1064,16 +1113,35 @@ final class VimeMLReranker {
                 shape: [batch, width].map { NSNumber(value: $0) }, dataType: .int32)
             let targets = try MLMultiArray(
                 shape: [batch, width].map { NSNumber(value: $0) }, dataType: .int32)
+            // Stride-aware pointer writes, as in the
+            // phrase path: subscript writes allocated an
+            // [NSNumber] key array plus an NSNumber per
+            // element -- up to 1024 small objects per
+            // rerank, freed immediately, interleaved with
+            // resident allocations. That small-object
+            // churn is exactly what fragments the arena.
+            guard inputIDs.strides.count == 2,
+                  targets.strides.count == 2 else {
+                throw CocoaError(.featureUnsupported)
+            }
+            let idPtr = inputIDs.dataPointer
+                .assumingMemoryBound(to: Int32.self)
+            let targetPtr = targets.dataPointer
+                .assumingMemoryBound(to: Int32.self)
+            let idStrides = inputIDs.strides.map(\.intValue)
+            let targetStrides = targets.strides.map(\.intValue)
             for row in 0..<batch {
                 let item = rows[min(row, rows.count - 1)]
                 let fed = [prefix[prefixCount - 1]]
                     + item.suffix.dropLast()
                 for t in 0..<width {
-                    inputIDs[[row, t] as [NSNumber]] =
-                        NSNumber(value: t < fed.count ? fed[t] : 0)
-                    targets[[row, t] as [NSNumber]] = NSNumber(
-                        value: t < item.suffix.count
-                            ? item.suffix[t] : 0)
+                    idPtr[row * idStrides[0]
+                        + t * idStrides[1]] =
+                        t < fed.count ? fed[t] : 0
+                    targetPtr[row * targetStrides[0]
+                        + t * targetStrides[1]] =
+                        t < item.suffix.count
+                            ? item.suffix[t] : 0
                 }
             }
             // Shared prefix: one copy for every row. With no
@@ -1081,18 +1149,31 @@ final class VimeMLReranker {
             // slot, which the model masks out.
             let prefixLength = try MLMultiArray(
                 shape: [1], dataType: .int32)
-            prefixLength[0] = NSNumber(value: prefillTokens.count)
-            let zeroSlot = try MLMultiArray(
-                shape: [9, 1, 6, 1, 64].map { NSNumber(value: $0) },
-                dataType: .float32)
-            var prefixKey = cache?.key ?? zeroSlot
-            var prefixValue = cache?.value ?? zeroSlot
+            prefixLength.dataPointer
+                .assumingMemoryBound(to: Int32.self)[0] =
+                Int32(prefillTokens.count)
+            // Empty-KV slot only when actually sent
+            // (legacy, no cache); the old code allocated
+            // it on every rerank and discarded it whenever
+            // a cached prefill existed.
+            var prefixKey: MLMultiArray
+            var prefixValue: MLMultiArray
+            if let cache {
+                prefixKey = cache.key
+                prefixValue = cache.value
+            } else if aneMode {
+                prefixKey = try zeroKVArray(slots: kvSlots)
+                prefixValue = prefixKey
+            } else {
+                prefixKey = try emptyKVArray()
+                prefixValue = prefixKey
+            }
             if aneMode {
                 if cache == nil {
-                    // No prefill: reuse the shared zero KV
-                    // at fixed slots instead of padKV
-                    // allocating two fresh zero arrays.
-                    let zero = try zeroKVArray(slots: kvSlots)
+                    // No prefill: one fresh zero KV at
+                    // fixed slots serves as both key and
+                    // value (see zeroKVArray note).
+                    let zero = prefixKey
                     prefixKey = zero
                     prefixValue = zero
                 } else {
@@ -1122,19 +1203,68 @@ final class VimeMLReranker {
             guard let logprobs = output
                 .featureValue(for: "target_logprobs")?.multiArrayValue
             else { return nil }
+            // Pointer reads for the same reason as the
+            // input writes above; fail closed on an
+            // unexpected shape/dtype instead of walking
+            // off the allocation with padded strides.
+            guard logprobs.shape.count == 2,
+                  logprobs.strides.count == 2,
+                  logprobs.shape[0].intValue >= rows.count,
+                  logprobs.shape[1].intValue >= maxSuffix
+            else { return nil }
             var scores = [Double?](repeating: nil,
                                     count: candidates.count)
-            for (row, item) in rows.enumerated() {
-                var sum = 0.0
-                for t in 0..<item.suffix.count {
-                    sum += logprobs[[row, t] as [NSNumber]].doubleValue
+            if logprobs.dataType == .float32 {
+                // ANE package declares float32 outputs.
+                let logPtr = logprobs.dataPointer
+                    .assumingMemoryBound(to: Float.self)
+                let logStrides = logprobs.strides
+                    .map(\.intValue)
+                for (row, item) in rows.enumerated() {
+                    var sum = 0.0
+                    for t in 0..<item.suffix.count {
+                        sum += Double(logPtr[
+                            row * logStrides[0]
+                                + t * logStrides[1]])
+                    }
+                    scores[item.index] = sum
                 }
-                scores[item.index] = sum
+            } else {
+                // Legacy package dtype is not declared in
+                // this repo; keep the subscript path there
+                // rather than failing rerank closed.
+                for (row, item) in rows.enumerated() {
+                    var sum = 0.0
+                    for t in 0..<item.suffix.count {
+                        sum += logprobs[[row, t] as [NSNumber]]
+                            .doubleValue
+                    }
+                    scores[item.index] = sum
+                }
             }
             return scores
         } catch {
             PerfLog.recordRerankError(error)
             return nil
+        }
+    }
+
+
+    /// Fill a [1, width] int32 input from tokens
+    /// (zero past tokens.count) via stride-aware pointer
+    /// writes; subscript writes allocated NSNumber pairs
+    /// per token on every prefill.
+    private static func fillRow(
+        _ array: MLMultiArray, tokens: [Int32]
+    ) throws {
+        guard array.strides.count == 2 else {
+            throw CocoaError(.featureUnsupported)
+        }
+        let ptr = array.dataPointer
+            .assumingMemoryBound(to: Int32.self)
+        let stride = array.strides[1].intValue
+        for t in 0..<tokens.count {
+            ptr[t * stride] = tokens[t]
         }
     }
 
@@ -1146,15 +1276,10 @@ final class VimeMLReranker {
         let width = tokens.count
         let inputIDs = try MLMultiArray(
             shape: [1, width].map { NSNumber(value: $0) }, dataType: .int32)
-        for t in 0..<width {
-            inputIDs[[0, t] as [NSNumber]] =
-                NSNumber(value: tokens[t])
-        }
+        try Self.fillRow(inputIDs, tokens: tokens)
         let prefixLength = try MLMultiArray(
             shape: [1], dataType: .int32)
-        prefixLength[0] = 0
-        let empty = try MLMultiArray(
-            shape: [9, 1, 6, 1, 64].map { NSNumber(value: $0) }, dataType: .float32)
+        let empty = try emptyKVArray()
         let provider = try MLDictionaryFeatureProvider(dictionary: [
             "input_ids": MLFeatureValue(multiArray: inputIDs),
             "prefix_length": MLFeatureValue(multiArray: prefixLength),
@@ -1182,16 +1307,10 @@ final class VimeMLReranker {
         let inputIDs = try MLMultiArray(
             shape: [1, width].map { NSNumber(value: $0) },
             dataType: .int32)
-        for t in 0..<tokens.count {
-            inputIDs[[0, t] as [NSNumber]] =
-                NSNumber(value: tokens[t])
-        }
+        try Self.fillRow(inputIDs, tokens: tokens)
         let prefixLength = try MLMultiArray(
             shape: [1], dataType: .int32)
-        prefixLength[0] = 0
-        let empty = try MLMultiArray(
-            shape: [9, 1, 6, 1, 64].map { NSNumber(value: $0) },
-            dataType: .float32)
+        let empty = try emptyKVArray()
         let provider = try MLDictionaryFeatureProvider(dictionary: [
             "input_ids": MLFeatureValue(multiArray: inputIDs),
             "prefix_length": MLFeatureValue(multiArray: prefixLength),
@@ -1207,18 +1326,32 @@ final class VimeMLReranker {
         return (key, value)
     }
 
-    /// Shared zero KV (9,1,6,slots,64); see zeroKV.
+    /// Fresh zero KV (9,1,6,slots,64), not cached;
+    /// see the zero-KV note at the property declarations.
     private func zeroKVArray(
         slots: Int
     ) throws -> MLMultiArray {
-        if let zeroKV, zeroKV.slots == slots {
-            return zeroKV.array
-        }
-        let array = try MLMultiArray(
+        try MLMultiArray(
             shape: [9, 1, 6, slots, 64]
                 .map { NSNumber(value: $0) },
             dataType: .float32)
-        zeroKV = (slots, array)
+    }
+
+    /// Shared empty KV (9,1,6,1,64) for prefix_length 0
+    /// inputs (prefill from empty, legacy score with no
+    /// cache). 13.8KB resident, replacing a fresh zero
+    /// array allocated on every prefill -- and, in
+    /// scoreLocked, on every rerank even when a cached
+    /// prefill made it unused. Same masking argument as
+    /// zeroKVArray: length 0, slots never read.
+    private var emptyKV: MLMultiArray?
+    private func emptyKVArray() throws -> MLMultiArray {
+        if let emptyKV { return emptyKV }
+        let array = try MLMultiArray(
+            shape: [9, 1, 6, 1, 64]
+                .map { NSNumber(value: $0) },
+            dataType: .float32)
+        emptyKV = array
         return array
     }
 
@@ -1399,7 +1532,6 @@ final class VimeMLReranker {
         aneModels = [:]
         aneTierSmall = nil
         cachedPrefill = nil
-        zeroKV = nil
         malloc_zone_pressure_relief(nil, 0)
         let loadT0 = CFAbsoluteTimeGetCurrent()
         let names = small
@@ -1436,8 +1568,7 @@ final class VimeMLReranker {
             PerfLog.recordRerankError(error)
             aneModels = [:]
             aneTierSmall = nil
-            zeroKV = nil
-            aneLoadFailedUntil = Date()
+                aneLoadFailedUntil = Date()
                 .addingTimeInterval(300)
             malloc_zone_pressure_relief(nil, 0)
             return .loadFailed
@@ -1629,9 +1760,6 @@ struct VimeMLTokenizer {
     private var byFirstScalar: [Unicode.Scalar:
         [(piece: [Unicode.Scalar], score: Float, id: Int)]] = [:]
     private var minScore: Float = 0
-    /// Piece text by token id ("" for non-normal pieces),
-    /// for phrase decoding output.
-    private(set) var piecesByID: [String] = []
     /// Pure-hanzi pieces (id, text, char count): the only
     /// tokens phrase prediction may emit.
     private(set) var hanziTokens:
@@ -1651,12 +1779,10 @@ struct VimeMLTokenizer {
                   let type = Int(fields[1]) else { continue }
             let score = Float(bitPattern: bits)
             minScore = min(minScore, score)
-            while piecesByID.count <= id { piecesByID.append("") }
             // Type 0 = normal piece; byte/unknown/control pieces
             // never enter the lattice.
             guard type == 0 else { continue }
             let piece = Self.unescape(String(fields[2]))
-            piecesByID[id] = piece
             if !piece.isEmpty, piece.unicodeScalars.allSatisfy({
                 (0x4E00...0x9FFF).contains($0.value)
             }) {
@@ -1695,44 +1821,63 @@ struct VimeMLTokenizer {
                 .unicodeScalars)
         let n = scalars.count
         guard n > 0 else { return [] }
-        // best[i] = (score, previous index, token ids) for the
-        // prefix scalars[..<i].
+        // best[i] = (score, previous index, token id) for
+        // the prefix scalars[..<i]; id -1 marks the byte
+        // fallback for scalars[prev], whose byte ids are
+        // recomputed on the walk back. The old [[Int]]
+        // bestIDs allocated an array buffer per position
+        // per encode (17 encodes per rerank), and the
+        // piece comparison allocated a fresh Array slice
+        // for every candidate entry -- small-object churn
+        // on the rerank hot path.
         var bestScore = [Float](repeating: -.infinity, count: n + 1)
         var bestPrev = [Int](repeating: -1, count: n + 1)
-        var bestIDs = [[Int]](repeating: [], count: n + 1)
+        var bestID = [Int](repeating: -1, count: n + 1)
         bestScore[0] = 0
         for i in 0..<n where bestScore[i] > -.infinity {
             var matchedSingle = false
             for entry in byFirstScalar[scalars[i]] ?? [] {
                 let length = entry.piece.count
-                guard i + length <= n,
-                      Array(scalars[i..<(i + length)]) == entry.piece
-                else { continue }
+                guard i + length <= n else { continue }
+                var matches = true
+                for offset in 0..<length
+                where scalars[i + offset]
+                        != entry.piece[offset] {
+                    matches = false
+                    break
+                }
+                guard matches else { continue }
                 if length == 1 { matchedSingle = true }
                 let candidate = bestScore[i] + entry.score
                 if candidate > bestScore[i + length] {
                     bestScore[i + length] = candidate
                     bestPrev[i + length] = i
-                    bestIDs[i + length] = [entry.id]
+                    bestID[i + length] = entry.id
                 }
             }
             if !matchedSingle {
                 // Byte fallback with the SentencePiece unknown
                 // penalty (min piece score - 10).
-                let bytes = Array(String(scalars[i]).utf8)
                 let candidate = bestScore[i] + minScore - 10
                 if candidate > bestScore[i + 1] {
                     bestScore[i + 1] = candidate
                     bestPrev[i + 1] = i
-                    bestIDs[i + 1] = bytes.map { 8 + Int($0) }
+                    bestID[i + 1] = -1
                 }
             }
         }
         var out: [Int] = []
         var i = n
         while i > 0 {
-            out = bestIDs[i] + out
-            i = bestPrev[i]
+            let prev = bestPrev[i]
+            if bestID[i] >= 0 {
+                out.insert(bestID[i], at: 0)
+            } else {
+                let bytes = String(scalars[prev]).utf8
+                    .map { 8 + Int($0) }
+                out.insert(contentsOf: bytes, at: 0)
+            }
+            i = prev
         }
         return out
     }
