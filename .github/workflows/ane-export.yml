@@ -41,7 +41,7 @@ jobs:
         run: |
           python3 -m venv /tmp/venv
           /tmp/venv/bin/pip install -q --upgrade pip
-          /tmp/venv/bin/pip install -q torch==2.7.1 coremltools==9.0 numpy==2.3.5 sentencepiece==0.2.1
+          /tmp/venv/bin/pip install -q torch==2.7.1 coremltools==9.0 numpy==2.3.5 sentencepiece==0.2.1 tensorboard==2.20.0 setuptools==80.9.0
           /tmp/venv/bin/python -c "import torch, coremltools; print(torch.__version__, coremltools.__version__)"
 
       - name: Export and compare
