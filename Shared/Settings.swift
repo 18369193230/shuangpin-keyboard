@@ -71,13 +71,24 @@ enum Settings {
     private static var cache: [String: Any] = [:]
     private static var cacheLoaded = false
 
+    /// Keys the keyboard reads through the cache. The rest
+    /// of migratedKeys (bigram_counts, user_last_learned,
+    /// dict_versions, ...) are read directly where needed;
+    /// caching them here retained a second copy of the
+    /// nested bigram dictionary for the process lifetime.
+    private static let cachedKeys = [
+        "cloud_candidates", "local_rerank",
+        "falling_leaves", "falling_leaves_style",
+        "kb_height", "haptic_intensity",
+    ]
+
     /// Reload the cache from the suite. Cheap (six keys);
     /// call on keyboard appear / app settings display.
     static func refresh() {
         migrateIfNeeded()
         let suite = defaults
         var fresh: [String: Any] = [:]
-        for key in migratedKeys {
+        for key in cachedKeys {
             if let value = suite.object(forKey: key) {
                 fresh[key] = value
             }

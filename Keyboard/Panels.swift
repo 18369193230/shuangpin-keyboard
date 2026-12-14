@@ -636,8 +636,14 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
         back.backgroundColor = .systemGray5
         back.layer.cornerRadius = 19
         back.translatesAutoresizingMaskIntoConstraints = false
-        back.addAction(UIAction { _ in overlay.removeFromSuperview() },
-                       for: .touchUpInside)
+        // Weak capture: a strong one cycles
+        // overlay -> back button -> action -> overlay and
+        // leaks the whole picker (thousands of chip labels
+        // for a long text) on every open.
+        back.addAction(UIAction { [weak self, weak overlay] _ in
+            overlay?.removeFromSuperview()
+            self?.clearWordPicker()
+        }, for: .touchUpInside)
         overlay.addSubview(back)
 
         let title = UILabel()
@@ -720,6 +726,14 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
         let pan = UIPanGestureRecognizer(
             target: self, action: #selector(wordPickerPan(_:)))
         overlay.addGestureRecognizer(pan)
+    }
+
+    private func clearWordPicker() {
+        pickerOverlay = nil
+        pickerChips = []
+        pickerTokens = []
+        pickerStart = nil
+        pickerEnd = nil
     }
 
     private var pickerOverlay: UIView?
@@ -881,6 +895,7 @@ enum Calculator {
 
 final class SettingsPanelView: UIView {
     var onIntensityChanged: ((Double) -> Void)?
+    var onIntensityCommitted: ((Double) -> Void)?
     var onCopyPerfLog: (() -> Void)?
     var onHeightChanged: ((Double) -> Void)?
 
@@ -920,6 +935,15 @@ final class SettingsPanelView: UIView {
         slider.value = Float(intensity)
         slider.addTarget(self, action: #selector(sliderChanged),
                          for: .valueChanged)
+        // Persist only when the drag ends (same as the height
+        // slider): writing the shared suite on every
+        // valueChanged tick re-serializes the whole suite
+        // plist -- bigram table included -- dozens of times
+        // per drag, and the malloc arena keeps the peak.
+        slider.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            self.onIntensityCommitted?(Double(self.slider.value))
+        }, for: [.touchUpInside, .touchUpOutside, .touchCancel])
 
         let hint = UILabel()
         hint.text = "词库更新、大模型、云端候选、落叶等设置在「自然双拼」App 里"

@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import SQLite3
 
@@ -923,7 +924,21 @@ final class Engine {
         let active = activeDictionaryID
         var hashes = Set<Int>()
         var frequency: [Int: Int] = [:]
-        for state in allAddonStates() {
+        // Stream states one file at a time: allAddonStates()
+        // retained every decoded state (149k rows of string
+        // arrays) at once, a 20-40MB transient whose arena
+        // pages stayed in the footprint after release.
+        let stateFiles = (try? FileManager.default
+            .contentsOfDirectory(at: dictsURL,
+                                 includingPropertiesForKeys: nil))
+            ?? []
+        for file in stateFiles
+        where file.lastPathComponent.hasSuffix(".addon.json") {
+            let id = String(file.lastPathComponent
+                .dropLast(".addon.json".count))
+            guard let state = loadAddonState(id: id) else {
+                continue
+            }
             guard state.baseID == active,
                   addonStateIsConsistent(state, versions: versions)
             else { continue }
@@ -941,6 +956,9 @@ final class Engine {
         addonHashes = hashes
         addonFrequency = frequency
         saveOverlayIndex(fingerprint: fingerprint)
+        // The JSON decode peak is dead now; hand its pages
+        // back instead of sitting at the peak footprint.
+        malloc_zone_pressure_relief(nil, 0)
     }
 
     private func rowHash(_ code: String, _ word: String) -> Int {
@@ -2968,8 +2986,14 @@ final class Engine {
                 handle, "SELECT code, word, score FROM entries",
                 -1, &stmt, nil) == SQLITE_OK else { return }
             defer { sqlite3_finalize(stmt) }
-            var best: [Int: Int32] = [:]
-            best.reserveCapacity(300_000)
+            // One flat array sorted in place, not a 300k
+            // dictionary plus a sorted tuple copy plus the
+            // output Data: three coexisting copies peaked at
+            // 15-20MB in a memory-capped extension and the
+            // arena kept it. Entries are (word hash, score);
+            // duplicates keep the max during the write pass.
+            var entries: [(hash: Int, score: Int32)] = []
+            entries.reserveCapacity(400_000)
             while sqlite3_step(stmt) == SQLITE_ROW {
                 guard let cCode = sqlite3_column_text(stmt, 0),
                       let cText = sqlite3_column_text(stmt, 1)
@@ -2987,13 +3011,21 @@ final class Engine {
                     ? (overlayFrequency[rowHash]
                         ?? Self.neutralFrequency)
                     : stored
-                let hash = Self.stableHash(word)
-                let score = Int32(frequency)
-                if score > (best[hash] ?? 0) { best[hash] = score }
+                entries.append((Self.stableHash(word),
+                                Int32(frequency)))
             }
-            let sorted = best.sorted { $0.key < $1.key }
+            entries.sort {
+                $0.hash != $1.hash
+                    ? $0.hash < $1.hash : $0.score > $1.score
+            }
+            var uniqueCount = 0
+            var previousHash: Int?
+            for entry in entries where entry.hash != previousHash {
+                uniqueCount += 1
+                previousHash = entry.hash
+            }
             var data = Data()
-            data.reserveCapacity(24 + sorted.count * 16)
+            data.reserveCapacity(24 + uniqueCount * 16)
             func append32(_ value: UInt32) {
                 var v = value.littleEndian
                 withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
@@ -3005,14 +3037,19 @@ final class Engine {
             append32(0x3151_4657)
             append32(1)
             append64(fingerprint)
-            append32(UInt32(sorted.count))
+            append32(UInt32(uniqueCount))
             append32(0)
-            for entry in sorted {
-                append64(UInt64(bitPattern: Int64(entry.key)))
-                append32(UInt32(bitPattern: entry.value))
+            previousHash = nil
+            for entry in entries where entry.hash != previousHash {
+                previousHash = entry.hash
+                append64(UInt64(bitPattern: Int64(entry.hash)))
+                append32(UInt32(bitPattern: entry.score))
                 append32(0)
             }
+            entries = []
             try? data.write(to: outURL, options: .atomic)
+            data = Data()
+            malloc_zone_pressure_relief(nil, 0)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.accessLock.lock()

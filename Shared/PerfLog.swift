@@ -37,6 +37,35 @@ enum PerfLog {
     // Subsystem occupancy (LLM/cloud caches, model state),
     // published by the gear panel before summary().
     static var subsystemLine = ""
+    // Panel open/close footprint snapshots (last 12), so a
+    // footprint jump can be attributed to a panel transition
+    // instead of guessed from the final number alone.
+    static var panelSnapshots: [String] = []
+    static func footprintMB() -> Double {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<task_vm_info_data_t>.size
+                / MemoryLayout<integer_t>.size)
+        let ok = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self,
+                                 capacity: Int(count)) {
+                task_info(mach_task_self_,
+                          task_flavor_t(TASK_VM_INFO),
+                          $0, &count)
+            }
+        } == KERN_SUCCESS
+        return ok ? Double(info.phys_footprint) / 1_048_576 : -1
+    }
+    static func recordPanel(_ name: String, phase: String,
+                            views: Int) {
+        panelSnapshots.append(String(
+            format: "%@ %@ mem=%.1f views=%d",
+            name, phase, footprintMB(), views))
+        if panelSnapshots.count > 12 {
+            panelSnapshots.removeFirst(
+                panelSnapshots.count - 12)
+        }
+    }
     static func recordSeg(buffer: String, top: [String]) {
         guard buffer.count >= 8, !top.isEmpty else { return }
         let line = "\(buffer) -> \(top.prefix(3).joined(separator: " / "))"
@@ -124,6 +153,9 @@ enum PerfLog {
                 cacheLine.isEmpty ? "caches: n/a" : cacheLine,
                 subsystemLine.isEmpty
                     ? "subsys: n/a" : subsystemLine,
+                "panels: " + (panelSnapshots.isEmpty
+                    ? "none"
+                    : panelSnapshots.joined(separator: " | ")),
                 line("key", key), line("strip", strip),
                 line("flush", flush), line("rerank", rerank),
                 line("compute<=8", compute[0]),

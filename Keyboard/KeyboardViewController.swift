@@ -301,6 +301,7 @@ private var rerankWork: DispatchWorkItem?
     private var gapPanBeganAt: Date?
     private var gapPanIgnored = false
     private var hapticIntensity: Double = Settings.hapticIntensity
+    private var lastSliderFeedbackAt = Date.distantPast
 
     private let topBar = UIView()
     private let toolbarStack = UIStackView()
@@ -1786,7 +1787,14 @@ private var rerankWork: DispatchWorkItem?
         }
     }
 
+    private func viewCount(_ root: UIView) -> Int {
+        1 + root.subviews.reduce(0) { $0 + viewCount($1) }
+    }
+
     private func showPanel(_ newPanel: Panel) {
+        PerfLog.recordPanel("\(panel)->\(newPanel)",
+                            phase: "before",
+                            views: viewCount(view))
         if panel == .clipboard, newPanel != .clipboard {
             ClipboardStore.shared.unload()
         }
@@ -1823,6 +1831,17 @@ private var rerankWork: DispatchWorkItem?
         updateReturnKeyTitle()
         updateToggleTitles()
         refreshTopBar()
+        // Snapshot after the old panel is out of the tree;
+        // next runloop so its deallocation has landed, and
+        // return its arena pages instead of letting the
+        // footprint sit at the panel peak.
+        let label = "\(newPanel)"
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            malloc_zone_pressure_relief(nil, 0)
+            PerfLog.recordPanel(label, phase: "after",
+                                views: self.viewCount(self.view))
+        }
     }
 
     private func rowStack(_ views: [UIView], spacing: CGFloat = 5) -> UIStackView {
@@ -3028,6 +3047,21 @@ private var rerankWork: DispatchWorkItem?
             self?.publishSubsystemStats()
         }
         panelView.onIntensityChanged = { [weak self] value in
+            guard let self else { return }
+            // In-memory only while dragging; the suite write
+            // happens on touch-up (onIntensityCommitted).
+            // Preview vibration throttled: valueChanged fires
+            // per frame and each impact+prepare is work the
+            // drag does not need at 60Hz.
+            self.hapticIntensity = value
+            let now = Date()
+            if now.timeIntervalSince(self.lastSliderFeedbackAt)
+                >= 0.04 {
+                self.lastSliderFeedbackAt = now
+                self.feedback()
+            }
+        }
+        panelView.onIntensityCommitted = { [weak self] value in
             guard let self else { return }
             self.hapticIntensity = value
             Settings.hapticIntensity = value
