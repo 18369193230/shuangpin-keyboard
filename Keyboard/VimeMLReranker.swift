@@ -102,6 +102,8 @@ final class VimeMLReranker {
                 self.aneMode = false
                 self.aneTierSmall = nil
                 self.cachedPrefill = nil
+                self.zeroKV = nil
+                self.aneLoadFailedUntil = .distantPast
                 self.tokenizer = nil
                 self.loadedVersion = nil
                 // A fresh install deserves a fresh try even
@@ -153,6 +155,21 @@ final class VimeMLReranker {
     /// was pure repeated CPU (heat). Queue only.
     private var cachedPrefill: (tokens: [Int32], key: MLMultiArray,
                                 value: MLMultiArray)?
+    /// Shared all-zero KV at the resident tier's fixed
+    /// slot count, for the no-prefill case. padKV used to
+    /// allocate two fresh zero arrays (large tier
+    /// ~1.3MB each) on every such rerank. Sharing one
+    /// instance as both key and value is safe here even
+    /// if prediction wrote into its inputs (unverified):
+    /// this path always sends prefix_length 0, so every
+    /// KV slot is masked out and the values are never
+    /// read. Only the resident tier's size is kept.
+    private var zeroKV: (slots: Int, array: MLMultiArray)?
+    /// ANE tier load failure backoff (in-memory): without
+    /// it, a failing ANE load with no legacy package to
+    /// fall back to retried the full MLModel load on
+    /// every rerank. Cleared on model version change.
+    private var aneLoadFailedUntil = Date.distantPast
     private var tokenizer: VimeMLTokenizer?
     private var loading = false
     /// Failure backoff, persisted so a process restart (the
@@ -191,12 +208,18 @@ final class VimeMLReranker {
             // ~1.3MB at the large tier) otherwise leave
             // footprint ratcheting up with typing.
             var scores: [Double?]?
+            let footprintBefore = PerfLog.footprintMB()
+            let rerankTotalBefore = PerfLog.rerankTotal
             autoreleasepool {
                 scores = self.scoreLocked(context: context,
                                           candidates: candidates)
             }
-            PerfLog.recordRerankFootprint()
-            if PerfLog.rerankTotal % 16 == 0 {
+            PerfLog.recordRerankFootprint(
+                beforeMB: footprintBefore,
+                counted: PerfLog.rerankTotal
+                    > rerankTotalBefore)
+            if PerfLog.rerankTotal > 0,
+               PerfLog.rerankTotal % 16 == 0 {
                 malloc_zone_pressure_relief(nil, 0)
             }
             DispatchQueue.main.async { completion(scores) }
@@ -228,6 +251,7 @@ final class VimeMLReranker {
             self?.aneMode = false
             self?.aneTierSmall = nil
             self?.cachedPrefill = nil
+            self?.zeroKV = nil
             self?.tokenizer = nil
             malloc_zone_pressure_relief(nil, 0)
         }
@@ -331,13 +355,32 @@ final class VimeMLReranker {
         if aneMode {
             let wantSmall = maxSuffix0 <= 8
                 && prefix.count - 1 <= 32
-            if !ensureANETier(small: wantSmall) {
-                // ANE load failed or memory too tight:
-                // fall back to legacy CPU package in the
-                // same call when it exists.
+            switch ensureANETier(small: wantSmall) {
+            case .ready:
+                break
+            case .memoryTight, .backoff:
+                // Memory too tight to start an ANE load:
+                // do NOT load the legacy CPU package
+                // instead (that adds its own peak exactly
+                // when memory is short), and keep aneMode
+                // plus any resident tier so a later rerank
+                // can retry. Engine order stands.
+                return nil
+            case .loadFailed:
+                // ANE load failed: fall back to the legacy
+                // CPU package in the same call when it
+                // exists. With no legacy files, keep
+                // aneMode and let the backoff in
+                // ensureANETier stop per-rerank retries.
+                let legacyExists = FileManager.default
+                    .fileExists(atPath: cacheDirectory
+                        .appendingPathComponent(
+                            "model.mlmodelc").path)
+                guard legacyExists else { return nil }
                 aneMode = false
                 aneModels = [:]
                 aneTierSmall = nil
+                zeroKV = nil
                 do {
                     guard #available(iOS 18, *) else {
                         return nil
@@ -349,6 +392,8 @@ final class VimeMLReranker {
                                 "vimeml-vocab.txt"))
                 } catch {
                     PerfLog.recordRerankError(error)
+                    loadFailedUntil = Date()
+                        .addingTimeInterval(300)
                     return nil
                 }
             }
@@ -424,10 +469,19 @@ final class VimeMLReranker {
             var prefixKey = cache?.key ?? zeroSlot
             var prefixValue = cache?.value ?? zeroSlot
             if aneMode {
-                prefixKey = try Self.padKV(prefixKey,
-                                           slots: kvSlots)
-                prefixValue = try Self.padKV(prefixValue,
-                                             slots: kvSlots)
+                if cache == nil {
+                    // No prefill: reuse the shared zero KV
+                    // at fixed slots instead of padKV
+                    // allocating two fresh zero arrays.
+                    let zero = try zeroKVArray(slots: kvSlots)
+                    prefixKey = zero
+                    prefixValue = zero
+                } else {
+                    prefixKey = try Self.padKV(prefixKey,
+                                               slots: kvSlots)
+                    prefixValue = try Self.padKV(prefixValue,
+                                                 slots: kvSlots)
+                }
             }
             let provider = try MLDictionaryFeatureProvider(dictionary: [
                 "input_ids": MLFeatureValue(multiArray: inputIDs),
@@ -532,6 +586,21 @@ final class VimeMLReranker {
                 .multiArrayValue
         else { throw CocoaError(.featureUnsupported) }
         return (key, value)
+    }
+
+    /// Shared zero KV (9,1,6,slots,64); see zeroKV.
+    private func zeroKVArray(
+        slots: Int
+    ) throws -> MLMultiArray {
+        if let zeroKV, zeroKV.slots == slots {
+            return zeroKV.array
+        }
+        let array = try MLMultiArray(
+            shape: [9, 1, 6, slots, 64]
+                .map { NSNumber(value: $0) },
+            dataType: .float32)
+        zeroKV = (slots, array)
+        return array
     }
 
     /// Copy KV (9,1,6,T,64) into a zero array with the
@@ -641,29 +710,42 @@ final class VimeMLReranker {
         }
     }
 
+    enum ANETierResult {
+        case ready
+        /// Available memory too tight to start a load;
+        /// caller must not load anything else either.
+        case memoryTight
+        /// Load threw; caller may fall back to legacy.
+        case loadFailed
+        /// Recent load failure, still in backoff.
+        case backoff
+    }
+
     /// Load the needed ANE tier (score+prefix pair),
     /// releasing the other tier first so the switch peak
     /// never holds four specialized models. Sticky: once
     /// large is resident, small requests reuse large
     /// (shapes still fit, ANE share is higher there).
-    /// Returns false on load failure or when available
-    /// memory is too tight; caller falls back to legacy.
-    private func ensureANETier(small: Bool) -> Bool {
+    private func ensureANETier(small: Bool) -> ANETierResult {
         if let resident = aneTierSmall,
            resident == small || !resident {
-            return !aneModels.isEmpty
+            return aneModels.isEmpty ? .loadFailed : .ready
         }
-        guard #available(iOS 18, *) else { return false }
+        guard Date() >= aneLoadFailedUntil else {
+            return .backoff
+        }
+        guard #available(iOS 18, *) else { return .loadFailed }
         let availMB = Double(os_proc_available_memory())
             / 1_048_576
         PerfLog.availMemBeforeLoadMB = availMB
         // One tier specialized in ~11MB on device; refuse
-        // to start a load that would cross the jetsam
-        // line. Legacy CPU package is the fallback.
+        // to start a load when headroom is this thin.
+        // 28MB is a behaviour threshold, not a claim
+        // about the extension's memory limit.
         guard availMB > 28 else {
             PerfLog.aneLine = String(
                 format: "ane: skipped, avail %.0fMB", availMB)
-            return false
+            return .memoryTight
         }
         let compiled = cacheDirectory
             .appendingPathComponent("model-ane.mlmodelc")
@@ -672,7 +754,9 @@ final class VimeMLReranker {
         aneModels = [:]
         aneTierSmall = nil
         cachedPrefill = nil
+        zeroKV = nil
         malloc_zone_pressure_relief(nil, 0)
+        let loadT0 = CFAbsoluteTimeGetCurrent()
         let names = small
             ? ["score_b16_t8_p32", "prefix_t32"]
             : ["score_b16_t32_p96", "prefix_t96"]
@@ -688,6 +772,10 @@ final class VimeMLReranker {
             }
             aneModels = loaded
             aneTierSmall = small
+            recordLoadMs(tier: small ? "small" : "large",
+                         ms: (CFAbsoluteTimeGetCurrent()
+                             - loadT0) * 1000,
+                         memBefore: memBefore)
             malloc_zone_pressure_relief(nil, 0)
             PerfLog.tierSwitches += 1
             PerfLog.tierSwitchLine = String(
@@ -698,18 +786,45 @@ final class VimeMLReranker {
                 format: "ane: %@ tier loading mem %.1f->%.1fMB",
                 small ? "small" : "large",
                 memBefore, PerfLog.footprintMB())
-            return true
+            return .ready
         } catch {
             PerfLog.recordRerankError(error)
             aneModels = [:]
             aneTierSmall = nil
+            zeroKV = nil
+            aneLoadFailedUntil = Date()
+                .addingTimeInterval(300)
             malloc_zone_pressure_relief(nil, 0)
-            return false
+            return .loadFailed
         }
+    }
+
+    /// Persist the last 8 model load durations across
+    /// extension process restarts (standard defaults,
+    /// same store as the load-failure backoff), so the
+    /// log can answer whether ANE specialization is
+    /// cached between launches. Read by PerfLog.summary.
+    private func recordLoadMs(tier: String, ms: Double,
+                              memBefore: Double) {
+        let entry = String(
+            format: "%d %@ %.0fms mem%.1f->%.1f",
+            Int(Date().timeIntervalSince1970), tier, ms,
+            memBefore, PerfLog.footprintMB())
+        var history = UserDefaults.standard
+            .stringArray(forKey: "vimeml_load_ms_history")
+            ?? []
+        history.append(entry)
+        if history.count > 8 {
+            history.removeFirst(history.count - 8)
+        }
+        UserDefaults.standard.set(
+            history, forKey: "vimeml_load_ms_history")
     }
 
     @available(iOS 18, *)
     private func loadLegacy(dir: URL, vocab: URL) throws {
+        let loadT0 = CFAbsoluteTimeGetCurrent()
+        let memBefore = PerfLog.footprintMB()
         let compiled = dir.appendingPathComponent(
             "model.mlmodelc")
         PerfLog.availMemBeforeLoadMB =
@@ -729,6 +844,10 @@ final class VimeMLReranker {
         aneTierSmall = nil
         tokenizer = try VimeMLTokenizer(vocabURL: vocab)
         loadedVersion = installedVersion
+        recordLoadMs(tier: "legacy",
+                     ms: (CFAbsoluteTimeGetCurrent()
+                         - loadT0) * 1000,
+                     memBefore: memBefore)
         setState(.ready)
         malloc_zone_pressure_relief(nil, 0)
     }
@@ -771,25 +890,57 @@ final class VimeMLReranker {
     ) -> String {
         guard case let .program(program) = plan.modelStructure
         else { return "\(name): not a program" }
+        // Only this function: iterating program.functions
+        // .values made every function report the whole
+        // package's op count (3326 for both tiers).
+        guard let function = program.functions[name]
+        else { return "\(name): no such function" }
+        func deviceName(_ device: MLComputeDevice) -> String {
+            switch device {
+            case .cpu(_): return "CPU"
+            case .gpu(_): return "GPU"
+            case .neuralEngine(_): return "ANE"
+            @unknown default: return "?"
+            }
+        }
         var costByDevice: [String: Double] = [:]
         var countByDevice: [String: Int] = [:]
         var nonANE: [String: Double] = [:]
+        var nonANESupported: [String: Set<String>] = [:]
         var totalCost = 0.0
         var totalOps = 0
-        for function in program.functions.values {
-            for op in function.block.operations {
-                let device = plan.deviceUsage(for: op)
-                    .map { String(describing: $0.preferred) }
-                    ?? "unknown"
-                let cost = plan.estimatedCost(of: op)?.weight
-                    ?? 0
-                costByDevice[device, default: 0] += cost
-                countByDevice[device, default: 0] += 1
-                totalCost += cost
-                totalOps += 1
-                if !device.contains("neural") {
-                    nonANE[op.operatorName, default: 0] += cost
-                }
+        var constOps = 0
+        for op in function.block.operations {
+            // Constants (weights) get no device and no
+            // cost; counting them polluted ops totals
+            // (2913 "unknown" of 3326). Count separately.
+            if op.operatorName == "const" {
+                constOps += 1
+                continue
+            }
+            let usage = plan.deviceUsage(for: op)
+            let device = usage.map {
+                deviceName($0.preferred)
+            } ?? "unknown"
+            let cost = plan.estimatedCost(of: op)?.weight
+                ?? 0
+            costByDevice[device, default: 0] += cost
+            countByDevice[device, default: 0] += 1
+            totalCost += cost
+            totalOps += 1
+            // Enum match, not string contains: the old
+            // !device.contains("neural") never matched
+            // "MLNeuralEngineComputeDevice" (case), so
+            // ANE ops were counted as non-ANE and topOps
+            // summed to ~75% against 23% CPU cost.
+            if device != "ANE" {
+                nonANE[op.operatorName, default: 0] += cost
+                // Supported devices tell whether e.g.
+                // gather cannot run on ANE at all or was
+                // merely not preferred there.
+                nonANESupported[op.operatorName, default: []]
+                    .formUnion((usage?.supported ?? [])
+                        .map(deviceName))
             }
         }
         let devices = costByDevice.keys.sorted()
@@ -805,14 +956,19 @@ final class VimeMLReranker {
         let top = nonANE.sorted { $0.value > $1.value }
             .prefix(5)
             .map { entry in
-                String(format: "%@ %.1f%%", entry.key,
-                       totalCost > 0
-                           ? entry.value / totalCost * 100 : 0)
+                let supported = (nonANESupported[entry.key]
+                    ?? []).sorted().joined(separator: "+")
+                return String(
+                    format: "%@ %.1f%% sup[%@]", entry.key,
+                    totalCost > 0
+                        ? entry.value / totalCost * 100 : 0,
+                    supported)
             }
             .joined(separator: ",")
         return String(
-            format: "%@ ops=%d devices[%@] topOps=[%@]",
-            name, totalOps, devices, top)
+            format: "%@ ops=%d const=%d devices[%@] "
+                + "topNonANE=[%@]",
+            name, totalOps, constOps, devices, top)
     }
 
 }

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Temporary perf instrumentation for the long-input hitch:
@@ -74,15 +75,144 @@ enum PerfLog {
     static var tierSwitches = 0
     static var tierSwitchLine = ""
     static var diagnoseCount = 0
-    static func recordRerankFootprint() {
+    // Per-rerank footprint delta (after - before, sampled
+    // around scoreLocked): cumulative sum + last value, so
+    // growth can be attributed to reranks themselves vs
+    // everything else between them (panels, VC rebuilds,
+    // glyph caches). Counted only when the rerank counter
+    // actually advanced (model unavailable = no rerank).
+    static var rerankDeltaSumMB = 0.0
+    static var rerankDeltaLastMB = 0.0
+    static var rerankDeltaCount = 0
+    static func recordRerankFootprint(beforeMB: Double,
+                                       counted: Bool) {
         let mb = footprintMB()
         guard mb > 0 else { return }
+        if counted, beforeMB > 0 {
+            rerankDeltaLastMB = mb - beforeMB
+            rerankDeltaSumMB += rerankDeltaLastMB
+            rerankDeltaCount += 1
+        }
         if memFirstMB < 0 { memFirstMB = mb }
         memLastMB = mb
         if mb > memPeakMB {
             memPeakMB = mb
             memPeakAtRerank = rerankTotal
         }
+    }
+    /// Live malloc bytes across all zones (size_in_use).
+    /// Compared against footprint this separates live
+    /// objects from pages malloc took and never returned:
+    /// footprint up + in-use flat = arena retention;
+    /// both up together = something is really retained.
+    static func mallocInUseMB() -> Double {
+        var stats = malloc_statistics_t()
+        malloc_zone_statistics(nil, &stats)
+        return Double(stats.size_in_use) / 1_048_576
+    }
+    /// Headroom before jetsam, for reference only: the
+    /// real limit is not a fixed number we may assume,
+    /// footprint + available is only an estimate of it.
+    static func availMB() -> Double {
+        Double(os_proc_available_memory()) / 1_048_576
+    }
+    // Lifecycle snapshots (viewDidLoad / viewWillAppear /
+    // deinit, last 12): footprint + malloc in-use + avail,
+    // so VC rebuilds (vcDeinit climbing) can be priced
+    // separately from rerank creep.
+    static var lifecycleSnapshots: [String] = []
+    static func recordLifecycle(_ name: String) {
+        lifecycleSnapshots.append(String(
+            format: "%@ mem=%.1f mallocInUse=%.1f avail=%.1f",
+            name, footprintMB(), mallocInUseMB(), availMB()))
+        if lifecycleSnapshots.count > 12 {
+            lifecycleSnapshots.removeFirst(
+                lifecycleSnapshots.count - 12)
+        }
+    }
+    // Last panel close (settings/clipboard -> letters):
+    // footprint before the switch vs next runloop after,
+    // answering whether opening a panel to copy the log
+    // inflates the number permanently or only while open.
+    static var panelCloseLine = ""
+    static func recordPanelClose(from: String,
+                                 beforeMB: Double) {
+        panelCloseLine = String(
+            format: "panelClose: %@->letters %.1f->%.1fMB",
+            from, beforeMB, footprintMB())
+    }
+    /// VM region attribution by user_tag, run only when
+    /// the log is copied: dirtied+swapped pages per tag
+    /// into a fixed 256-entry table (no per-region
+    /// allocation), bucketed malloc / CoreGraphics /
+    /// IOSurface / CoreAnimation / other, plus the top
+    /// raw tags so bucket labels stay verifiable.
+    /// Tag numbers are VM_MEMORY_* from
+    /// <mach/vm_statistics.h>: malloc family 1-13,
+    /// CoreAnimation 54/60, CGImage/CoreGraphics 61-66,
+    /// ImageIO 77, IOSurface 94.
+    static func vmTagSummary() -> String {
+        var totals = [UInt64](repeating: 0, count: 256)
+        var address: vm_address_t = 0
+        var depth: UInt32 = 0
+        let page = UInt64(vm_kernel_page_size)
+        var iterations = 0
+        while iterations < 200_000 {
+            iterations += 1
+            var size: vm_size_t = 0
+            var info = vm_region_submap_info_64()
+            var count = mach_msg_type_number_t(
+                MemoryLayout<vm_region_submap_info_64>.stride
+                    / MemoryLayout<Int32>.stride)
+            let kr = withUnsafeMutablePointer(to: &info) {
+                pointer in
+                pointer.withMemoryRebound(
+                    to: Int32.self, capacity: Int(count)) {
+                    vm_region_recurse_64(
+                        mach_task_self_, &address, &size,
+                        &depth, $0, &count)
+                }
+            }
+            guard kr == KERN_SUCCESS, size > 0 else { break }
+            if info.is_submap != 0 {
+                depth += 1
+                continue
+            }
+            let dirty = (UInt64(info.pages_dirtied)
+                + UInt64(info.pages_swapped_out)) * page
+            let tag = Int(info.user_tag)
+            if tag < totals.count {
+                totals[tag] += dirty
+            } else {
+                totals[0] += dirty
+            }
+            address += size
+        }
+        func bucket(_ tags: [Int]) -> Double {
+            Double(tags.reduce(UInt64(0)) { $0 + totals[$1] })
+                / 1_048_576
+        }
+        let mallocMB = bucket([1, 2, 3, 4, 6, 7, 8, 9, 11,
+                               12, 13])
+        let cgMB = bucket([61, 63, 64, 65, 66, 77])
+        let surfaceMB = bucket([94])
+        let caMB = bucket([54, 60])
+        let totalMB = Double(totals.reduce(0, +)) / 1_048_576
+        let otherMB = max(0, totalMB - mallocMB - cgMB
+            - surfaceMB - caMB)
+        let top = totals.enumerated()
+            .filter { $0.element > 0 }
+            .sorted { $0.element > $1.element }
+            .prefix(6)
+            .map { String(format: "tag%d=%.1f", $0.offset,
+                          Double($0.element) / 1_048_576) }
+            .joined(separator: " ")
+        return String(
+            format: "vmtags(dirtyMB): malloc=%.1f cg=%.1f "
+                + "iosurface=%.1f ca=%.1f other=%.1f "
+                + "total=%.1f top[%@]",
+            mallocMB, cgMB, surfaceMB, caMB, otherMB,
+            totalMB, top)
     }
     static let processStart = Date()
     static func recordRerankError(_ error: Error) {
@@ -119,6 +249,24 @@ enum PerfLog {
         if segSamples.last == line { return }
         segSamples.append(line)
         if segSamples.count > 60 { segSamples.removeFirst(segSamples.count - 60) }
+    }
+    /// Rerank outcome for the same buffer: top 3 after
+    /// reranking and whether the order was actually
+    /// applied to the strip. recordSeg alone only shows
+    /// engine order, so same-sound misses could not be
+    /// attributed to beam vs blend weight vs stale drop.
+    static func recordSegRerank(buffer: String,
+                                top: [String],
+                                applied: Bool) {
+        guard buffer.count >= 8, !top.isEmpty else { return }
+        let line = "\(buffer) -> rerank["
+            + (applied ? "applied" : "not-applied") + "]: "
+            + top.prefix(3).joined(separator: " / ")
+        if segSamples.last == line { return }
+        segSamples.append(line)
+        if segSamples.count > 60 {
+            segSamples.removeFirst(segSamples.count - 60)
+        }
     }
     static func recordCompute(_ t0: CFAbsoluteTime, bufferCount: Int) {
         let bucket = bufferCount <= 8 ? 0
@@ -184,12 +332,29 @@ enum PerfLog {
         // A high footprint with low internal is mostly
         // purgeable mmap (dictionary/model/wordfreq), not a
         // heap leak; internal tracking footprint is heap.
+        // NOTE: footprint is the jetsam ledger and does NOT
+        // equal internal + compressed (it also counts e.g.
+        // IOKit-mapped dirty pages and excludes some
+        // internal accounting); mem < internal is expected,
+        // not a formula change. avail is os_proc_available_
+        // memory at copy time; footprint+avail only
+        // estimates the limit, it is not a fixed cap.
         func mb(_ v: UInt64) -> Double { Double(v) / 1_048_576 }
+        let avail = availMB()
         let memLine = String(
             format: "mem: %.1f MB internal=%.1f external=%.1f "
-                + "compressed=%.1f resident=%.1f",
+                + "compressed=%.1f resident=%.1f "
+                + "mallocInUse=%.1f avail=%.1f sum~%.1f",
             footprint, mb(info.internal), mb(info.external),
-            mb(info.compressed), mb(info.resident_size))
+            mb(info.compressed), mb(info.resident_size),
+            mallocInUseMB(), avail, footprint + avail)
+        // Model load history persisted across extension
+        // process restarts (written by VimeMLReranker):
+        // answers whether ANE specialization is cached
+        // between launches or paid again every time.
+        let loadHistory = UserDefaults.standard
+            .stringArray(forKey: "vimeml_load_ms_history")
+            ?? []
         return [appGroupLine, memLine,
                 String(format: "clipboard: items=%d textKB=%.0f "
                     + "fileKB=%.0f loaded=%d",
@@ -202,11 +367,24 @@ enum PerfLog {
                     ? "subsys: n/a" : subsystemLine,
                 String(format: "memtrack: rerank n=%d "
                     + "first=%.1f last=%.1f peak=%.1f@%d "
+                    + "deltaSum=%.1f deltaLast=%.2f deltaN=%d "
                     + "tierSwitches=%d diag=%d %@",
                     rerankTotal, memFirstMB, memLastMB,
                     memPeakMB, memPeakAtRerank,
+                    rerankDeltaSumMB, rerankDeltaLastMB,
+                    rerankDeltaCount,
                     tierSwitches, diagnoseCount,
                     tierSwitchLine),
+                vmTagSummary(),
+                "lifecycle: " + (lifecycleSnapshots.isEmpty
+                    ? "none"
+                    : lifecycleSnapshots
+                        .joined(separator: " | ")),
+                panelCloseLine.isEmpty
+                    ? "panelClose: none" : panelCloseLine,
+                "loadMs: " + (loadHistory.isEmpty
+                    ? "none"
+                    : loadHistory.joined(separator: " | ")),
                 "panels: " + (panelSnapshots.isEmpty
                     ? "none"
                     : panelSnapshots.joined(separator: " | "))

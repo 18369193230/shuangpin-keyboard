@@ -432,6 +432,7 @@ private var rerankWork: DispatchWorkItem?
             guard let self, !self.buffer.isEmpty else { return }
             self.scheduleCandidateRefresh()
         }
+        PerfLog.recordLifecycle("viewDidLoad")
     }
 
     deinit {
@@ -440,6 +441,7 @@ private var rerankWork: DispatchWorkItem?
                 overlayObserver)
         }
         PerfLog.controllerDeinitCount += 1
+        PerfLog.recordLifecycle("deinit")
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -497,6 +499,7 @@ private var rerankWork: DispatchWorkItem?
             }
         }
         updateReturnKeyTitle()
+        PerfLog.recordLifecycle("viewWillAppear")
     }
 
     override func didReceiveMemoryWarning() {
@@ -1862,6 +1865,13 @@ private var rerankWork: DispatchWorkItem?
         // (ClipboardStore.unload), not per switch.
         PerfLog.recordPanel("\(panel)->\(newPanel)",
                             phase: "before")
+        // Panel close baseline: footprint before leaving
+        // a non-letters panel for letters, compared with
+        // next-runloop after in the async snapshot below.
+        let closingPanel = panel != .letters
+            && newPanel == .letters ? "\(panel)" : nil
+        let closingMemBefore = closingPanel == nil
+            ? 0 : PerfLog.footprintMB()
         let closingClipboard = panel == .clipboard
             && newPanel != .clipboard
         if closingClipboard {
@@ -1911,6 +1921,11 @@ private var rerankWork: DispatchWorkItem?
                 malloc_zone_pressure_relief(nil, 0)
             }
             PerfLog.recordPanel(label, phase: "after")
+            if let closingPanel {
+                PerfLog.recordPanelClose(
+                    from: closingPanel,
+                    beforeMB: closingMemBefore)
+            }
         }
     }
 
@@ -3860,13 +3875,19 @@ private var rerankWork: DispatchWorkItem?
                 order.insert(word, at: 2)
             }
             guard order != self.candidates.map(\.text) else {
+                PerfLog.recordSegRerank(
+                    buffer: snapshot, top: order,
+                    applied: false)
                 return
             }
             if self.shouldDeferStripRefresh {
                 self.pendingRerank = (snapshot, order)
                 self.scheduleDeferredStripRefresh()
             } else {
-                self.applyRerankOrder(order)
+                let applied = self.applyRerankOrder(order)
+                PerfLog.recordSegRerank(
+                    buffer: snapshot, top: order,
+                    applied: applied)
                 self.refreshTopBar()
             }
         }
@@ -3879,8 +3900,17 @@ private var rerankWork: DispatchWorkItem?
         guard let pending = pendingRerank else { return false }
         pendingRerank = nil
         guard pending.buffer == buffer,
-              candidatesBuffer == buffer else { return false }
-        return applyRerankOrder(pending.order)
+              candidatesBuffer == buffer else {
+            PerfLog.recordSegRerank(
+                buffer: pending.buffer, top: pending.order,
+                applied: false)
+            return false
+        }
+        let applied = applyRerankOrder(pending.order)
+        PerfLog.recordSegRerank(
+            buffer: pending.buffer, top: pending.order,
+            applied: applied)
+        return applied
     }
 
     /// Reorder candidates to match `order` (candidate texts).
