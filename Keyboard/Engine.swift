@@ -3855,6 +3855,8 @@ final class Engine {
     private static let persistQueue =
         DispatchQueue(label: "shuangpin.persist", qos: .utility,
                       autoreleaseFrequency: .workItem)
+    /// Touched only on persistQueue.
+    private static var lastPersistRelief = Date.distantPast
 
     private func persistNow() {
         accessLock.lock()
@@ -3946,7 +3948,14 @@ final class Engine {
                     self.accessLock.unlock()
                 }
             }
-            malloc_zone_pressure_relief(nil, 0)
+            // At most one arena sweep per 30s of persists
+            // (persistQueue is serial): a sweep after every
+            // pause returned pages typing faulted right back.
+            let now = Date()
+            if now.timeIntervalSince(Engine.lastPersistRelief) >= 30 {
+                Engine.lastPersistRelief = now
+                malloc_zone_pressure_relief(nil, 0)
+            }
             PerfLog.recordStageDelta(
                 "persist", beforeMB: persistBeforeMB)
         }

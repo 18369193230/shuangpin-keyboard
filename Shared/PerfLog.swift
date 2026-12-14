@@ -5,6 +5,12 @@ import Foundation
 /// per-stage timings bucketed by buffer length, copied out
 /// from the gear panel. Remove once located.
 enum PerfLog {
+    /// Guards the state below that is written off the main
+    /// thread (vimeml queue, persist queue, candidate queue,
+    /// clipboard io) and read by summary(). Recursive: the
+    /// record helpers call each other. Held only for
+    /// in-memory reads/writes, never across IO.
+    private static let lock = NSRecursiveLock()
     static var key: [Double] = []
     static var strip: [Double] = []
     static var flush: [Double] = []
@@ -12,6 +18,7 @@ enum PerfLog {
     // compute bucketed by buffer letters: <=8, <=16, <=24, >24
     static var compute: [[Double]] = [[], [], [], []]
     static func record(_ list: inout [Double], _ t0: CFAbsoluteTime) {
+        lock.lock(); defer { lock.unlock() }
         list.append((CFAbsoluteTimeGetCurrent() - t0) * 1000)
         if list.count > 600 { list.removeFirst(list.count - 600) }
     }
@@ -20,18 +27,39 @@ enum PerfLog {
     static var segSamples: [String] = []
     static var stages: [String: [Double]] = [:]
     static func recordStage(_ name: String, _ t0: CFAbsoluteTime) {
+        lock.lock(); defer { lock.unlock() }
         var list = stages[name] ?? []
         record(&list, t0)
         stages[name] = list
     }
-    static var queryCount = 0
-    static var queryMs = 0.0
+    private static var _queryCount: Int = 0
+    static var queryCount: Int {
+        get { lock.lock(); defer { lock.unlock() }; return _queryCount }
+        set { lock.lock(); _queryCount = newValue; lock.unlock() }
+    }
+    private static var _queryMs: Double = 0.0
+    static var queryMs: Double {
+        get { lock.lock(); defer { lock.unlock() }; return _queryMs }
+        set { lock.lock(); _queryMs = newValue; lock.unlock() }
+    }
     // Clipboard history size, published by ClipboardStore
     // (keyboard only; the host app never sets these). Count
     // and bytes are last-known when unloaded.
-    static var clipboardCount = 0
-    static var clipboardTextBytes = 0
-    static var clipboardLoaded = false
+    private static var _clipboardCount: Int = 0
+    static var clipboardCount: Int {
+        get { lock.lock(); defer { lock.unlock() }; return _clipboardCount }
+        set { lock.lock(); _clipboardCount = newValue; lock.unlock() }
+    }
+    private static var _clipboardTextBytes: Int = 0
+    static var clipboardTextBytes: Int {
+        get { lock.lock(); defer { lock.unlock() }; return _clipboardTextBytes }
+        set { lock.lock(); _clipboardTextBytes = newValue; lock.unlock() }
+    }
+    private static var _clipboardLoaded: Bool = false
+    static var clipboardLoaded: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _clipboardLoaded }
+        set { lock.lock(); _clipboardLoaded = newValue; lock.unlock() }
+    }
     // Engine cache occupancy, published by the gear panel
     // right before summary() (Engine is keyboard/app only).
     static var cacheLine = ""
@@ -55,11 +83,31 @@ enum PerfLog {
     // model load, rerank error count + last error text,
     // available memory recorded before model load, and
     // total rerank calls for a per-minute rate.
-    static var aneLine = ""
-    static var rerankErrorCount = 0
-    static var rerankLastError = ""
-    static var availMemBeforeLoadMB = -1.0
-    static var rerankTotal = 0
+    private static var _aneLine: String = ""
+    static var aneLine: String {
+        get { lock.lock(); defer { lock.unlock() }; return _aneLine }
+        set { lock.lock(); _aneLine = newValue; lock.unlock() }
+    }
+    private static var _rerankErrorCount: Int = 0
+    static var rerankErrorCount: Int {
+        get { lock.lock(); defer { lock.unlock() }; return _rerankErrorCount }
+        set { lock.lock(); _rerankErrorCount = newValue; lock.unlock() }
+    }
+    private static var _rerankLastError: String = ""
+    static var rerankLastError: String {
+        get { lock.lock(); defer { lock.unlock() }; return _rerankLastError }
+        set { lock.lock(); _rerankLastError = newValue; lock.unlock() }
+    }
+    private static var _availMemBeforeLoadMB: Double = -1.0
+    static var availMemBeforeLoadMB: Double {
+        get { lock.lock(); defer { lock.unlock() }; return _availMemBeforeLoadMB }
+        set { lock.lock(); _availMemBeforeLoadMB = newValue; lock.unlock() }
+    }
+    private static var _rerankTotal: Int = 0
+    static var rerankTotal: Int {
+        get { lock.lock(); defer { lock.unlock() }; return _rerankTotal }
+        set { lock.lock(); _rerankTotal = newValue; lock.unlock() }
+    }
     // Footprint tracking across reranks (1.1.6 grew
     // 28.8 -> 43.3MB with typing while every cache
     // stayed in the hundreds of KB): first/last/peak
@@ -72,9 +120,21 @@ enum PerfLog {
     static var memLastMB = -1.0
     static var memPeakMB = -1.0
     static var memPeakAtRerank = 0
-    static var tierSwitches = 0
-    static var tierSwitchLine = ""
-    static var diagnoseCount = 0
+    private static var _tierSwitches: Int = 0
+    static var tierSwitches: Int {
+        get { lock.lock(); defer { lock.unlock() }; return _tierSwitches }
+        set { lock.lock(); _tierSwitches = newValue; lock.unlock() }
+    }
+    private static var _tierSwitchLine: String = ""
+    static var tierSwitchLine: String {
+        get { lock.lock(); defer { lock.unlock() }; return _tierSwitchLine }
+        set { lock.lock(); _tierSwitchLine = newValue; lock.unlock() }
+    }
+    private static var _diagnoseCount: Int = 0
+    static var diagnoseCount: Int {
+        get { lock.lock(); defer { lock.unlock() }; return _diagnoseCount }
+        set { lock.lock(); _diagnoseCount = newValue; lock.unlock() }
+    }
     // Per-rerank footprint delta (after - before, sampled
     // around scoreLocked): cumulative sum + last value, so
     // growth can be attributed to reranks themselves vs
@@ -86,6 +146,7 @@ enum PerfLog {
     static var rerankDeltaCount = 0
     static func recordRerankFootprint(beforeMB: Double,
                                        counted: Bool) {
+        lock.lock(); defer { lock.unlock() }
         let mb = footprintMB()
         guard mb > 0 else { return }
         if counted, beforeMB > 0 {
@@ -119,9 +180,8 @@ enum PerfLog {
         func mb(_ v: Int) -> Double { Double(v) / 1_048_576 }
         return String(
             format: "malloc: blocksInUse=%d inUse=%.1f "
-                + "maxInUse=%.1f allocated=%.1f frag=%.1f",
+                + "allocated=%.1f frag=%.1f",
             Int(stats.blocks_in_use), mb(stats.size_in_use),
-            mb(stats.max_size_in_use),
             mb(stats.size_allocated),
             mb(stats.size_allocated - stats.size_in_use))
     }
@@ -146,6 +206,7 @@ enum PerfLog {
     static var stageDeltaLast: [String: Double] = [:]
     static func recordStageDelta(_ name: String,
                                  beforeMB: Double) {
+        lock.lock(); defer { lock.unlock() }
         guard beforeMB > 0 else { return }
         let delta = footprintMB() - beforeMB
         stageDeltaSum[name, default: 0] += delta
@@ -153,10 +214,15 @@ enum PerfLog {
         stageDeltaLast[name] = delta
     }
     static func stageDeltaLine() -> String {
+        lock.lock(); defer { lock.unlock() }
         let parts = stageDeltaCount.keys.sorted().map {
             name -> String in
+            // persist runs on a background queue; its delta is
+            // whole-process footprint and mixes in other
+            // threads' work, so it is a trend only.
             String(format: "%@ sum=%.1f n=%d last=%.2f",
-                   name, stageDeltaSum[name] ?? 0,
+                   name == "persist" ? "persist(trend-only)" : name,
+                   stageDeltaSum[name] ?? 0,
                    stageDeltaCount[name] ?? 0,
                    stageDeltaLast[name] ?? 0)
         }
@@ -176,6 +242,7 @@ enum PerfLog {
     // separately from rerank creep.
     static var lifecycleSnapshots: [String] = []
     static func recordLifecycle(_ name: String) {
+        lock.lock(); defer { lock.unlock() }
         lifecycleSnapshots.append(String(
             format: "%@ mem=%.1f mallocInUse=%.1f avail=%.1f",
             name, footprintMB(), mallocInUseMB(), availMB()))
@@ -191,6 +258,7 @@ enum PerfLog {
     static var panelCloseLine = ""
     static func recordPanelClose(from: String,
                                  beforeMB: Double) {
+        lock.lock(); defer { lock.unlock() }
         panelCloseLine = String(
             format: "panelClose: %@->letters %.1f->%.1fMB",
             from, beforeMB, footprintMB())
@@ -270,6 +338,7 @@ enum PerfLog {
     }
     static let processStart = Date()
     static func recordRerankError(_ error: Error) {
+        lock.lock(); defer { lock.unlock() }
         rerankErrorCount += 1
         rerankLastError = String(describing: error)
     }
@@ -289,6 +358,7 @@ enum PerfLog {
         return ok ? Double(info.phys_footprint) / 1_048_576 : -1
     }
     static func recordPanel(_ name: String, phase: String) {
+        lock.lock(); defer { lock.unlock() }
         panelSnapshots.append(String(
             format: "%@ %@ mem=%.1f",
             name, phase, footprintMB()))
@@ -298,6 +368,7 @@ enum PerfLog {
         }
     }
     static func recordSeg(buffer: String, top: [String]) {
+        lock.lock(); defer { lock.unlock() }
         guard buffer.count >= 8, !top.isEmpty else { return }
         let line = "\(buffer) -> \(top.prefix(3).joined(separator: " / "))"
         if segSamples.last == line { return }
@@ -312,6 +383,7 @@ enum PerfLog {
     static func recordSegRerank(buffer: String,
                                 top: [String],
                                 applied: Bool) {
+        lock.lock(); defer { lock.unlock() }
         guard buffer.count >= 8, !top.isEmpty else { return }
         let line = "\(buffer) -> rerank["
             + (applied ? "applied" : "not-applied") + "]: "
@@ -323,6 +395,7 @@ enum PerfLog {
         }
     }
     static func recordCompute(_ t0: CFAbsoluteTime, bufferCount: Int) {
+        lock.lock(); defer { lock.unlock() }
         let bucket = bufferCount <= 8 ? 0
             : bufferCount <= 16 ? 1 : bufferCount <= 24 ? 2 : 3
         record(&compute[bucket], t0)
@@ -409,6 +482,11 @@ enum PerfLog {
         let loadHistory = UserDefaults.standard
             .stringArray(forKey: "vimeml_load_ms_history")
             ?? []
+        let vmLine = vmTagSummary()
+        let clipboardFileKB = Double(ClipboardHistory.fileSize) / 1024
+        // Everything below only formats in-memory state.
+        lock.lock()
+        defer { lock.unlock() }
         let mallocLine = mallocStatsLine()
         let liveObjectsLine = liveLine()
         let stageLine = stageDeltaLine()
@@ -418,7 +496,7 @@ enum PerfLog {
                     + "fileKB=%.0f loaded=%d",
                     clipboardCount,
                     Double(clipboardTextBytes) / 1024,
-                    Double(ClipboardHistory.fileSize) / 1024,
+                    clipboardFileKB,
                     clipboardLoaded ? 1 : 0),
                 cacheLine.isEmpty ? "caches: n/a" : cacheLine,
                 subsystemLine.isEmpty
@@ -433,7 +511,7 @@ enum PerfLog {
                     rerankDeltaCount,
                     tierSwitches, diagnoseCount,
                     tierSwitchLine),
-                vmTagSummary(),
+                vmLine,
                 "lifecycle: " + (lifecycleSnapshots.isEmpty
                     ? "none"
                     : lifecycleSnapshots

@@ -255,6 +255,12 @@ final class KeyButton: UIControl {
     override func willMove(toWindow newWindow: UIWindow?) {
         super.willMove(toWindow: newWindow)
         guard newWindow == nil else { return }
+        resetTransientState()
+    }
+
+    /// Same cleanup as leaving the window, for a cached panel
+    /// that is hidden instead of removed mid-press.
+    func resetTransientState() {
         longPressTimer?.invalidate()
         longPressTimer = nil
         hidePopup()
@@ -692,8 +698,13 @@ final class DeleteKey: UIControl {
     override func willMove(toWindow newWindow: UIWindow?) {
         super.willMove(toWindow: newWindow)
         if newWindow == nil {
-            repeatTimer?.invalidate()
-            repeatTimer = nil
+            resetTransientState()
         }
+    }
+
+    /// Same cleanup as leaving the window (cached panel hidden).
+    func resetTransientState() {
+        repeatTimer?.invalidate()
+        repeatTimer = nil
     }
 }

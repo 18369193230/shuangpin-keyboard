@@ -132,6 +132,10 @@ final class VimeMLReranker {
     private let queue = DispatchQueue(
         label: "shuangpin.vimeml", qos: .userInitiated,
         autoreleaseFrequency: .workItem)
+    /// After a memory-pressure release, no reload until
+    /// this time (queue-confined); rerank returns nil and
+    /// engine order stands.
+    private var releasedUntil = Date.distantPast
     private var model: MLModel?
     private var prefixModel: MLModel?
     /// ANE package (v3) function models by name:
@@ -245,8 +249,12 @@ final class VimeMLReranker {
             : (model != nil ? "loaded" : "unloaded")
     }
 
-    func release() {
+    func release(cooldown: TimeInterval = 0) {
         queue.async { [weak self] in
+            if cooldown > 0 {
+                self?.releasedUntil = Date()
+                    .addingTimeInterval(cooldown)
+            }
             self?.model = nil
             self?.prefixModel = nil
             self?.aneModels = [:]
@@ -676,7 +684,8 @@ final class VimeMLReranker {
     private func ensureLoaded() -> Bool {
         if (aneMode || (model != nil && prefixModel != nil)),
            tokenizer != nil { return true }
-        if loading || Date() < loadFailedUntil { return false }
+        if loading || Date() < loadFailedUntil
+            || Date() < releasedUntil { return false }
         loading = true
         defer { loading = false }
         let dir = cacheDirectory

@@ -227,6 +227,13 @@ private var rerankWork: DispatchWorkItem?
     private var lastRerankAt = Date.distantPast
     private var lastRerankSignature = ""
     private var pendingRerank: (buffer: String, order: [String])?
+    /// Last applied rerank that changed the top: winner text
+    /// over the engine's former top. Carried onto the next
+    /// keystrokes' engine lists (buffer extends this one)
+    /// until the next rerank lands, so 大模型 does not flip
+    /// back to 打模型 for one keystroke.
+    private var rerankCarry: (buffer: String, winner: String,
+                              loser: String, at: Date)?
     private var expandTapRecognizer: TouchDownGestureRecognizer?
     private var llmGeneration = 0
     private var llmCache: [String: [String]] = [:]
@@ -469,6 +476,27 @@ private var rerankWork: DispatchWorkItem?
 
     deinit {
         memoryPressureSource?.cancel()
+        // Leak fix: live: counters showed a full view tree
+        // (cached letters+numbers keys, strip buttons, last
+        // panel) surviving after this controller deinit.
+        // The root view outlives the controller (held
+        // outside this code), and everything under it
+        // stayed with it. Detach the subtree and the
+        // gesture recognizers (their target is this
+        // controller) so only the empty root can remain.
+        if let root = viewIfLoaded {
+            let detach = {
+                root.gestureRecognizers?.forEach {
+                    root.removeGestureRecognizer($0)
+                }
+                root.subviews.forEach { $0.removeFromSuperview() }
+            }
+            if Thread.isMainThread {
+                detach()
+            } else {
+                DispatchQueue.main.async(execute: detach)
+            }
+        }
         if countedLive { PerfLog.liveControllers -= 1 }
         if let overlayObserver {
             NotificationCenter.default.removeObserver(
@@ -571,7 +599,9 @@ private var rerankWork: DispatchWorkItem?
         stripWidthCache.removeAll()
         if full {
             Engine.shared.clearCaches()
-            VimeMLReranker.shared.release()
+            // Pressure release: no immediate reload (its
+            // load peak would land while memory is short).
+            VimeMLReranker.shared.release(cooldown: 60)
             // Cached numbers panel is the one reclaimable
             // panel under real pressure; letters stays
             // (it is the panel typing returns to). Rebuilt
@@ -1918,6 +1948,18 @@ private var rerankWork: DispatchWorkItem?
         1 + root.subviews.reduce(0) { $0 + viewCount($1) }
     }
 
+    private func resetKeyTransients(in root: UIView) {
+        for sub in root.subviews {
+            if let key = sub as? KeyButton {
+                key.resetTransientState()
+            } else if let key = sub as? DeleteKey {
+                key.resetTransientState()
+            } else {
+                resetKeyTransients(in: sub)
+            }
+        }
+    }
+
     private func showPanel(_ newPanel: Panel) {
         // Footprint snapshot only: recursively counting
         // views twice per switch (and a pressure-relief
@@ -1956,6 +1998,17 @@ private var rerankWork: DispatchWorkItem?
         // F3: cached letters/numbers stay in the tree
         // hidden (isHidden also drops them from hit
         // testing); the previous heavy panel is released.
+        // Hiding (not removing) skips willMove(toWindow:),
+        // so run the keys' leave-window cleanup (long-press
+        // timer, popup, options, delete repeat) here.
+        if newPanel != .letters, let letters = lettersPanel,
+           !letters.isHidden {
+            resetKeyTransients(in: letters)
+        }
+        if newPanel != .numbers, let numbers = numbersPanel,
+           !numbers.isHidden {
+            resetKeyTransients(in: numbers)
+        }
         lettersPanel?.isHidden = newPanel != .letters
         numbersPanel?.isHidden = newPanel != .numbers
         heavyPanelView?.removeFromSuperview()
@@ -3619,6 +3672,7 @@ private var rerankWork: DispatchWorkItem?
                 self.candidates = result
                 PerfLog.recordSeg(buffer: snapshot,
                                   top: result.map(\.text))
+                self.applyRerankCarry()
                 self.candidatesBuffer = snapshot
                 self.candidatesDictGeneration = dictGeneration
                 self.mergeCloudCandidates(refresh: false)
@@ -3660,6 +3714,7 @@ private var rerankWork: DispatchWorkItem?
             return
         }
         candidates = Engine.shared.candidates(for: buffer)
+        applyRerankCarry()
         candidatesBuffer = buffer
         candidatesDictGeneration = Engine.shared.dictionaryGeneration
         mergeCloudCandidates(refresh: false)
@@ -4055,8 +4110,42 @@ private var rerankWork: DispatchWorkItem?
         guard reordered.count == candidates.count,
               reordered.map(\.text) != candidates.map(\.text)
         else { return false }
+        if let oldTop = candidates.first?.text,
+           let newTop = reordered.first?.text,
+           oldTop != newTop,
+           !newTop.hasPrefix(oldTop), !oldTop.hasPrefix(newTop) {
+            rerankCarry = (buffer, newTop, oldTop, Date())
+        }
         candidates = reordered
         return true
+    }
+
+    /// Re-apply the last top-changing rerank to a fresh engine
+    /// list while the buffer only grew from the reranked one:
+    /// move the first candidate starting with the winner ahead
+    /// of the first starting with the loser (same consumed
+    /// length and lane only, head 10). Ranking only; the next
+    /// rerank result replaces it as before.
+    private func applyRerankCarry() {
+        guard let carry = rerankCarry else { return }
+        guard buffer.hasPrefix(carry.buffer),
+              Date().timeIntervalSince(carry.at) < 15 else {
+            rerankCarry = nil
+            return
+        }
+        let limit = min(candidates.count, 10)
+        guard let loserAt = candidates[..<limit].firstIndex(where: {
+                  $0.text.hasPrefix(carry.loser) }),
+              let winnerAt = candidates[..<limit].firstIndex(where: {
+                  $0.text.hasPrefix(carry.winner) }),
+              winnerAt > loserAt,
+              candidates[winnerAt].consumed
+                  == candidates[loserAt].consumed,
+              candidates[winnerAt].source.isCorrection
+                  == candidates[loserAt].source.isCorrection
+        else { return }
+        let moved = candidates.remove(at: winnerAt)
+        candidates.insert(moved, at: loserAt)
     }
 
     /// Long buffers: ask the model for the most likely sentence and
