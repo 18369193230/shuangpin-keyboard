@@ -5108,13 +5108,21 @@ private var rerankWork: DispatchWorkItem?
                 ?? textDocumentProxy.documentContextBeforeInput,
               !before.isEmpty else { return nil }
         var context = String(before.suffix(64))
+        // Cut at the last sentence break once the
+        // current sentence has a few chars: feeding the
+        // previous sentence makes the phrase model
+        // continue that topic instead of this one.
+        // A very short tail (<6) still needs the prior
+        // sentence for any signal at all.
         if let cut = context.lastIndex(where: {
             "。！？!?\n".contains($0)
         }) {
             let tail = String(context[context.index(after: cut)...])
-            if tail.count >= 12 { context = tail }
+            if tail.count >= 6 { context = tail }
         }
-        return context
+        context = context.trimmingCharacters(
+            in: .whitespaces)
+        return context.isEmpty ? nil : context
     }
 
     /// On-device model phrases first (instant, offline,
@@ -5164,7 +5172,13 @@ private var rerankWork: DispatchWorkItem?
 
     /// Model phrases merge behind the learned-bigram
     /// head, ahead of dictionary collocations/fillers,
-    /// deduped, bar capped at 8.
+    /// deduped, bar capped at 8. At most 3 model
+    /// phrases take bar slots: 20M-model output is a
+    /// supplement, and five of them pushed every
+    /// dictionary collocation off the bar even when
+    /// the phrases were debris. Phrases the local
+    /// lane already suggests keep their local slot
+    /// instead of consuming a model slot.
     private func insertModelPhrases(_ phrases: [String]) {
         var merged: [String] = []
         let head = Array(
@@ -5172,9 +5186,14 @@ private var rerankWork: DispatchWorkItem?
         for word in head where !merged.contains(word) {
             merged.append(word)
         }
-        for word in phrases where !merged.contains(word) {
+        var modelSlots = 0
+        for word in phrases
+        where !merged.contains(word)
+            && !assocSuggestions.contains(word)
+            && modelSlots < 3 {
             modelMarkedWords.insert(word)
             merged.append(word)
+            modelSlots += 1
         }
         for word in assocSuggestions
         where !merged.contains(word) {

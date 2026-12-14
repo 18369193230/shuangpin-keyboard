@@ -608,11 +608,33 @@ final class VimeMLReranker {
                         where hyp.text.count + token.chars <= 6
                             && token.id >= 8
                             && token.id < 12288 {
-                            let score = hyp.score
+                            var score = hyp.score
                                 + Double(logitsPtr[base
                                     + (Int(token.id) - 8)
                                         * logitStrides[1]])
                                 - lseValue
+                            // Repetition penalty: raw LM
+                            // scores love echoing the
+                            // previous char (热热 after
+                            // 热) and re-emitting a piece
+                            // already in the phrase. Mild
+                            // penalties keep legit redupli-
+                            // cation (看看/谢谢) reachable
+                            // when the model really wants
+                            // it, but stop it winning by
+                            // default.
+                            if let last = hyp.text.last,
+                               token.text.first == last {
+                                score -= 1.5
+                            } else if hyp.text.isEmpty,
+                                      let last = context.last,
+                                      token.text.first == last {
+                                score -= 1.0
+                            }
+                            if !hyp.text.isEmpty,
+                               hyp.text.contains(token.text) {
+                                score -= 2.0
+                            }
                             if top.count < 32
                                 || score > top[top.count - 1].score {
                                 top.append((score, token.id,
@@ -663,25 +685,92 @@ final class VimeMLReranker {
                 }
                 guard stepOK else { return nil }
                 candidates.sort { $0.score > $1.score }
+                // Same text via different tokenizations
+                // (or different parents) must not burn
+                // several of the 16 beam slots; keep the
+                // best-scoring copy only. Diversity cap
+                // per first char likewise stops one
+                // stem's variants (之外/以外/之类)
+                // crowding out every other direction.
+                var seenText = Set<String>()
+                var firstCharCount: [Character: Int] = [:]
                 hyps = []
                 for candidate in candidates {
+                    guard seenText.insert(
+                        candidate.text).inserted
+                    else { continue }
                     if candidate.text.count >= 2 {
                         finished.append(
                             (candidate.score, candidate.text))
                     }
                     if candidate.text.count < 6,
-                       hyps.count < 16 {
+                       hyps.count < 16,
+                       let first = candidate.text.first,
+                       (firstCharCount[first] ?? 0) < 6 {
+                        firstCharCount[first, default: 0] += 1
                         hyps.append(candidate)
                     }
                 }
                 if hyps.isEmpty { break }
             }
-            finished.sort { $0.score > $1.score }
+            // Rank finished phrases by length-normalized
+            // score, not raw logp sum: every extra token
+            // adds a negative term, so raw sums make the
+            // shortest 2-char fragments (的呢/就行/之外)
+            // win by construction and real 3-4 char
+            // continuations never surface. GNMT-style
+            // alpha 0.85 keeps some preference for
+            // concise phrases without the fragment bias.
+            func rankScore(_ f: (score: Double,
+                                 text: String)) -> Double {
+                f.score / pow(Double(f.text.count), 0.85)
+            }
+            // Fragment filters: phrases that start with a
+            // sentence-final particle / connective or end
+            // mid-construction are continuation debris,
+            // not associations a user would tap. Content
+            // starts (是/不/很/就) stay allowed.
+            let badStart: Set<Character> = [
+                "的", "了", "呢", "吗", "吧", "啊", "呀",
+                "哦", "嗯", "么", "之", "而",
+            ]
+            let badEnd: Set<Character> = [
+                "的", "而", "之", "不", "没", "很", "太",
+                "更", "最", "被", "把", "让", "给", "向",
+                "从", "对", "和", "与", "或", "但", "却",
+            ]
+            let usable = finished.filter { f in
+                guard let first = f.text.first,
+                      let last = f.text.last
+                else { return false }
+                return !badStart.contains(first)
+                    && !badEnd.contains(last)
+            }
+            let pool = usable.isEmpty ? finished : usable
+            let ranked = pool.sorted {
+                rankScore($0) > rankScore($1)
+            }
             var phrases: [String] = []
-            for hyp in finished {
+            // Relative-confidence gate: phrases whose
+            // per-char logp trails the best by >2 nats
+            // are filler; returning 2-3 plausible ones
+            // beats padding the bar to 5 with debris.
+            // Always keep the best two so the feature
+            // still shows whenever it ran.
+            let bestAvg = ranked.first.map {
+                $0.score / Double($0.text.count)
+            } ?? 0
+            for hyp in ranked {
+                if phrases.count >= 2,
+                   hyp.score / Double(hyp.text.count)
+                       < bestAvg - 2.0 {
+                    continue
+                }
                 if phrases.contains(where: {
                     hyp.text.hasPrefix($0)
                         || $0.hasPrefix(hyp.text)
+                        || $0.first == hyp.text.first
+                            && $0.last == hyp.text.last
                 }) { continue }
                 phrases.append(hyp.text)
                 if phrases.count >= 5 { break }
