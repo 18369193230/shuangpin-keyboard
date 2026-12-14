@@ -3718,6 +3718,17 @@ final class Engine {
     /// learned user bigrams first, then dictionary collocations
     /// (entries starting with the word, remainder suggested),
     /// then common function words as filler.
+    /// Learned bigram row only, strongest first. The
+    /// association bar puts these ahead of model phrases;
+    /// dictionary collocations and fillers come after.
+    func learnedAssociations(after word: String) -> [String] {
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        guard let row = bigrams[word] else { return [] }
+        return row.sorted(by: { $0.value > $1.value })
+            .prefix(8).map(\.key)
+    }
+
     func associations(after word: String) -> [String] {
         accessLock.lock()
         defer { accessLock.unlock() }

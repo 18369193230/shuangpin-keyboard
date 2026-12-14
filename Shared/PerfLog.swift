@@ -88,6 +88,11 @@ enum PerfLog {
         get { lock.lock(); defer { lock.unlock() }; return _aneLine }
         set { lock.lock(); _aneLine = newValue; lock.unlock() }
     }
+    private static var _phraseLine: String = ""
+    static var phraseLine: String {
+        get { lock.lock(); defer { lock.unlock() }; return _phraseLine }
+        set { lock.lock(); _phraseLine = newValue; lock.unlock() }
+    }
     private static var _rerankErrorCount: Int = 0
     static var rerankErrorCount: Int {
         get { lock.lock(); defer { lock.unlock() }; return _rerankErrorCount }
@@ -545,6 +550,7 @@ enum PerfLog {
                     + " viewsNow=\(currentViewCount)"
                     + " vcDeinit=\(controllerDeinitCount)",
                 aneLine.isEmpty ? "ane: n/a" : aneLine,
+                phraseLine.isEmpty ? "phrase: n/a" : phraseLine,
                 String(format: "rerankErr: n=%d last=%@",
                        rerankErrorCount,
                        rerankLastError.isEmpty

@@ -233,6 +233,346 @@ final class VimeMLReranker {
         }
     }
 
+
+    /// Phrase prediction (association): beam-decode the
+    /// next 2-6 hanzi chars after `context` with the step
+    /// functions (v4 package). Completion on main queue
+    /// with top-5 phrases, or nil when unavailable (old
+    /// package, memory tight, thermal, any failure) --
+    /// caller keeps local association. Never blocks the
+    /// caller; runs on the same serial queue as rerank so
+    /// the two never infer concurrently.
+    func predictPhrases(
+        context: String,
+        completion: @escaping ([String]?) -> Void
+    ) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            var phrases: [String]?
+            let t0 = CFAbsoluteTimeGetCurrent()
+            autoreleasepool {
+                phrases = self.phrasesLocked(context: context)
+            }
+            let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+            PerfLog.phraseLine = String(
+                format: "phrase: n=%d %.0fms mem=%.1fMB %@",
+                phrases?.count ?? -1, ms,
+                PerfLog.footprintMB(),
+                (phrases ?? []).joined(separator: "/"))
+            DispatchQueue.main.async { completion(phrases) }
+        }
+    }
+
+    /// Load the step function for the resident tier
+    /// (loading the tier itself first if needed). Step is
+    /// a third specialized model beside score+prefix;
+    /// tier switches drop it with the rest of aneModels
+    /// and the next association reloads it.
+    private func ensureStep(small: Bool) -> Bool {
+        let name = small ? "step_b16_p32_s8"
+            : "step_b16_p96_s8"
+        if aneModels[name] != nil { return true }
+        guard ModelInstaller.hasStepModel,
+              Date() >= aneLoadFailedUntil,
+              #available(iOS 18, *) else { return false }
+        // Association is optional garnish: only start a
+        // load with real headroom (same 56MB behaviour
+        // threshold as the large-tier upgrade gate).
+        let availMB = Double(os_proc_available_memory())
+            / 1_048_576
+        guard availMB > 56 else { return false }
+        switch ensureANETier(small: small) {
+        case .ready: break
+        default: return false
+        }
+        if aneModels[name] != nil { return true }
+        // Resident tier may be large while small was
+        // asked (sticky); load that tier's step instead.
+        let residentName = aneTierSmall == true
+            ? "step_b16_p32_s8" : "step_b16_p96_s8"
+        if aneModels[residentName] != nil { return true }
+        do {
+            let config = MLModelConfiguration()
+            config.computeUnits = .cpuAndNeuralEngine
+            config.functionName = residentName
+            aneModels[residentName] = try MLModel(
+                contentsOf: cacheDirectory.appendingPathComponent(
+                    "model-ane.mlmodelc"),
+                configuration: config)
+            malloc_zone_pressure_relief(nil, 0)
+            return true
+        } catch {
+            PerfLog.recordRerankError(error)
+            aneLoadFailedUntil = Date()
+                .addingTimeInterval(300)
+            return false
+        }
+    }
+
+    private struct PhraseHyp {
+        var score: Double
+        var text: String
+        var fedToken: Int32
+        var position: Int
+        var keyCache: [Float]
+        var valueCache: [Float]
+    }
+
+    /// Beam decode, queue only. Mirrors the export
+    /// script's validation beam: prefill all but the last
+    /// context token through prefix_t*, step-feed the
+    /// last token, then expand pure-hanzi pieces to
+    /// 2-6 chars, beam 16, top-5 non-prefix phrases.
+    private func phrasesLocked(context: String) -> [String]? {
+        let thermal = ProcessInfo.processInfo.thermalState
+        guard thermal != .serious, thermal != .critical,
+              ModelInstaller.hasStepModel,
+              ensureLoaded(), let tokenizer, aneMode
+        else { return nil }
+        let availMB = Double(os_proc_available_memory())
+            / 1_048_576
+        guard availMB > 56 else { return nil }
+        var tokens = [Self.bosID]
+            + tokenizer.encode(context).map(Int32.init)
+        // Prefill slots: small tier holds 32, large 96.
+        // Truncate context from the left to the resident
+        // tier when memory does not allow upgrading.
+        var small = tokens.count - 1 <= 32
+        if !small, aneTierSmall != false, availMB <= 56 {
+            tokens = [Self.bosID] + Array(tokens.suffix(32))
+            small = true
+        }
+        guard ensureStep(small: small) else { return nil }
+        let large = aneTierSmall != true
+        let slots = large ? 96 : 32
+        if tokens.count - 1 > slots {
+            tokens = [Self.bosID]
+                + Array(tokens.suffix(slots))
+        }
+        let prefillTokens = Array(tokens.dropLast())
+        do {
+            var prefixKey: MLMultiArray
+            var prefixValue: MLMultiArray
+            if prefillTokens.isEmpty {
+                let zero = try zeroKVArray(slots: slots)
+                prefixKey = zero
+                prefixValue = zero
+            } else if let hit = cachedPrefill,
+                      hit.tokens == prefillTokens,
+                      hit.key.shape[3].intValue == slots {
+                prefixKey = hit.key
+                prefixValue = hit.value
+            } else {
+                cachedPrefill = nil
+                let cache = try prefillANE(
+                    tokens: prefillTokens)
+                cachedPrefill = (prefillTokens, cache.key,
+                                 cache.value)
+                prefixKey = try Self.padKV(cache.key,
+                                           slots: slots)
+                prefixValue = try Self.padKV(cache.value,
+                                             slots: slots)
+            }
+            guard let stepModel = aneModels[
+                large ? "step_b16_p96_s8"
+                    : "step_b16_p32_s8"] else { return nil }
+            // allowed = ids 8..<12288 (12280 columns);
+            // logits column for token id t is t - 8.
+            let allowed = try MLMultiArray(
+                shape: [12280], dataType: .int32)
+            let allowedPtr = allowed.dataPointer
+                .assumingMemoryBound(to: Int32.self)
+            for i in 0..<12280 {
+                allowedPtr[i] = Int32(i + 8)
+            }
+            let prefixLength = try MLMultiArray(
+                shape: [1], dataType: .int32)
+            prefixLength[0] = NSNumber(
+                value: prefillTokens.count)
+            // Private cache per hypothesis, flat
+            // [layer][head][slot][64]; S=8 slots.
+            let cacheCount = 9 * 6 * 8 * 64
+            var hyps = [PhraseHyp(
+                score: 0, text: "",
+                fedToken: tokens[tokens.count - 1],
+                position: 0,
+                keyCache: [Float](
+                    repeating: 0, count: cacheCount),
+                valueCache: [Float](
+                    repeating: 0, count: cacheCount))]
+            var finished: [PhraseHyp] = []
+            for _ in 0..<6 {
+                var stepOut: (logits: MLMultiArray,
+                              lse: MLMultiArray,
+                              newKey: MLMultiArray,
+                              newValue: MLMultiArray)?
+                try autoreleasepool {
+                    let rows = (0..<16).map {
+                        hyps[min($0, hyps.count - 1)]
+                    }
+                    let inputIDs = try MLMultiArray(
+                        shape: [16, 1], dataType: .int32)
+                    let position = try MLMultiArray(
+                        shape: [16], dataType: .int32)
+                    let keyCache = try MLMultiArray(
+                        shape: [9, 16, 6, 8, 64].map {
+                            NSNumber(value: $0)
+                        }, dataType: .float32)
+                    let valueCache = try MLMultiArray(
+                        shape: [9, 16, 6, 8, 64].map {
+                            NSNumber(value: $0)
+                        }, dataType: .float32)
+                    let idPtr = inputIDs.dataPointer
+                        .assumingMemoryBound(to: Int32.self)
+                    let posPtr = position.dataPointer
+                        .assumingMemoryBound(to: Int32.self)
+                    let kcPtr = keyCache.dataPointer
+                        .assumingMemoryBound(to: Float.self)
+                    let vcPtr = valueCache.dataPointer
+                        .assumingMemoryBound(to: Float.self)
+                    for (row, hyp) in rows.enumerated() {
+                        idPtr[row] = hyp.fedToken
+                        posPtr[row] = Int32(hyp.position)
+                        // [layer][head][slot][64] ->
+                        // [layer][row][head][slot][64]
+                        for layer in 0..<9 {
+                            for head in 0..<6 {
+                                let src = (layer * 6 + head)
+                                    * 8 * 64
+                                let dst = ((layer * 16 + row)
+                                    * 6 + head) * 8 * 64
+                                for i in 0..<(8 * 64) {
+                                    kcPtr[dst + i] =
+                                        hyp.keyCache[src + i]
+                                    vcPtr[dst + i] =
+                                        hyp.valueCache[src + i]
+                                }
+                            }
+                        }
+                    }
+                    let provider = try MLDictionaryFeatureProvider(
+                        dictionary: [
+                            "input_ids": MLFeatureValue(
+                                multiArray: inputIDs),
+                            "position": MLFeatureValue(
+                                multiArray: position),
+                            "key_cache": MLFeatureValue(
+                                multiArray: keyCache),
+                            "value_cache": MLFeatureValue(
+                                multiArray: valueCache),
+                            "prefix_length": MLFeatureValue(
+                                multiArray: prefixLength),
+                            "prefix_key": MLFeatureValue(
+                                multiArray: prefixKey),
+                            "prefix_value": MLFeatureValue(
+                                multiArray: prefixValue),
+                            "allowed": MLFeatureValue(
+                                multiArray: allowed),
+                        ])
+                    let output = try stepModel.prediction(
+                        from: provider)
+                    guard let logits = output.featureValue(
+                            for: "allowed_logits")?
+                            .multiArrayValue,
+                          let lse = output.featureValue(
+                            for: "logsumexp")?.multiArrayValue,
+                          let newKey = output.featureValue(
+                            for: "new_key")?.multiArrayValue,
+                          let newValue = output.featureValue(
+                            for: "new_value")?.multiArrayValue
+                    else { throw CocoaError(.featureUnsupported) }
+                    stepOut = (logits, lse, newKey, newValue)
+                }
+                guard let stepOut else { return nil }
+                let logitsPtr = stepOut.logits.dataPointer
+                    .assumingMemoryBound(to: Float.self)
+                let lsePtr = stepOut.lse.dataPointer
+                    .assumingMemoryBound(to: Float.self)
+                let nkPtr = stepOut.newKey.dataPointer
+                    .assumingMemoryBound(to: Float.self)
+                let nvPtr = stepOut.newValue.dataPointer
+                    .assumingMemoryBound(to: Float.self)
+                var candidates: [PhraseHyp] = []
+                for (row, hyp) in hyps.enumerated() {
+                    // Top-32 hanzi expansions per row by
+                    // log-prob; full scan of the hanzi
+                    // list is ~10k compares, trivial.
+                    var top: [(score: Double, id: Int32,
+                               text: String, chars: Int)] = []
+                    top.reserveCapacity(33)
+                    let base = row * 12280
+                    let lse = Double(lsePtr[row])
+                    for token in tokenizer.hanziTokens
+                    where hyp.text.count + token.chars <= 6 {
+                        let score = hyp.score
+                            + Double(logitsPtr[
+                                base + Int(token.id) - 8]) - lse
+                        if top.count < 32
+                            || score > top[top.count - 1].score {
+                            top.append((score, token.id,
+                                        token.text, token.chars))
+                            top.sort { $0.score > $1.score }
+                            if top.count > 32 {
+                                top.removeLast()
+                            }
+                        }
+                    }
+                    for entry in top {
+                        var keyCache = hyp.keyCache
+                        var valueCache = hyp.valueCache
+                        for layer in 0..<9 {
+                            for head in 0..<6 {
+                                let src = ((layer * 16 + row)
+                                    * 6 + head) * 64
+                                let dst = ((layer * 6 + head)
+                                    * 8 + hyp.position) * 64
+                                for i in 0..<64 {
+                                    keyCache[dst + i] =
+                                        nkPtr[src + i]
+                                    valueCache[dst + i] =
+                                        nvPtr[src + i]
+                                }
+                            }
+                        }
+                        candidates.append(PhraseHyp(
+                            score: entry.score,
+                            text: hyp.text + entry.text,
+                            fedToken: entry.id,
+                            position: hyp.position + 1,
+                            keyCache: keyCache,
+                            valueCache: valueCache))
+                    }
+                }
+                candidates.sort { $0.score > $1.score }
+                hyps = []
+                for candidate in candidates {
+                    if candidate.text.count >= 2 {
+                        finished.append(candidate)
+                    }
+                    if candidate.text.count < 6,
+                       hyps.count < 16 {
+                        hyps.append(candidate)
+                    }
+                }
+                if hyps.isEmpty { break }
+            }
+            finished.sort { $0.score > $1.score }
+            var phrases: [String] = []
+            for hyp in finished {
+                if phrases.contains(where: {
+                    hyp.text.hasPrefix($0)
+                        || $0.hasPrefix(hyp.text)
+                }) { continue }
+                phrases.append(hyp.text)
+                if phrases.count >= 5 { break }
+            }
+            return phrases.isEmpty ? nil : phrases
+        } catch {
+            PerfLog.recordRerankError(error)
+            return nil
+        }
+    }
+
     /// Drop the loaded model and tokenizer (settings off, memory
     /// warning). The compiled model stays on disk; next use
     /// reloads it.
@@ -1055,6 +1395,13 @@ struct VimeMLTokenizer {
     private var byFirstScalar: [Unicode.Scalar:
         [(piece: [Unicode.Scalar], score: Float, id: Int)]] = [:]
     private var minScore: Float = 0
+    /// Piece text by token id ("" for non-normal pieces),
+    /// for phrase decoding output.
+    private(set) var piecesByID: [String] = []
+    /// Pure-hanzi pieces (id, text, char count): the only
+    /// tokens phrase prediction may emit.
+    private(set) var hanziTokens:
+        [(id: Int32, text: String, chars: Int)] = []
 
     init(vocabURL: URL) throws {
         let text = try String(contentsOf: vocabURL, encoding: .utf8)
@@ -1070,10 +1417,18 @@ struct VimeMLTokenizer {
                   let type = Int(fields[1]) else { continue }
             let score = Float(bitPattern: bits)
             minScore = min(minScore, score)
+            while piecesByID.count <= id { piecesByID.append("") }
             // Type 0 = normal piece; byte/unknown/control pieces
             // never enter the lattice.
             guard type == 0 else { continue }
             let piece = Self.unescape(String(fields[2]))
+            piecesByID[id] = piece
+            if !piece.isEmpty, piece.unicodeScalars.allSatisfy({
+                (0x4E00...0x9FFF).contains($0.value)
+            }) {
+                hanziTokens.append(
+                    (Int32(id), piece, piece.count))
+            }
             let scalars = Array(piece.unicodeScalars)
             guard let first = scalars.first else { continue }
             byFirstScalar[first, default: []].append(

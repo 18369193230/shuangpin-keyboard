@@ -26,7 +26,12 @@ enum ModelInstaller {
     /// with an older model on disk must re-download instead
     /// of loading it with the new interface. Recorded in
     /// the shared suite so the keyboard can tell.
-    static let modelVersion = 3
+    /// v4 adds step functions (phrase prediction /
+    /// association) to the ANE package. v3 ANE packages
+    /// still rerank; only association needs v4, so
+    /// isInstalled accepts >= 3 and the app button
+    /// offers the v4 update until it lands.
+    static let modelVersion = 4
 
     static var installedVersion: Int {
         Settings.defaults.integer(
@@ -69,8 +74,15 @@ enum ModelInstaller {
     /// legacy package still on disk (pre-v3 installs keep
     /// working until the user downloads the ANE package).
     static var isInstalled: Bool {
-        (hasANEFiles && installedVersion == modelVersion)
+        (hasANEFiles && installedVersion >= 3)
             || hasLegacyFiles
+    }
+
+    /// Step functions present (v4+): phrase prediction
+    /// may run. Older ANE packages fail closed to local
+    /// association only.
+    static var hasStepModel: Bool {
+        hasANEFiles && installedVersion >= modelVersion
     }
 
     /// ANE package installed and recorded; the app button
@@ -87,9 +99,9 @@ enum ModelInstaller {
     }
 
     private static let packageURL = URL(
-        string: "https://model.jtcdm.xyz/vimeml-zh-v2-ane-int8c.zip")!
+        string: "https://model.jtcdm.xyz/vimeml-zh-v2-ane-step-int8c.zip")!
     private static let packageSHA256 =
-        "5cf1f50f39be5371c72c3b40c45525a81b04495cb3e3481ca248bbcc7e0d9259"
+        "26c0b049281545b460b675b9de867a7c6865070cbb22307dbb336ca63296aa02"
 
     private static let queue = DispatchQueue(
         label: "shuangpin.model-installer", qos: .userInitiated,

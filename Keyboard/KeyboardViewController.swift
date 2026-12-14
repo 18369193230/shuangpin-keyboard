@@ -198,6 +198,17 @@ final class KeyboardViewController: UIInputViewController {
     private var assocSuggestions: [String] = []
     private var lastCommittedWord = ""
     private var llmMarkedWords: Set<String> = []
+    /// On-device VimeML phrase suggestions, marked with a
+    /// blue diamond in the strip (cloud/LLM uses a green
+    /// sparkle) so generation quality is visible at a
+    /// glance while validating.
+    private var modelMarkedWords: Set<String> = []
+    private var modelAssocGeneration = 0
+    private var modelAssocCache: [String: [String]] = [:]
+    /// Learned-bigram head of the association bar; model
+    /// phrases insert behind these, ahead of dictionary
+    /// collocations and fillers.
+    private var assocLearnedCount = 0
     private var llmTask: Task<Void, Never>?
     private var sentenceTask: Task<Void, Never>?
     /// Cloud candidates for `cloudBuffer`, kept apart from the
@@ -747,6 +758,7 @@ private var rerankWork: DispatchWorkItem?
     /// keeps the warm half + loaded model for reappear.
     private func trimMemory(full: Bool) {
         llmCache.removeAll()
+        modelAssocCache.removeAll()
         llmSentenceCache.removeAll()
         llmTask?.cancel()
         sentenceTask?.cancel()
@@ -1756,7 +1768,26 @@ private var rerankWork: DispatchWorkItem?
         if buffer.isEmpty, calcCandidates.isEmpty, !assocSuggestions.isEmpty {
             setStrip(count: assocSuggestions.count) { button, index in
                 let title = assocSuggestions[index]
-                if llmMarkedWords.contains(title) {
+                if modelMarkedWords.contains(title) {
+                    // Blue diamond: on-device model phrase,
+                    // distinct from the cloud/LLM sparkle.
+                    if button.currentTitle != title {
+                        button.setTitle(title, for: .normal)
+                    }
+                    if button.currentAttributedTitle?.string
+                        != title + "◆" {
+                        let text = NSMutableAttributedString(
+                            string: title,
+                            attributes: [.font: UIFont.systemFont(ofSize: 20),
+                                         .foregroundColor: UIColor.label])
+                        text.append(NSAttributedString(
+                            string: "◆",
+                            attributes: [.font: UIFont.systemFont(ofSize: 9),
+                                         .foregroundColor: UIColor.systemBlue,
+                                         .baselineOffset: 8]))
+                        button.setAttributedTitle(text, for: .normal)
+                    }
+                } else if llmMarkedWords.contains(title) {
                     // Small sparkle marker for large-model suggestions.
                     if button.currentTitle != title {
                         button.setTitle(title, for: .normal)
@@ -3688,6 +3719,7 @@ private var rerankWork: DispatchWorkItem?
             // only comes after the association bar is cleared (the x).
             let assocBefore = assocSuggestions
             let llmMarkedBefore = llmMarkedWords
+            let modelMarkedBefore = modelMarkedWords
             let lastWordBefore = lastCommittedWord
             let result = selectAssoc(first, deferLearning: true)
             let inserted = result.inserted
@@ -3701,6 +3733,7 @@ private var rerankWork: DispatchWorkItem?
                 }
                 self.assocSuggestions = assocBefore
                 self.llmMarkedWords = llmMarkedBefore
+                self.modelMarkedWords = modelMarkedBefore
                 self.lastCommittedWord = lastWordBefore
                 self.refreshTopBar()
             }
@@ -4675,7 +4708,7 @@ private var rerankWork: DispatchWorkItem?
             }
             resetComposingPicks()
             showLocalAssociations()
-            scheduleLLMPrediction()
+            scheduleAssociations()
         }
     }
 
@@ -4822,7 +4855,7 @@ private var rerankWork: DispatchWorkItem?
         }
         defer { contextHint = nil }
         showLocalAssociations()
-        scheduleLLMPrediction()
+        scheduleAssociations()
         guard deferLearning else {
             Engine.shared.learnBigram(previous: previous, next: title)
             return (inserted, nil)
@@ -4851,7 +4884,13 @@ private var rerankWork: DispatchWorkItem?
         guard panel == .letters, chineseMode, buffer.isEmpty,
               !lastCommittedWord.isEmpty else { return }
         llmMarkedWords = []
+        modelMarkedWords = []
+        modelAssocGeneration += 1
         assocSuggestions = Array(Engine.shared.associations(after: lastCommittedWord).prefix(8))
+        let learned = Engine.shared.learnedAssociations(
+            after: lastCommittedWord)
+        assocLearnedCount = assocSuggestions.prefix(
+            while: { learned.contains($0) }).count
         refreshTopBar()
     }
 
@@ -4863,11 +4902,13 @@ private var rerankWork: DispatchWorkItem?
         llmGeneration += 1
         llmTask?.cancel()
         llmTask = nil
+        modelAssocGeneration += 1
     }
 
     private func clearLLMSuggestions(refresh: Bool = true) {
         invalidateLLMPrediction()
         llmMarkedWords = []
+        modelMarkedWords = []
         if !assocSuggestions.isEmpty {
             assocSuggestions = []
             if refresh { refreshTopBar() }
@@ -4890,19 +4931,14 @@ private var rerankWork: DispatchWorkItem?
         assocSuggestions = Array(assocSuggestions.prefix(8))
     }
 
-    private func scheduleLLMPrediction() {
-        let config = currentLLMConfig()
-        guard config.isReady, panel == .letters, chineseMode,
-              buffer.isEmpty,
+    /// Association context: last 64 chars, cut at the
+    /// last sentence break when the current sentence is
+    /// substantial. Shared by model and LLM prediction.
+    private func associationContext() -> String? {
+        guard panel == .letters, chineseMode, buffer.isEmpty,
               let before = contextHint
                 ?? textDocumentProxy.documentContextBeforeInput,
-              !before.isEmpty else { return }
-        // Up to 64 chars of context: tone and topic often live in
-        // the previous clause/sentence, and 32 chars cut real
-        // sentences mid-thought. Only drop what precedes the last
-        // sentence break when the current sentence is already
-        // substantial (>=12 chars); a short current sentence keeps
-        // its predecessor for tone.
+              !before.isEmpty else { return nil }
         var context = String(before.suffix(64))
         if let cut = context.lastIndex(where: {
             "。！？!?\n".contains($0)
@@ -4910,6 +4946,82 @@ private var rerankWork: DispatchWorkItem?
             let tail = String(context[context.index(after: cut)...])
             if tail.count >= 12 { context = tail }
         }
+        return context
+    }
+
+    /// On-device model phrases first (instant, offline,
+    /// blue-diamond marked); the cloud/LLM prediction is
+    /// only the fallback when the model is unavailable
+    /// or returns nothing.
+    private func scheduleAssociations() {
+        guard let context = associationContext() else { return }
+        guard localRerankEnabled, hasFullAccess,
+              ModelInstaller.hasStepModel else {
+            scheduleLLMPrediction()
+            return
+        }
+        if let cached = modelAssocCache[context] {
+            if cached.isEmpty {
+                scheduleLLMPrediction()
+            } else {
+                insertModelPhrases(cached)
+                refreshTopBar()
+            }
+            return
+        }
+        modelAssocGeneration += 1
+        let generation = modelAssocGeneration
+        VimeMLReranker.shared.predictPhrases(
+            context: context
+        ) { [weak self] phrases in
+            guard let self,
+                  generation == self.modelAssocGeneration,
+                  self.buffer.isEmpty,
+                  self.panel == .letters else { return }
+            let phrases = (phrases ?? []).filter {
+                $0 != self.lastCommittedWord
+            }
+            self.modelAssocCache[context] = phrases
+            if self.modelAssocCache.count > 60 {
+                self.modelAssocCache.removeAll()
+            }
+            if phrases.isEmpty {
+                self.scheduleLLMPrediction()
+            } else {
+                self.insertModelPhrases(phrases)
+                self.refreshTopBar()
+            }
+        }
+    }
+
+    /// Model phrases merge behind the learned-bigram
+    /// head, ahead of dictionary collocations/fillers,
+    /// deduped, bar capped at 8.
+    private func insertModelPhrases(_ phrases: [String]) {
+        var merged: [String] = []
+        let head = Array(
+            assocSuggestions.prefix(assocLearnedCount))
+        for word in head where !merged.contains(word) {
+            merged.append(word)
+        }
+        for word in phrases where !merged.contains(word) {
+            modelMarkedWords.insert(word)
+            merged.append(word)
+        }
+        for word in assocSuggestions
+        where !merged.contains(word) {
+            merged.append(word)
+        }
+        assocSuggestions = Array(merged.prefix(8))
+        modelMarkedWords.formIntersection(
+            Set(assocSuggestions))
+    }
+
+    private func scheduleLLMPrediction() {
+        let config = currentLLMConfig()
+        guard config.isReady,
+              let context = associationContext()
+        else { return }
         if let cached = llmCache[context] {
             for suggestion in cached { insertLLMWord(suggestion) }
             refreshTopBar()
