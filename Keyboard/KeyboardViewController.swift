@@ -453,7 +453,14 @@ private var rerankWork: DispatchWorkItem?
         Self.controllerRegistry.removeAll { $0.vc == nil }
         Self.controllerRegistry.append(WeakController(vc: self))
         startMemoryPressureMonitor()
-        buildViewTreeIfNeeded()
+        // No view tree here: the system pre-creates
+        // controllers that may never appear (live:
+        // vc=7 keys=231 in 1.1.14 — viewDidLoad built
+        // trees teardown could never reach). Only the
+        // height constraints go on the root view now,
+        // so sizing is right before first appear;
+        // buildViewTreeIfNeeded runs in viewWillAppear.
+        installHeightConstraintsIfNeeded()
         // Engine loads the addon overlay asynchronously at init;
         // candidates already shown were computed without it.
         // Recompute the current buffer when it lands instead of
@@ -463,7 +470,8 @@ private var rerankWork: DispatchWorkItem?
         overlayObserver = NotificationCenter.default.addObserver(
             forName: .dictionaryOverlayLoaded, object: nil,
             queue: .main) { [weak self] _ in
-            guard let self, !self.buffer.isEmpty else { return }
+            guard let self, self.viewTreeBuilt,
+                  !self.buffer.isEmpty else { return }
             self.scheduleCandidateRefresh()
         }
         PerfLog.recordLifecycle("viewDidLoad")
@@ -471,22 +479,13 @@ private var rerankWork: DispatchWorkItem?
                                  beforeMB: loadBeforeMB)
     }
 
-    /// Idempotent view-tree build: viewDidLoad first,
-    /// then every viewWillAppear after a teardown.
-    /// Restores the panel the controller was left on
-    /// (restoring skips showPanel's commit/clear side
-    /// effects, so a retained buffer survives).
-    private func buildViewTreeIfNeeded() {
-        guard !viewTreeBuilt else { return }
-        viewTreeBuilt = true
-        view.backgroundColor = UIColor(white: 0, alpha: 0.01)
-        view.isMultipleTouchEnabled = true
+    /// Height constraints on the root view, installed
+    /// in viewDidLoad (pre-created controllers still
+    /// size correctly) and refreshed on each build.
+    private func installHeightConstraintsIfNeeded() {
         let savedHeight = Settings.keyboardHeight
         let clamped = savedHeight > 0 ? min(max(savedHeight, 260), 360) : 302
         if let heightConstraint, let maxHeightConstraint {
-            // Height constraints live on the root view
-            // and survive teardown; only the value can
-            // have changed (host-app setting).
             heightConstraint.constant = clamped
             maxHeightConstraint.constant = clamped
         } else {
@@ -502,6 +501,21 @@ private var rerankWork: DispatchWorkItem?
             cap.isActive = true
             maxHeightConstraint = cap
         }
+    }
+
+    /// Idempotent view-tree build: viewWillAppear
+    /// only (never viewDidLoad — pre-created
+    /// controllers may never appear), then every
+    /// viewWillAppear after a teardown.
+    /// Restores the panel the controller was left on
+    /// (restoring skips showPanel's commit/clear side
+    /// effects, so a retained buffer survives).
+    private func buildViewTreeIfNeeded() {
+        guard !viewTreeBuilt else { return }
+        viewTreeBuilt = true
+        view.backgroundColor = UIColor(white: 0, alpha: 0.01)
+        view.isMultipleTouchEnabled = true
+        installHeightConstraintsIfNeeded()
         leavesView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(leavesView)
         NSLayoutConstraint.activate([
@@ -848,6 +862,9 @@ private var rerankWork: DispatchWorkItem?
         super.textDidChange(textInput)
         // Cursor may have moved; the cached context is stale.
         cachedContextBefore = nil
+        // May fire before first appear (tree not built);
+        // returnButton is nil then, title set on appear.
+        guard viewTreeBuilt else { return }
         updateReturnKeyTitle()
     }
 
@@ -1609,6 +1626,7 @@ private var rerankWork: DispatchWorkItem?
 
     override func traitCollectionDidChange(_ previous: UITraitCollection?) {
         super.traitCollectionDidChange(previous)
+        guard viewTreeBuilt else { return }
         if previous?.userInterfaceStyle != traitCollection.userInterfaceStyle {
             updateSettingsLogo()
         }
