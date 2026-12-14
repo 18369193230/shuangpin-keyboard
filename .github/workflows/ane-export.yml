@@ -33,6 +33,10 @@ jobs:
           curl -sL -o model.mlpackage/Data/com.apple.CoreML/weights/weight.bin "$base/model.mlpackage/Data/com.apple.CoreML/weights/weight.bin"
           ls -laR | head -30
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
       - name: Install Python deps
         run: |
           python3 -m venv /tmp/venv
