@@ -2289,6 +2289,7 @@ final class Engine {
         fuzzyVariantCache.trimHalf()
         pairFreqCache.trimHalf()
         assocCache.trimHalf()
+        shortPrefixCache.trimHalf()
         lastBeam = nil
     }
 
@@ -2537,7 +2538,10 @@ final class Engine {
 
     // MARK: - Candidates
 
-    private var candidateCache = HalfEvictingCache<CachedCandidates>(limit: 250, byteLimit: 1_000_000, costOf: { c in c.result.reduce(256) { $0 + 96 + $1.text.utf8.count } })
+    private var candidateCache = HalfEvictingCache<CachedCandidates>(limit: 250, byteLimit: 1_000_000, costOf: { c in c.result.reduce(
+            256 + (c.words.count + c.prevs.count
+                   + c.codes.count) * 16
+        ) { $0 + 96 + $1.text.utf8.count } })
     private var fuzzyCache = HalfEvictingCache<[(String, Int)]>(limit: 250, byteLimit: 250_000, costOf: { rows in rows.reduce(48) { $0 + 48 + $1.0.utf8.count } })
 
     // What the computation in flight has read from the learning state
@@ -3774,8 +3778,13 @@ final class Engine {
         // the same last word, so the same pair was re-checked (and
         // re-concatenated) for every path. Clean and corrected
         // paths share it.
-        pairMemoScratch.removeAll(keepingCapacity: true)
+        // Swap, not copy: assigning the scratch to a local
+        // and clearing the local left the scratch holding
+        // the same buckets, so the first insert COW-copied
+        // the whole table -- the reuse paid for itself.
         var pairMemo = pairMemoScratch
+        pairMemoScratch = [:]
+        pairMemo.removeAll(keepingCapacity: true)
         defer { pairMemoScratch = pairMemo }
         var rowsMs = 0.0
         var expandMs = 0.0
@@ -4014,7 +4023,12 @@ final class Engine {
         // is the mistyped code. Both terms apply after the
         // dp, so lastBeam reuse and segmentRowsCache stay
         // context-free and valid across contexts.
-        lastBeam = (buffer, allowCorrection, dp, arena)
+        // The reuse gate already rejects arena >= 12000,
+        // so storing a larger arena is pure retention
+        // (~0.6MB at the 36-letter buffer cap) that no
+        // later keystroke can use.
+        lastBeam = arena.count < 12000
+            ? (buffer, allowCorrection, dp, arena) : nil
         PerfLog.recordStage("beam-rows", CFAbsoluteTimeGetCurrent() - rowsMs / 1000)
         PerfLog.recordStage("beam-expand", CFAbsoluteTimeGetCurrent() - expandMs / 1000)
         // Reconstruct text only for final states (<=36):
@@ -4660,12 +4674,24 @@ final class Engine {
         // to exactly the surviving keys on every persist
         // (tables are capped, so this is bounded work).
         do {
+            // Assign only when the filter removed a row:
+            // unconditional re-assignment rebuilt the whole
+            // nested table on every persist and, through
+            // didSet, marked all three times tables dirty,
+            // so every persist re-encoded and rewrote them
+            // even when nothing was orphaned -- an
+            // allocation/encode spike 0.5-3s after a pick,
+            // on the main thread under accessLock.
             for code in Array(codeCountTimes.keys) {
                 let live = codeCounts[code] ?? [:]
-                codeCountTimes[code] =
-                    codeCountTimes[code]?.filter {
+                if let row = codeCountTimes[code] {
+                    let kept = row.filter {
                         live[$0.key] != nil
                     }
+                    if kept.count != row.count {
+                        codeCountTimes[code] = kept
+                    }
+                }
                 if codeCountTimes[code]?.isEmpty == true {
                     codeCountTimes.removeValue(forKey: code)
                 }
@@ -4675,9 +4701,16 @@ final class Engine {
                     (contextCountTimes[context] ?? [:]).keys) {
                     let live = contextCounts[context]?[code]
                         ?? [:]
-                    contextCountTimes[context]?[code] =
-                        contextCountTimes[context]?[code]?
-                            .filter { live[$0.key] != nil }
+                    if let row =
+                           contextCountTimes[context]?[code] {
+                        let kept = row.filter {
+                            live[$0.key] != nil
+                        }
+                        if kept.count != row.count {
+                            contextCountTimes[context]?[code]
+                                = kept
+                        }
+                    }
                     if contextCountTimes[context]?[code]?
                         .isEmpty == true {
                         contextCountTimes[context]?
@@ -4692,10 +4725,14 @@ final class Engine {
             }
             for code in Array(userPhraseTimes.keys) {
                 let live = userPhrases[code] ?? [:]
-                userPhraseTimes[code] =
-                    userPhraseTimes[code]?.filter {
+                if let row = userPhraseTimes[code] {
+                    let kept = row.filter {
                         live[$0.key] != nil
                     }
+                    if kept.count != row.count {
+                        userPhraseTimes[code] = kept
+                    }
+                }
                 if userPhraseTimes[code]?.isEmpty == true {
                     userPhraseTimes.removeValue(forKey: code)
                 }

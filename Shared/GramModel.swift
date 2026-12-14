@@ -279,13 +279,22 @@ final class GramModel {
     func reloadIfChanged() {
         queue.async { [weak self] in
             guard let self else { return }
-            if self.loadedVersion != nil,
-               self.loadedVersion
+            // Also when nothing ever loaded: a beam probe
+            // before the gram was installed kicked a load
+            // that failed, and loadKicked stayed true, so
+            // beam gram never retried after the user
+            // installed it in the host app. A version
+            // change re-arms the kick; a same-version load
+            // failure stays failed (no remap per appear).
+            if self.loadedVersion
                    != GramInstaller.installedVersion {
                 self.data = nil
                 self.slotCount = 0
                 self.loadedVersion = nil
-                self.loadFailedVersion = nil
+                if self.loadFailedVersion
+                       != GramInstaller.installedVersion {
+                    self.loadFailedVersion = nil
+                }
                 self.snapshotLock.lock()
                 self.snapshot = nil
                 self.loadKicked = false
@@ -347,7 +356,7 @@ final class GramModel {
         return mapped.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return nil }
             guard let value = Self.lookup(
-                fragment: Array(fragment)[...],
+                fragment: fragment,
                 bytes: base.assumingMemoryBound(
                     to: UInt8.self),
                 slotCount: slots)
@@ -397,8 +406,13 @@ final class GramModel {
                 }
                 return value
             }
+            // Division form, not 64 + slots * 4: a corrupt
+            // header with slots >= 2^62 overflowed the
+            // multiplication and trapped instead of failing
+            // closed like every other corrupt-file path.
             guard slots > 0,
-                  UInt64(mapped.count) == 64 + slots * 4
+                  (mapped.count - 64) % 4 == 0,
+                  slots == UInt64((mapped.count - 64) / 4)
             else { throw CocoaError(.fileReadCorruptFile) }
             data = mapped
             slotCount = slots
@@ -466,13 +480,17 @@ final class GramModel {
     /// fingerprint keeps false hits around 2e-6 per lookup
     /// (measured 7 hits / 200k random fragments, true
     /// fragments included).
-    private static func lookup(
-        fragment: ArraySlice<Character>,
+    private static func lookup<C: Collection>(
+        fragment: C,
         bytes: UnsafePointer<UInt8>, slotCount: UInt64
-    ) -> Double? {
+    ) -> Double? where C.Element == Character {
         var hash: UInt64 = 14695981039346656037
         for character in fragment {
-            for byte in String(character).utf8 {
+            // character.utf8, not String(character).utf8:
+            // the beam probes this per unique word pair per
+            // keystroke, and a fresh String per character
+            // was pure allocation churn on that path.
+            for byte in character.utf8 {
                 hash ^= UInt64(byte)
                 hash &*= 1099511628211
             }
@@ -485,8 +503,14 @@ final class GramModel {
         var fingerprint = UInt32(hash >> 44)
         if fingerprint == 0 { fingerprint = 1 }
         var index = hash % slotCount
-        // Bounded probe: a corrupt table must not loop.
-        for _ in 0..<slotCount {
+        // Bounded probe: a corrupt table must not loop,
+        // and must not scan the whole 55MB table per miss
+        // either (that wedges the candidate queue for
+        // minutes and reads as a crash). The shipped
+        // table's longest nonzero cluster is 313 slots
+        // (measured on wanxiang-gram-v1.bin, load 0.78),
+        // so 1024 is >3x the worst legitimate probe.
+        for _ in 0..<min(slotCount, 1024) {
             let offset = 64 + Int(index) * 4
             let slot = UInt32(bytes[offset])
                 | UInt32(bytes[offset + 1]) << 8
