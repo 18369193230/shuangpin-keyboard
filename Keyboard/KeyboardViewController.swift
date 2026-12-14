@@ -4051,12 +4051,30 @@ private var rerankWork: DispatchWorkItem?
                 // which is why correction candidates are
                 // lane-isolated above instead of relying on
                 // the penalty surviving the blend.
-                let ranked = slots.sorted {
-                    (scores[$0] ?? 0) * 200
-                        + Double(head[$0].score)
-                        > (scores[$1] ?? 0) * 200
-                        + Double(head[$1].score)
+                // Model override for beam sentences: past a
+                // 2-nat deficit to the best beam sentence of the
+                // group, each further nat costs another 200, so a
+                // clear model verdict outweighs a context-free
+                // learned codeBoost (uejiyivs: 涉及一种 boost 2400
+                // vs 设计一种 1600 won by 83 while the model
+                // preferred 设计一种 by 3.6 nats). Key-based, so the
+                // sort order stays a strict weak ordering. Exact
+                // words, learned phrases and correction lanes are
+                // not touched; pins below still apply.
+                let beamBest = slots.filter {
+                    head[$0].source == .beamClean
+                }.compactMap { scores[$0] }.max()
+                func blend(_ slot: Int) -> Double {
+                    let model = scores[slot] ?? 0
+                    var key = model * 200 + Double(head[slot].score)
+                    if head[slot].source == .beamClean,
+                       let beamBest {
+                        key -= 200 * max(0, beamBest - model
+                            - Self.rerankOverrideMargin)
+                    }
+                    return key
                 }
+                let ranked = slots.sorted { blend($0) > blend($1) }
                 for (slot, source) in zip(slots, ranked) {
                     order[slot] = head[source].text
                 }
@@ -4094,6 +4112,11 @@ private var rerankWork: DispatchWorkItem?
         }
     }
 
+    /// Model logp lead (nats) a beam sentence may trail the best
+    /// beam sentence of its rerank group before the extra model
+    /// weight applies (see runRerank).
+    private static let rerankOverrideMargin = 2.0
+
     /// Diagnostics text for PerfLog (no behaviour): one header
     /// line plus one line per head candidate with its rank before
     /// and after, engine score, model logp and source.
@@ -4128,8 +4151,24 @@ private var rerankWork: DispatchWorkItem?
             line += " c\(candidate.consumed) \(source)"
             line += " e=\(candidate.score)"
             if index < scores.count, let logp = scores[index] {
+                // Same override as runRerank: best beam sentence
+                // logp among the same consumed length.
+                var penalty = 0.0
+                if candidate.source == .beamClean {
+                    let best = head.indices.filter {
+                        head[$0].source == .beamClean
+                            && head[$0].consumed == candidate.consumed
+                            && $0 < scores.count
+                    }.compactMap { scores[$0] }.max() ?? logp
+                    penalty = 200 * max(0, best - logp
+                        - rerankOverrideMargin)
+                }
                 line += String(format: " m=%.2f bl=%.0f", logp,
-                               logp * 200 + Double(candidate.score))
+                               logp * 200 + Double(candidate.score)
+                                   - penalty)
+                if penalty > 0 {
+                    line += String(format: " ov=-%.0f", penalty)
+                }
             } else {
                 line += " m=-"
             }

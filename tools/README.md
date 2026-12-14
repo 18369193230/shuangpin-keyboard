@@ -85,3 +85,24 @@
 - 所有发布文件命名都带版本号：整包带自己的版本、补丁带
   from/to 两个版本。`update_manifest.py` 会强制校验文件名
   和 URL 都带版本且互相对应，不带版本的名字过不了。
+
+## 词频重排（2026.12.14.1 起）
+
+基础库 2026.12.14.1 = 2026.12.08.1 经 `tools/rescore_dict.py` 重排分数，
+行不增不减，只改分数：
+
+- 原因：雾凇 base 把手选常用词放在 500000+小偏移 的人工档，
+  `log10(weight+1)*1000` 后约 2100 个词（含约 1670 个两字词）挤在
+  5695–5710，常用词之间的频率差别全丢了（设计 5700 / 涉及 5699）。
+- 做法：2 字及以上、wordfreq 'zh' 有收录的词，最佳读音新分 =
+  `round(0.3*旧分 + 0.7*(688*log10(freq)+8560))`，上限 7000；
+  688/8560 是单字 8105 分数对 wordfreq 的拟合线（与单字同一尺度，
+  引擎常量不用改）；其他读音保持与最佳读音的差值；单字和
+  wordfreq 未收录的词不变。
+- 词频来源：wordfreq 3.1.1（https://github.com/rspeer/wordfreq ，
+  代码 Apache-2.0，数据 CC BY-SA 4.0：维基百科、字幕、新闻、
+  Google Books、网页、Twitter、Jieba 词表）。CC BY-SA 4.0 单向兼容
+  GPLv3，随雾凇（GPL-3.0）数据一起发布，保留此署名。
+- 复现：`pip install wordfreq==3.1.1`，然后
+  `python3 tools/rescore_dict.py natural-standard-2026.12.08.1.db natural-standard-2026.12.14.1.db`，
+  再按上面「发新版基础库」做补丁和 manifest。
