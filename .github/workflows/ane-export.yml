@@ -2,6 +2,11 @@ name: ANE model export
 
 on:
   workflow_dispatch:
+  push:
+    branches: [rewrite/candidate-engine]
+    paths:
+      - tools/ane_export/**
+      - .github/workflows/ane-export.yml
 
 jobs:
   export:
