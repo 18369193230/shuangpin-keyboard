@@ -117,7 +117,11 @@ private struct DictionaryCatalog: Codable {
 /// session never falls off a cliff back to all-cold lookups. Purely a
 /// memo: eviction can only cost time, never change a result.
 private struct HalfEvictingCache<Value> {
-    private var storage: [String: Value] = [:]
+    // Cost is computed once at insert and stored with the
+    // value: eviction used to re-run costOf (a reduce over
+    // every row string) for each evicted entry, on whichever
+    // keystroke happened to cross the bound.
+    private var storage: [String: (value: Value, cost: Int)] = [:]
     /// Insertion order. May hold stale or duplicate keys (after
     /// removals); eviction and compaction tolerate that.
     private var order: [String] = []
@@ -141,16 +145,16 @@ private struct HalfEvictingCache<Value> {
     var count: Int { storage.count }
 
     subscript(key: String) -> Value? {
-        get { storage[key] }
+        get { storage[key]?.value }
         set {
             guard let newValue else {
                 if let old = storage.removeValue(forKey: key) {
-                    totalCost -= costOf(old) + key.utf8.count
+                    totalCost -= old.cost
                 }
                 return
             }
             if let old = storage[key] {
-                totalCost -= costOf(old) + key.utf8.count
+                totalCost -= old.cost
             } else {
                 if storage.count >= limit
                     || totalCost >= byteLimit {
@@ -159,8 +163,9 @@ private struct HalfEvictingCache<Value> {
                 order.append(key)
                 if order.count > limit * 2 { compactOrder() }
             }
-            storage[key] = newValue
-            totalCost += costOf(newValue) + key.utf8.count
+            let cost = costOf(newValue) + key.utf8.count
+            storage[key] = (newValue, cost)
+            totalCost += cost
         }
     }
 
@@ -171,10 +176,12 @@ private struct HalfEvictingCache<Value> {
     }
 
     mutating func removeAll(where shouldRemove: (Value) -> Bool) {
-        let doomed = storage.filter { shouldRemove($0.value) }.map { $0.key }
+        let doomed = storage.filter {
+            shouldRemove($0.value.value)
+        }.map { $0.key }
         for key in doomed {
             if let old = storage.removeValue(forKey: key) {
-                totalCost -= costOf(old) + key.utf8.count
+                totalCost -= old.cost
             }
         }
     }
@@ -192,11 +199,13 @@ private struct HalfEvictingCache<Value> {
               consumed < order.count {
             let key = order[consumed]
             if let old = storage.removeValue(forKey: key) {
-                totalCost -= costOf(old) + key.utf8.count
+                totalCost -= old.cost
             }
             consumed += 1
         }
-        order.removeFirst(consumed)
+        if consumed > 0 {
+            order = Array(order.dropFirst(consumed))
+        }
     }
 
     private mutating func compactOrder() {
@@ -2311,6 +2320,13 @@ final class Engine {
     private var lastBeam: (buffer: String, correction: Bool,
                            dp: [[(Int, String, String, Int, Bool)]])?
     private var correctedRowsCache = HalfEvictingCache<[(String, Int)]>(limit: 1000, byteLimit: 750_000, costOf: { rows in rows.reduce(48) { $0 + 48 + $1.0.utf8.count } })
+    /// Beam pair-bonus memo scratch, reused across calls
+    /// with capacity retained (MEMORY-MANAGEMENT.md temp
+    /// reuse item): a fresh nested dictionary per keystroke
+    /// was pure alloc/free churn in the arena. Only touched
+    /// under accessLock (beamSentences callers all hold it),
+    /// cleared at the start of every beam.
+    private var pairMemoScratch: [String: [String: Int]] = [:]
 
     private func query(sql: String, bind: String, limit: Int) -> [(String, Int)] {
         let perfT0 = CFAbsoluteTimeGetCurrent()
@@ -2496,12 +2512,41 @@ final class Engine {
     /// user picked after that word under this code. With
     /// no previous word the result -- and the cache key --
     /// are exactly what they were before context learning.
+    /// Head set for the per-keystroke path: the strip
+    /// renders 20 buttons and rerank reads 16, so generation
+    /// keeps lane heads wide enough that the first 20 rows
+    /// are identical to the full set's first 20 (exact keep
+    /// 32, partial keep 24 per length, single-letter keep
+    /// 32 -- each lane's contribution to a 20-row head is
+    /// at most 20). The tail lanes (yi exact 135 rows,
+    /// one-letter completion 726) are not fetched, sorted,
+    /// deduped or cached on every keystroke; that was the
+    /// 1.1.22 compute regression (avg 1.42 -> 7.06ms on a
+    /// warmup-heavy sample, lane rows per buffer avg 24 /
+    /// p95 47 / max 155 offline). The expanded panel is the
+    /// only tail consumer and asks for fullCandidates.
     func candidates(for buffer: String,
                     previousWord: String = "") -> [Candidate] {
         accessLock.lock()
         defer { accessLock.unlock() }
         return candidatesLocked(for: buffer,
-                                previousWord: previousWord)
+                                previousWord: previousWord,
+                                fullSet: false)
+    }
+
+    /// Full candidate set for the expanded panel: every
+    /// exact/partial/completion row, same order as the head
+    /// set's prefix. Cached separately from the head set so
+    /// opening the panel never evicts the per-keystroke
+    /// entries, and typing with the panel open reuses it on
+    /// backspace. yi returns all 135 characters here.
+    func fullCandidates(for buffer: String,
+                        previousWord: String = "") -> [Candidate] {
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        return candidatesLocked(for: buffer,
+                                previousWord: previousWord,
+                                fullSet: true)
     }
 
     /// The context-learning key for a previous word: its
@@ -2515,15 +2560,17 @@ final class Engine {
     }
 
     private func candidatesLocked(
-        for buffer: String, previousWord: String = ""
+        for buffer: String, previousWord: String = "",
+        fullSet: Bool
     ) -> [Candidate] {
         let now = Date().timeIntervalSince1970
         let context = Self.contextKey(for: previousWord)
         // The result depends on the context now, so the
         // cache key carries it; the no-context key stays
         // the bare buffer.
-        let cacheKey = context.isEmpty
-            ? buffer : buffer + "\u{1}" + context
+        let cacheKey = (context.isEmpty
+            ? buffer : buffer + "\u{1}" + context)
+            + (fullSet ? "\u{2}F" : "")
         if let cached = candidateCache[cacheKey] {
             // Still valid unless a consulted word's age bracket
             // (7d / 30d recency factor) has rolled over since.
@@ -2549,7 +2596,8 @@ final class Engine {
         trackExpiry = .infinity
         trackDepth += 1
         let result = computeCandidates(for: buffer,
-                                       context: context)
+                                       context: context,
+                                       fullSet: fullSet)
         trackDepth -= 1
         let entry = CachedCandidates(
             result: result, words: trackWords, prevs: trackPrevs,
@@ -2685,7 +2733,8 @@ final class Engine {
     }
 
     private func computeCandidates(
-        for buffer: String, context: String = ""
+        for buffer: String, context: String = "",
+        fullSet: Bool
     ) -> [Candidate] {
         guard !buffer.isEmpty else { return [] }
         migrateLegacyCountsIfNeeded()
@@ -2697,10 +2746,21 @@ final class Engine {
             trackPrevs.insert(context.hashValue)
         }
         var result: [Candidate] = []
-        var seen = Set<String>()
+        result.reserveCapacity(fullSet ? 192 : 64)
+        // Dedupe key as a value type: interpolating
+        // "\(text)|\(consumed)" allocated a fresh string
+        // (and hashed it) for every lane row on every
+        // keystroke -- hundreds of allocations once the
+        // full set landed in generation.
+        struct RowKey: Hashable {
+            let text: String
+            let consumed: Int
+        }
+        var seen = Set<RowKey>()
+        seen.reserveCapacity(fullSet ? 192 : 64)
         func add(_ text: String, _ consumed: Int, _ score: Int,
                  source: Candidate.Source = .exact) {
-            let key = "\(text)|\(consumed)"
+            let key = RowKey(text: text, consumed: consumed)
             guard !seen.contains(key) else { return }
             seen.insert(key)
             result.append(Candidate(text: text, consumed: consumed,
@@ -2781,7 +2841,16 @@ final class Engine {
             // lane of any code is yi with 135 rows, 4-letter
             // codes peak at 32, longer codes at 8.
             var stageT0 = CFAbsoluteTimeGetCurrent()
-            let exactRows = boostedExact(exact(buffer, limit: 512))
+            // Head mode fetches 64 by stored score and keeps
+            // 32 after the frequency re-rank: wider than the
+            // pre-full-set fetch (50 -> 30), so a learned or
+            // frequency-promoted row still reaches the head,
+            // without sorting yi's 135 rows per keystroke.
+            let exactFetched = boostedExact(
+                exact(buffer, limit: fullSet ? 512 : 64))
+            let exactRows = fullSet
+                ? exactFetched
+                : Array(exactFetched.prefix(32))
             // Adjacent-key typo correction (nihj / nihl -> 你好). Fuzzy
             // rows get NO personal-frequency boost and are capped below
             // the best exact match: a frequently picked 和 (he) must
@@ -2796,7 +2865,11 @@ final class Engine {
             }
             PerfLog.recordStage("exact+fuzzy", stageT0)
             if exactRows.count >= 5 { exactFifth = exactRows[4] }
-            protectedTexts.formUnion(exactRows.map { $0.0 })
+            // protectedTexts stays learned phrases only:
+            // exact rows are full-coverage by construction
+            // and the reserve slot search already requires
+            // a non-full row, so unioning every exact text
+            // into a Set per keystroke protected nothing.
             // One beam pass: clean and corrected paths share the
             // dp (state carries a corrected flag). The previous
             // two passes re-ran the clean dp inside the correcting
@@ -2968,9 +3041,18 @@ final class Engine {
                     // 512 bound as in the exact lane (largest
                     // segment lane audited: yi, 135 rows).
                     let rows = rowsWithLearnedPhrases(
-                        exact(code, limit: 512), code: code)
+                        exact(code, limit: fullSet ? 512 : 64),
+                        code: code)
                         .map { ($0.0, frequencyScore(code, $0.0, $0.1)) }
-                    let ranked = boostedSegment(code, rows)
+                    // Head keep 24 per length: a partial lane
+                    // contributes at most 20 rows to the
+                    // 20-row head, so the head prefix is
+                    // unchanged; the full lane (yi segment:
+                    // 135 singles) is panel-only work.
+                    let rankedAll = boostedSegment(code, rows)
+                    let ranked = fullSet
+                        ? rankedAll
+                        : Array(rankedAll.prefix(24))
                     for row in ranked {
                         add(row.0, length * 2, row.1)
                     }
@@ -3001,7 +3083,8 @@ final class Engine {
             // contextKey is idempotent on a key, so the
             // even part ranks in the same context.
             for candidate in candidatesLocked(
-                for: evenPart, previousWord: context) {
+                for: evenPart, previousWord: context,
+                fullSet: fullSet) {
                 add(candidate.text, candidate.consumed,
                     candidate.score, source: candidate.source)
             }
@@ -3036,8 +3119,17 @@ final class Engine {
             // initial peak at 726 (y) in the audited merged
             // dictionary, so 1024 is a safety bound. The prefix
             // scan is memoized in shortPrefixCache.
-            for row in boostedSegment(buffer, prefix(buffer, limit: 1024,
-                                      singleCharacterOnly: true)) {
+            // Head mode: fetch 256, keep 32. The full
+            // completion set (y: 726) is panel work; sorting
+            // and deduping it on the first keystroke was
+            // the single largest per-key allocation burst.
+            let completions = boostedSegment(
+                buffer, prefix(buffer,
+                               limit: fullSet ? 1024 : 256,
+                               singleCharacterOnly: true))
+            for row in fullSet
+                ? completions
+                : Array(completions.prefix(32)) {
                 add(row.0, buffer.count, row.1)
             }
         }
@@ -3067,7 +3159,8 @@ final class Engine {
         // space still commits the usual first candidate. Once picked,
         // learnPhrase puts it first for this exact code.
         let mixed = mixedCandidates(buffer).filter {
-            !seen.contains("\($0.text)|\($0.consumed)")
+            !seen.contains(RowKey(text: $0.text,
+                                  consumed: $0.consumed))
         }
         if !mixed.isEmpty {
             result.insert(contentsOf: mixed, at: min(1, result.count))
@@ -3141,10 +3234,13 @@ final class Engine {
         }
         // Dedupe before the guarantee, so the guarantee counts
         // the list the user actually sees.
-        var covered = Set<String>()
+        var covered = Set<RowKey>()
+        covered.reserveCapacity(result.count)
         var deduped: [Candidate] = []
+        deduped.reserveCapacity(result.count)
         for row in result {
-            let key = "\(row.text)|\(row.consumed)"
+            let key = RowKey(text: row.text,
+                             consumed: row.consumed)
             if covered.insert(key).inserted { deduped.append(row) }
         }
         result = deduped
@@ -3179,15 +3275,17 @@ final class Engine {
                 need -= 1
             }
         }
-        // No result cap: this list is the candidate set both
-        // surfaces share -- the strip windows it to 20 buttons,
-        // rerank to its 16-row head, the expanded panel scrolls
-        // all of it. The old prefix(60) cut was the strip's
-        // window leaking into generation and made exact rows
-        // past 60 unreachable anywhere. Every lane is bounded
-        // at its source (exact/partial fetch bounds above,
-        // fuzzy 20, beam pools pruned), so the set stays small:
-        // yi is 135 exact + fuzzy, a long buffer a few hundred.
+        // No result cap in full mode: that list is the set
+        // the expanded panel scrolls, and its first 20 rows
+        // are the head set the strip renders. The old
+        // prefix(60) cut was the strip's window leaking into
+        // generation and made exact rows past 60 unreachable
+        // anywhere; the fix is lane-head generation per
+        // keystroke plus full generation on panel open, not
+        // a smaller window. Every lane is bounded at its
+        // source (exact/partial fetch bounds above, fuzzy
+        // 20, beam pools pruned): yi full is 135 exact +
+        // fuzzy, a long buffer a few hundred.
         return result
     }
 
@@ -3300,6 +3398,7 @@ final class Engine {
     private func fuzzyUncached(_ buffer: String) -> [(String, Int)] {
         let chars = Array(buffer)
         var variants = Set<String>()
+        variants.reserveCapacity(chars.count * 6)
         // Adjacent-key substitution (nihj / nihl for nihk). Short
         // buffers check every position; past 10 letters the
         // variant count (and SQL) grows linearly while a
@@ -3362,9 +3461,14 @@ final class Engine {
     /// for adjacent word pairs -- up to ~1000 pair checks per
     /// keystroke across beam paths; answered by the mapped
     /// word-frequency index, not SQL.
-    private func isDictionaryWord(_ word: String) -> Bool {
-        dictionaryFrequency(word) > 0
+    /// Internal (not private): the association merge in
+    /// the controller gates model phrases on this.
+    func isDictionaryWord(_ word: String) -> Bool {
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        return dictionaryFrequency(word) > 0
     }
+
 
     /// Best frequency-lane score for `word`, 0 if it is not an
     /// entry. Used as collocation evidence, not as a flat bonus.
@@ -3616,15 +3720,23 @@ final class Engine {
         // the same last word, so the same pair was re-checked (and
         // re-concatenated) for every path. Clean and corrected
         // paths share it.
-        var pairMemo: [String: [String: Int]] = [:]
+        pairMemoScratch.removeAll(keepingCapacity: true)
+        var pairMemo = pairMemoScratch
+        defer { pairMemoScratch = pairMemo }
         var rowsMs = 0.0
         var expandMs = 0.0
         for i in max(0, reuseSyllables - 3)..<syllables {
             // Rows per word length are path-independent: fetch once,
             // not once per beam path (was up to 40x redundant queries).
             let rowsT0 = CFAbsoluteTimeGetCurrent()
-            var rowsByLength: [Int: [(String, Int)]] = [:]
-            var corrByLength: [Int: [(String, Int)]] = [:]
+            // Length-indexed arrays, not dictionaries: four
+            // lengths, rebuilt per position per keystroke --
+            // dictionary hashing/allocation here was churn
+            // with no lookup benefit.
+            var rowsByLength: [[(String, Int)]] =
+                Array(repeating: [], count: 5)
+            var corrByLength: [[(String, Int)]] =
+                Array(repeating: [], count: 5)
             for length in 1...4 where i + length <= syllables {
                 let code = String(chars[(i * 2)..<((i + length) * 2)])
                 if let hit = segmentRowsCache[code] {
@@ -3672,15 +3784,17 @@ final class Engine {
             // pool (and its clean-word set) inside the path loop
             // rebuilt the same arrays up to 40x per position --
             // the main beam cost at p95. Build both variants once.
-            var poolClean: [Int: [(String, Int, Bool)]] = [:]
-            var poolMixed: [Int: [(String, Int, Bool)]] = [:]
+            var poolClean: [[(String, Int, Bool)]] =
+                Array(repeating: [], count: 5)
+            var poolMixed: [[(String, Int, Bool)]] =
+                Array(repeating: [], count: 5)
             for length in 1...4 where i + length <= syllables {
-                let cleanRows = rowsByLength[length] ?? []
+                let cleanRows = rowsByLength[length]
                 let clean = cleanRows.map { ($0.0, $0.1, false) }
                 poolClean[length] = clean
                 if allowCorrection {
                     let cleanWords = Set(cleanRows.map { $0.0 })
-                    poolMixed[length] = clean + (corrByLength[length] ?? [])
+                    poolMixed[length] = clean + corrByLength[length]
                         .filter { !cleanWords.contains($0.0) }
                         .map { ($0.0, $0.1, true) }
                 } else {
@@ -3693,7 +3807,7 @@ final class Engine {
                     if j > syllables { break }
                     // Already appended in the reused run.
                     if i < reuseSyllables, j <= reuseSyllables { continue }
-                    let pool = (current.4 ? poolClean : poolMixed)[length] ?? []
+                    let pool = (current.4 ? poolClean : poolMixed)[length]
                     for row in pool {
                         var bonus = 0
                         if !current.2.isEmpty {
@@ -3748,10 +3862,23 @@ final class Engine {
             if i + 1 > reuseSyllables, i + 1 <= syllables,
                !dp[i + 1].isEmpty {
                 if allowCorrection {
-                    let clean = dp[i + 1].filter { !$0.4 }
-                        .sorted { $0.0 > $1.0 }
-                    let corr = dp[i + 1].filter { $0.4 }
-                        .sorted { $0.0 > $1.0 }
+                    // One sort, then partition in order:
+                    // filter+sort twice allocated two extra
+                    // state arrays per position per keystroke.
+                    var clean: [(Int, String, String, Int, Bool)] = []
+                    var corr: [(Int, String, String, Int, Bool)] = []
+                    clean.reserveCapacity(32)
+                    corr.reserveCapacity(4)
+                    for state in dp[i + 1].sorted { $0.0 > $1.0 } {
+                        if state.4 {
+                            if corr.count < 4 { corr.append(state) }
+                        } else if clean.count < 32 {
+                            clean.append(state)
+                        }
+                        if clean.count == 32, corr.count == 4 {
+                            break
+                        }
+                    }
                     // Clean pool back to 32 (was halved to
                     // 16+4 for speed): the gram + model rerank
                     // can only rescue a sentence that survived
@@ -3760,8 +3887,7 @@ final class Engine {
                     // typo recovery was 75/129 at 16+4 vs
                     // 78/129 at 32+8, and the corrected lane
                     // is not what the wider clean pool feeds.
-                    dp[i + 1] = Array(clean.prefix(32))
-                        + Array(corr.prefix(4))
+                    dp[i + 1] = clean + corr
                 } else {
                     dp[i + 1] = Array(dp[i + 1]
                         .sorted { $0.0 > $1.0 }.prefix(32))
@@ -3811,6 +3937,7 @@ final class Engine {
         if let hit = correctedRowsCache[code] { return hit }
         let chars = Array(code)
         var best: [String: Int] = [:]
+        best.reserveCapacity(16)
         for index in chars.indices {
             for neighbour in Self.neighbours[chars[index]] ?? [] {
                 var variant = chars

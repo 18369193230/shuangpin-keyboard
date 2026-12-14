@@ -1660,14 +1660,21 @@ private var rerankWork: DispatchWorkItem?
         }
         // A syllable filter queries that prefix directly, so it always
         // has words even when the full buffer is odd-length.
-        var baseCandidates = expandFilterConsumed == 0
-            ? candidates
-            : Engine.shared.candidates(
-                for: String(buffer.prefix(expandFilterConsumed)),
-                previousWord: lastCommittedWord)
-        // One candidate set, two windows: candidates(for:) is
-        // the full set, the strip renders its first 20, this
-        // panel scrolls all of it. No second query patches the
+        // The panel is the only tail consumer, so it asks
+        // for the full set here (engine-cached; typing with
+        // the panel open reuses it on backspace). The strip
+        // list in `candidates` is the head set and must not
+        // be scrolled as if it were the whole lane -- that
+        // is how yi lost 乙. Filtered prefixes likewise.
+        let baseCandidates = Engine.shared.fullCandidates(
+            for: expandFilterConsumed == 0
+                ? buffer
+                : String(buffer.prefix(expandFilterConsumed)),
+            previousWord: lastCommittedWord)
+        // One candidate order, two generation depths: the
+        // head set's first 20 rows are the full set's first
+        // 20, the strip renders those, this panel scrolls
+        // the full set. No second query patches the
         // list here any more -- the old prefixPartialCandidates
         // append (and singleCharacters for the 单字 tab) were
         // separate sources with separate caps, and the patch
@@ -5592,8 +5599,23 @@ private var rerankWork: DispatchWorkItem?
                   generation == self.modelAssocGeneration,
                   self.buffer.isEmpty,
                   self.panel == .letters else { return }
+            // Dictionary-word gate for model phrases: the
+            // 20M decode still emits clause fragments that
+            // pass the start/end filters (后身体 / 以后身体 /
+            // 人的身体 / 后的反应 / 后人的心, 2026-12-14
+            // device log) -- none is a dictionary entry.
+            // A phrase the user can tap as a word is in the
+            // dictionary (or learned, which arrives via the
+            // bigram lane, not here); fragments are not.
+            // Length-2 phrases keep the old behaviour: the
+            // reranker's start/end filters already handle
+            // those, and two-char coinages are plausible
+            // associations. The feature still runs and
+            // still shows whenever it produces a real word.
             let phrases = (phrases ?? []).filter {
                 $0 != self.lastCommittedWord
+                    && ($0.count <= 2
+                        || Engine.shared.isDictionaryWord($0))
             }
             self.modelAssocCache[context] = phrases
             if self.modelAssocCache.count > 60 {

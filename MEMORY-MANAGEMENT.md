@@ -84,9 +84,20 @@ key p95 ≤1.5ms、strip p95 ≤4ms。超线先查档位（tier 行）与池（c
 2. 候选全集统一（生成不按展示窗口截断），lane 上界有审计依据。
 3. 缓存字节配额总和 8MB→4.5MB，candidateCache cost 含结构体开销。
 4. hide 时展开池裁到配额上限。
+5. 候选生成分头部/全集两档（1.1.22 真机复盘）：每键只生成
+   头部（exact keep 32、partial keep 24/长度、单字母 keep 32，
+   头部前 20 与全集前 20 一致），展开层打开才取全集。
+   离线 lane 行数/buffer：全集 avg 24.4、p95 47、max 155，
+   头部 avg 20.6、p95 29、max 44；单字母 y 补全 726→32。
+   去重键改值类型（不再每行拼字符串），protectedTexts 不再
+   并入全部 exact 文本。
+6. beam/fuzzy 临时集合复用第一批：pairMemo scratch 跨调用
+   保留容量、rows/pool 改长度索引数组、dp 剪枝单次排序
+   分区、fuzzy variants 预留容量、缓存成本插入时存好
+   （淘汰不再重算 costOf）。
 
 待落地（按序，单独轮次验证）：
-1. beam dp 状态与 fuzzy variants 的临时集合复用（每键 churn 主项，
-   需先量分配次数再改，避免为池化而池化）。
+1. beam dp 状态字符串拼接的分配（每扩张一次拼整句文本；
+   改回指针需单独评测，不与本轮混）。
 2. 学习/bigram 表的增长上限与剪枝审计。
 3. 13 Pro Max 真机内存基线复测后校准 avail 分级阈值。
