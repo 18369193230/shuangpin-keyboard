@@ -4155,8 +4155,15 @@ final class Engine {
                 return $0.1 < $1.1
             }.prefix(18000).map { $0.0 + "\u{1}" + $0.1 })
             for previous in Array(bigrams.keys) {
-                bigrams[previous] = bigrams[previous]?.filter {
-                    keep.contains(previous + "\u{1}" + $0.key)
+                // Snapshot before subscript-assign: reading
+                // bigrams[previous] on the RHS of a subscript
+                // assignment to the same class property is an
+                // overlapping modify/read access (exclusivity
+                // trap at runtime, 1.1.24 crash).
+                if let row = bigrams[previous] {
+                    bigrams[previous] = row.filter {
+                        keep.contains(previous + "\u{1}" + $0.key)
+                    }
                 }
                 if bigrams[previous]?.isEmpty == true {
                     bigrams.removeValue(forKey: previous)
@@ -4654,11 +4661,20 @@ final class Engine {
             let keep = Set(pairs.sorted { $0.time > $1.time }
                 .prefix(3000).map { $0.code + "\u{1}" + $0.word })
             for code in Array(codeCounts.keys) {
-                codeCounts[code] = codeCounts[code]?.filter {
-                    keep.contains(code + "\u{1}" + $0.key)
+                // Snapshot rows first: subscript-assigning a
+                // class property from a filter over the same
+                // subscript overlaps modify/read accesses and
+                // traps (exclusivity conflict, 1.1.24 crash in
+                // pruneLearningTables via schedulePersist).
+                if let row = codeCounts[code] {
+                    codeCounts[code] = row.filter {
+                        keep.contains(code + "\u{1}" + $0.key)
+                    }
                 }
-                codeCountTimes[code] = codeCountTimes[code]?.filter {
-                    keep.contains(code + "\u{1}" + $0.key)
+                if let row = codeCountTimes[code] {
+                    codeCountTimes[code] = row.filter {
+                        keep.contains(code + "\u{1}" + $0.key)
+                    }
                 }
                 if codeCounts[code]?.isEmpty == true {
                     codeCounts.removeValue(forKey: code)
@@ -4956,8 +4972,11 @@ final class Engine {
             let keep = Set(rankedPhrases(for: code)
                 .prefix(10).map { $0.text })
             userPhrases[code] = row.filter { keep.contains($0.key) }
-            userPhraseTimes[code] = userPhraseTimes[code]?
-                .filter { keep.contains($0.key) }
+            if let times = userPhraseTimes[code] {
+                userPhraseTimes[code] = times.filter {
+                    keep.contains($0.key)
+                }
+            }
         }
         if userPhrases.count > 3000 {
             // Keep codes by their best phrase's decayed count and
@@ -5004,13 +5023,16 @@ final class Engine {
                 return $0.1 < $1.1
             }.prefix(9000).map { $0.0 + "\u{1}" + $0.1 })
             for code in Array(userPhrases.keys) {
-                userPhrases[code] = userPhrases[code]?.filter {
-                    keep.contains(code + "\u{1}" + $0.key)
-                }
-                userPhraseTimes[code] =
-                    userPhraseTimes[code]?.filter {
+                if let row = userPhrases[code] {
+                    userPhrases[code] = row.filter {
                         keep.contains(code + "\u{1}" + $0.key)
                     }
+                }
+                if let row = userPhraseTimes[code] {
+                    userPhraseTimes[code] = row.filter {
+                        keep.contains(code + "\u{1}" + $0.key)
+                    }
+                }
                 if userPhrases[code]?.isEmpty == true {
                     userPhrases.removeValue(forKey: code)
                     userPhraseTimes.removeValue(forKey: code)
