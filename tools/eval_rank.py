@@ -77,6 +77,45 @@ import sqlite3
 from collections import defaultdict
 
 NEUTRAL = 3500
+import struct as _struct
+GRAM_DATA=None; GRAM_SLOTS=0
+# Engine mirror: gram collocation in beam decoding.
+# Dictionary collocation silent -> attested fragment pays
+# min(fragment*600, cap), unattested pays -200.
+GRAM_W=600; NONCOLL_PENALTY=200
+def load_gram(path):
+    global GRAM_DATA,GRAM_SLOTS
+    GRAM_DATA=open(path,'rb').read()
+    GRAM_SLOTS=_struct.unpack_from('<Q',GRAM_DATA,16)[0]
+def gram_fragment(frag):
+    if GRAM_DATA is None or len(frag) not in (3,4): return None
+    h=14695981039346656037
+    for b in frag.encode():
+        h^=b; h=(h*1099511628211)&0xFFFFFFFFFFFFFFFF
+    h^=h>>30; h=(h*0xBF58476D1CE4E5B9)&0xFFFFFFFFFFFFFFFF
+    h^=h>>27; h=(h*0x94D049BB133111EB)&0xFFFFFFFFFFFFFFFF
+    h^=h>>31
+    fp=h>>44 or 1; idx=h%GRAM_SLOTS
+    for _ in range(GRAM_SLOTS):
+        slot=_struct.unpack_from('<I',GRAM_DATA,64+idx*4)[0]
+        if slot==0: return 0.0
+        if slot>>12==fp:
+            v=(slot&0xFFF)/100.0
+            base=12.5 if len(frag)==3 else 16.0
+            return min(max(v-base,0.0),2.0)
+        idx=(idx+1)%GRAM_SLOTS
+    return 0.0
+GRAM_LOOKUPS=[0]
+def gram_bonus(last,word,bonus):
+    if bonus!=0: return bonus
+    joined=last+word
+    if len(joined) not in (3,4): return bonus
+    GRAM_LOOKUPS[0]+=1
+    g=gram_fragment(joined)
+    if g is None: return bonus
+    if g>0: return max(bonus,min(int(g*GRAM_W),COLLOCATION_CAP))
+    return bonus-NONCOLL_PENALTY
+
 # Engine.dailyScoreCeiling: stored scores above this on a
 # multi-syllable code are addon source priority, not frequency.
 DAILY_CEILING = 7000
@@ -496,7 +535,7 @@ def beam(code, by_code, boundary, bigram, overlay, keep=None,
     if syllables < 2:
         return []
     if keep is None:
-        keep = {1: 8, 2: 8, 3: 8, 4: 8}
+        keep = {1: 4, 2: 8, 3: 4, 4: 4}
     chars = code
     # (score, text, last word, bonus already taken)
     dp = [[] for _ in range(syllables + 1)]
@@ -545,6 +584,7 @@ def beam(code, by_code, boundary, bigram, overlay, keep=None,
                         bg = bigram.get((last, word), 0)
                         if bg:
                             bonus += min(bg, bigram_cap)
+                        bonus = gram_bonus(last, word, bonus)
                         bonus = min(bonus, max(0, SENTENCE_BONUS_CAP - bonus_used))
                     dp[j].append((sc + wsc + bonus, text + word, word,
                                   bonus_used + bonus))
@@ -677,7 +717,7 @@ def beam_corrected(code, by_code, boundary, overlay, penalty,
             ranked = sorted(
                 ((w, frequency_score(seg, w, s, overlay) - boundary)
                  for w, s in rows),
-                key=lambda r: -r[1])[:8]
+                key=lambda r: -r[1])[:(8 if length == 2 else 4)]
             rows_by_len[length] = ranked
             if length in correct_lengths:
                 corr_by_len[length] = corrected_rows(
@@ -711,6 +751,7 @@ def beam_corrected(code, by_code, boundary, overlay, penalty,
                                 bonus = max(bonus,
                                             min(sp // 4,
                                                 COLLOCATION_CAP) // 2)
+                        bonus = gram_bonus(last, word, bonus)
                         bonus = min(bonus, max(0, SENTENCE_BONUS_CAP - bonus_used))
                     dp[j].append((sc + wsc + bonus, text + word, word,
                                   bonus_used + bonus, now))
@@ -1012,9 +1053,10 @@ def main():
     p.add_argument("--boundary", type=int, default=9750)
     p.add_argument("--bigram")
     p.add_argument("--bigram-cap", type=int, default=1000)
-    p.add_argument("--keep", default="4,5,4,4",
+    p.add_argument("--keep", default="4,8,4,4",
                    help="keep counts for length 1,2,3,4")
     p.add_argument("--addon-json", action="append", default=[])
+    p.add_argument("--gram-bin", help="distilled wanxiang gram table (Engine beam mirror)")
     p.add_argument("--inject", action="store_true",
                    help="report one-typo recovery; see inject_error")
     args = p.parse_args()
@@ -1041,6 +1083,8 @@ def main():
     # source priority into pair bonuses.
     global WORD_SCORE
     WORD_SCORE = build_word_score(by_code, overlay)
+    if args.gram_bin:
+        load_gram(args.gram_bin)
     bigram = load_bigram(args.bigram) if args.bigram else {}
     parts = [int(x) for x in args.keep.split(",")]
     keep = {i + 1: parts[i] for i in range(4)}

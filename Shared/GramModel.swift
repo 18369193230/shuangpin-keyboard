@@ -260,6 +260,16 @@ final class GramModel {
     private var slotCount: UInt64 = 0
     private var loadedVersion: Int?
     private var loadFailedVersion: Int?
+    /// Immutable snapshot for the synchronous fragment
+    /// lookup the beam pair bonus uses (beam runs off this
+    /// queue and cannot wait per pair). Published by
+    /// ensureLoaded on `queue`, read under the lock,
+    /// probed outside it: read-only mapping, concurrent
+    /// probes safe. Nil until first load; lookup then
+    /// kicks the load and reports unavailable.
+    private let snapshotLock = NSLock()
+    private var snapshot: (Data, UInt64)?
+    private var loadKicked = false
 
     private init() {}
 
@@ -276,6 +286,10 @@ final class GramModel {
                 self.slotCount = 0
                 self.loadedVersion = nil
                 self.loadFailedVersion = nil
+                self.snapshotLock.lock()
+                self.snapshot = nil
+                self.loadKicked = false
+                self.snapshotLock.unlock()
             }
         }
     }
@@ -301,6 +315,44 @@ final class GramModel {
                     scores.count, ms, PerfLog.footprintMB(),
                     scores.max() ?? 0)
             DispatchQueue.main.async { completion(scores) }
+        }
+    }
+
+    /// Synchronous single-fragment evidence in [0, 2]
+    /// for the beam pair bonus: is this exact 3/4-char
+    /// joined pair attested as a collocation fragment?
+    /// (乌鸡卷 1.17, 无机卷 unattested 0.) Nil when the
+    /// table is not installed / not loaded yet, so the
+    /// caller can tell "unattested" (penalty applies)
+    /// from "no gram data" (behaviour unchanged). One
+    /// hash probe into the mmap snapshot, no queue hop;
+    /// pairMemo in the beam bounds this to once per
+    /// unique word pair per keystroke.
+    func fragmentScore(_ fragment: String) -> Double? {
+        let length = fragment.count
+        guard length == 3 || length == 4 else { return nil }
+        snapshotLock.lock()
+        let snap = snapshot
+        let kick = snap == nil && !loadKicked
+        if kick { loadKicked = true }
+        snapshotLock.unlock()
+        guard let (mapped, slots) = snap else {
+            if kick {
+                queue.async { [weak self] in
+                    _ = self?.ensureLoaded()
+                }
+            }
+            return nil
+        }
+        return mapped.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return nil }
+            guard let value = Self.lookup(
+                fragment: Array(fragment)[...],
+                bytes: base.assumingMemoryBound(
+                    to: UInt8.self),
+                slotCount: slots)
+            else { return 0 }
+            return min(max(value - Self.baseline(length), 0), 2)
         }
     }
 
@@ -351,6 +403,9 @@ final class GramModel {
             data = mapped
             slotCount = slots
             loadedVersion = version
+            snapshotLock.lock()
+            snapshot = (mapped, slots)
+            snapshotLock.unlock()
             return true
         } catch {
             // One attempt per installed version: a corrupt

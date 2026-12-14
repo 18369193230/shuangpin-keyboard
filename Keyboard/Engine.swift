@@ -367,6 +367,30 @@ final class Engine {
     /// their way past the boundary cost.
     private static let collocationCap = 1000
     private static let sentenceBonusCap = 2000
+    /// Gram collocation in beam decoding (octagram shape:
+    /// the pairing evidence enters the total score while
+    /// decoding, not as a rerank rescue). When no
+    /// dictionary collocation fired for a joined 3/4-char
+    /// pair, an attested wanxiang gram fragment pays
+    /// min(fragment * 600, collocationCap); an unattested
+    /// pair pays a 200 non-collocation penalty. Common
+    /// combinations that are not dictionary entries
+    /// (乌鸡卷/鸡卷: no row in base or any addon) used to
+    /// score 0 here, so raw frequency decided and
+    /// 无机卷 beat 乌鸡卷; gram evidence only reached
+    /// the rerank, which cannot rescue a candidate the
+    /// beam never generated. Offline sweep (merged
+    /// dictionary + gram table, 235 eval + 129 typo
+    /// inject): shipped top1 172 top5 217 inject-top5
+    /// 84; weight 600 + penalty 200 top1 180 top5 216
+    /// inject-top5 90, 乌鸡卷 first; weight 800 no
+    /// penalty top1 179; paying even when a dictionary
+    /// collocation fired cost top5. No gram file
+    /// installed: fragmentScore is nil and behaviour is
+    /// unchanged. One mmap probe per unique pair
+    /// (pairMemo), no heap growth.
+    private static let gramCollocationWeight = 600
+    private static let gramNonCollocationPenalty = 200
     /// Segment-correction penalty, same as whole-word fuzzy.
     /// Eval sweep (tools/eval_rank.py --inject, 129 inject
     /// samples syl3-6 plus 4 targeted exact>=5): 1500 recovers
@@ -3789,10 +3813,17 @@ final class Engine {
                                 + codeBoost(code, $0.0)
                                 - Self.boundaryCost) }
                     .sorted { $0.1 > $1.1 }
-                // Keep per length 4/5/4/4 (was 6 flat): eval
-                // top1 unchanged, top5 215->216, expansions
-                // down ~37%.
-                let keepCount = length == 2 ? 5 : 4
+                // Keep per length 4/8/4/4. Length 2 widened
+                // 5 -> 8: a rank 6-8 two-character word
+                // (wuji 乌鸡 rank 8) never entered the beam
+                // at keep 5, so no downstream evidence could
+                // ever surface it; same-class audit found
+                // 9/130 common combinations cut the same
+                // way. Offline: expansions +4%, eval
+                // top1/top5 unchanged by widening alone;
+                // widening 1/3/4 too cost top5 and ~60%
+                // expansions, rejected.
+                let keepCount = length == 2 ? 8 : 4
                 var kept = Array(ranked.prefix(keepCount))
                 if let learned = rankedPhrases(for: code).first,
                    !kept.contains(where: { $0.0 == learned.text }),
@@ -3891,6 +3922,19 @@ final class Engine {
                                         bonus = max(bonus,
                                             min(suffixFreq / 4,
                                                 Self.collocationCap) / 2)
+                                    }
+                                }
+                                if bonus == 0 {
+                                    let joined = current.last + row.0
+                                    if joined.count == 3
+                                        || joined.count == 4,
+                                       let gram = GramModel.shared
+                                           .fragmentScore(joined) {
+                                        bonus = gram > 0
+                                            ? min(Int(gram * Double(
+                                                Self.gramCollocationWeight)),
+                                                Self.collocationCap)
+                                            : -Self.gramNonCollocationPenalty
                                     }
                                 }
                                 trackPrevs.insert(current.last.hashValue)
