@@ -152,6 +152,11 @@ final class KeyboardViewController: UIInputViewController {
     private enum Panel { case letters, numbers, symbols, emoji, clipboard, settings }
     private enum DeletedUnit {
         case bufferLetter(Character)
+        /// Whole composition cleared by swipe-up on delete,
+        /// with the partial-pick accumulation it belonged to,
+        /// so swipe back down restores both.
+        case bufferText(String, pickCode: String,
+                        pickText: String, pickCount: Int)
         case calcChar(Character)
         case text(String)
     }
@@ -2054,8 +2059,36 @@ private var rerankWork: DispatchWorkItem?
             self?.deleteRestoreStack = []
         }
         key.onDeleteParagraph = { [weak self] in
-            guard let self,
-                  let before = self.textDocumentProxy
+            guard let self else { return nil }
+            // Swipe up clears the composition first: while
+            // candidates are showing, the uncommitted buffer
+            // is what the user means to throw away, not the
+            // committed text behind it. Only an empty buffer
+            // lets the swipe reach the paragraph. The touch
+            // already deleted one buffer letter on touch-down
+            // (maybe the last one), so buffer letters deleted
+            // during this same hold count as composition too
+            // and are merged back for swipe-down restore.
+            var cleared = self.buffer
+            var heldLetters: [Character] = []
+            while let last = self.deleteRestoreStack.last,
+                  case .bufferLetter(let letter) = last {
+                heldLetters.append(letter)
+                self.deleteRestoreStack.removeLast()
+            }
+            if !cleared.isEmpty || !heldLetters.isEmpty {
+                cleared += String(heldLetters)
+                self.deleteRestoreStack.append(.bufferText(
+                    cleared,
+                    pickCode: self.composingPickCode,
+                    pickText: self.composingPickText,
+                    pickCount: self.composingPickCount))
+                self.buffer = ""
+                self.resetComposingPicks()
+                self.refreshCandidates()
+                return cleared
+            }
+            guard let before = self.textDocumentProxy
                     .documentContextBeforeInput, !before.isEmpty else { return nil }
             let paragraph: String
             if let newline = before.lastIndex(of: "\n") {
@@ -4446,6 +4479,13 @@ private var rerankWork: DispatchWorkItem?
         switch unit {
         case .bufferLetter(let letter):
             buffer.append(letter)
+            refreshCandidates()
+        case .bufferText(let text, let pickCode,
+                         let pickText, let pickCount):
+            buffer.append(text)
+            composingPickCode = pickCode
+            composingPickText = pickText
+            composingPickCount = pickCount
             refreshCandidates()
         case .calcChar(let character):
             textDocumentProxy.insertText(String(character))
