@@ -2299,13 +2299,18 @@ final class Engine {
     /// keystroke as the buffer grows. Cleared wherever
     /// candidateCache is cleared wholesale (learn, dictionary
     /// swap, memory warning) since rows carry personal boost.
-    private var segmentRowsCache = HalfEvictingCache<[(String, Int)]>(limit: 1500, byteLimit: 2_000_000, costOf: { rows in rows.reduce(48) { $0 + 48 + $1.0.utf8.count } })
+    // Cache byte quotas are unified in MEMORY-MANAGEMENT.md:
+    // seg 1.0 + corr 0.75 + shortPrefix 0.5 + cand 1.0 +
+    // fuzzy 0.25 + fuzzyV 0.5 + pair 0.25 + assoc 0.25
+    // = 4.5MB total estimated cost. Raising one means
+    // lowering another; do not grow the sum ad hoc.
+    private var segmentRowsCache = HalfEvictingCache<[(String, Int)]>(limit: 1500, byteLimit: 1_000_000, costOf: { rows in rows.reduce(48) { $0 + 48 + $1.0.utf8.count } })
     /// Last beam dp for incremental reuse when the buffer grows
     /// by a syllable: positions before the new syllable were
     /// already expanded and pruned last keystroke.
     private var lastBeam: (buffer: String, correction: Bool,
                            dp: [[(Int, String, String, Int, Bool)]])?
-    private var correctedRowsCache = HalfEvictingCache<[(String, Int)]>(limit: 1000, byteLimit: 1_500_000, costOf: { rows in rows.reduce(48) { $0 + 48 + $1.0.utf8.count } })
+    private var correctedRowsCache = HalfEvictingCache<[(String, Int)]>(limit: 1000, byteLimit: 750_000, costOf: { rows in rows.reduce(48) { $0 + 48 + $1.0.utf8.count } })
 
     private func query(sql: String, bind: String, limit: Int) -> [(String, Int)] {
         let perfT0 = CFAbsoluteTimeGetCurrent()
@@ -2371,7 +2376,7 @@ final class Engine {
     /// (~0.26ms locally vs 0.02ms exact). Key space is a few
     /// hundred codes; byte-capped like every other cache
     /// (it used to be an unbounded dictionary).
-    private var shortPrefixCache = HalfEvictingCache<[(String, Int)]>(limit: 800, byteLimit: 1_000_000, costOf: { rows in rows.reduce(48) { $0 + 48 + $1.0.utf8.count } })
+    private var shortPrefixCache = HalfEvictingCache<[(String, Int)]>(limit: 800, byteLimit: 500_000, costOf: { rows in rows.reduce(48) { $0 + 48 + $1.0.utf8.count } })
 
     private func prefix(_ code: String, limit: Int,
                         singleCharacterOnly: Bool = false) -> [(String, Int)] {
@@ -2473,8 +2478,8 @@ final class Engine {
 
     // MARK: - Candidates
 
-    private var candidateCache = HalfEvictingCache<CachedCandidates>(limit: 250, byteLimit: 1_000_000, costOf: { c in c.result.reduce(256) { $0 + 64 + $1.text.utf8.count } })
-    private var fuzzyCache = HalfEvictingCache<[(String, Int)]>(limit: 250, byteLimit: 500_000, costOf: { rows in rows.reduce(48) { $0 + 48 + $1.0.utf8.count } })
+    private var candidateCache = HalfEvictingCache<CachedCandidates>(limit: 250, byteLimit: 1_000_000, costOf: { c in c.result.reduce(256) { $0 + 96 + $1.text.utf8.count } })
+    private var fuzzyCache = HalfEvictingCache<[(String, Int)]>(limit: 250, byteLimit: 250_000, costOf: { rows in rows.reduce(48) { $0 + 48 + $1.0.utf8.count } })
 
     // What the computation in flight has read from the learning state
     // (see CachedCandidates). Nested candidates(for:) calls (odd
@@ -3280,7 +3285,7 @@ final class Engine {
     /// half-evicting bound caps the cost either way. Limit
     /// raised 1500 -> 3000 for the empty entries.
     private var fuzzyVariantCache =
-        HalfEvictingCache<[(String, Int)]>(limit: 3000, byteLimit: 1_000_000, costOf: { rows in rows.reduce(48) { $0 + 48 + $1.0.utf8.count } })
+        HalfEvictingCache<[(String, Int)]>(limit: 3000, byteLimit: 500_000, costOf: { rows in rows.reduce(48) { $0 + 48 + $1.0.utf8.count } })
 
     private func fuzzyVariantRows(_ code: String) -> [(String, Int)] {
         if let hit = fuzzyVariantCache[code] { return hit }
@@ -3549,7 +3554,7 @@ final class Engine {
         pairFreqCache[word] = score
         return score
     }
-    private var pairFreqCache = HalfEvictingCache<Int>(limit: 4000, byteLimit: 500_000, costOf: { _ in 16 })
+    private var pairFreqCache = HalfEvictingCache<Int>(limit: 4000, byteLimit: 250_000, costOf: { _ in 16 })
 
 
     private func bestSentences(
@@ -3900,7 +3905,7 @@ final class Engine {
     /// dictionary and bigrams[word], so it is dropped when the
     /// dictionary changes, when learnBigram touches that word's row,
     /// or on a memory warning.
-    private var assocCache = HalfEvictingCache<[String]>(limit: 300, byteLimit: 500_000, costOf: { words in words.reduce(48) { $0 + 48 + $1.utf8.count } })
+    private var assocCache = HalfEvictingCache<[String]>(limit: 300, byteLimit: 250_000, costOf: { words in words.reduce(48) { $0 + 48 + $1.utf8.count } })
 
     private func computeAssociations(after word: String) -> [String] {
         var result: [String] = []

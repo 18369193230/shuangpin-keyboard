@@ -846,6 +846,30 @@ private var rerankWork: DispatchWorkItem?
         } else {
             Engine.shared.trimCaches()
             VimeMLReranker.shared.trimPrefill()
+            // Expand pools are reuse, not a warehouse: a
+            // full-set grid (yi: 155 cells) grows the pool
+            // to its peak and it then sits resident through
+            // every later session. Cap what hide retains
+            // (MEMORY-MANAGEMENT.md quota); the next
+            // expansion re-pools the rest on demand.
+            if !candidateExpanded {
+                if expandButtonPool.count > 96 {
+                    expandButtonPool.removeLast(
+                        expandButtonPool.count - 96)
+                }
+                if expandRowPool.count > 32 {
+                    expandRowPool.removeLast(
+                        expandRowPool.count - 32)
+                }
+                if expandSeparatorPool.count > 32 {
+                    expandSeparatorPool.removeLast(
+                        expandSeparatorPool.count - 32)
+                }
+                if expandSidebarPool.count > 16 {
+                    expandSidebarPool.removeLast(
+                        expandSidebarPool.count - 16)
+                }
+            }
         }
         if !full || panel != .clipboard {
             ClipboardStore.shared.unload()
