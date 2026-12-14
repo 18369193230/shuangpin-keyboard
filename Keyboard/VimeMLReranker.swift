@@ -484,18 +484,21 @@ final class VimeMLReranker {
                 countByDevice[device, default: 0] += 1
                 totalCost += cost
                 totalOps += 1
-                if device != "neuralEngine" {
+                if !device.contains("neural") {
                     nonANE[op.operatorName, default: 0] += cost
                 }
             }
         }
-        func pct(_ device: String) -> String {
-            let share = totalCost > 0
-                ? (costByDevice[device] ?? 0) / totalCost * 100
-                : 0
-            return String(format: "%.1f%%/%dops", share,
-                          countByDevice[device] ?? 0)
-        }
+        let devices = costByDevice.keys.sorted()
+            .map { device in
+                let share = totalCost > 0
+                    ? (costByDevice[device] ?? 0)
+                        / totalCost * 100 : 0
+                return String(
+                    format: "%@=%.1f%%/%dops", device, share,
+                    countByDevice[device] ?? 0)
+            }
+            .joined(separator: " ")
         let top = nonANE.sorted { $0.value > $1.value }
             .prefix(5)
             .map { entry in
@@ -505,10 +508,8 @@ final class VimeMLReranker {
             }
             .joined(separator: ",")
         return String(
-            format: "%@ ops=%d ane=%@ cpu=%@ gpu=%@ "
-                + "topNonANE=[%@]",
-            name, totalOps, pct("neuralEngine"), pct("cpu"),
-            pct("gpu"), top)
+            format: "%@ ops=%d devices[%@] topOps=[%@]",
+            name, totalOps, devices, top)
     }
 
 }
