@@ -240,6 +240,9 @@ private var rerankWork: DispatchWorkItem?
     private var llmSentenceCache: [String: String] = [:]
     private var deleteRestoreStack: [DeletedUnit] = []
     private var clipboardTimer: Timer?
+    /// UIPasteboard.changedNotification observer, live only
+    /// while the keyboard is on screen.
+    private var pasteboardObserver: NSObjectProtocol?
     private var pendingPaste: String?
     private var lastPasteboardCount: Int {
         get { UserDefaults.standard.integer(forKey: "last_pasteboard_count") }
@@ -551,13 +554,21 @@ private var rerankWork: DispatchWorkItem?
         ClipboardStore.shared.captureIfChanged(hasFullAccess: hasFullAccess)
         checkPendingPaste()
         clipboardTimer?.invalidate()
-        clipboardTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            ClipboardStore.shared.captureIfChanged(hasFullAccess: self.hasFullAccess)
-            self.checkPendingPaste()
-            if self.panel == .clipboard {
-                self.clipboardPanel?.hasFullAccess = self.hasFullAccess
-                self.clipboardPanel?.reload()
+        // 0.5s instead of 3.0s: a copy made while the keyboard
+        // is open otherwise waited up to 3s (tolerance added
+        // ~10%). Each tick only compares changeCount unless
+        // the pasteboard actually changed.
+        clipboardTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            self?.pollClipboard()
+        }
+        // Near-instant path when the system delivers the
+        // notification inside the extension; the timer above
+        // stays as the fallback.
+        if pasteboardObserver == nil {
+            pasteboardObserver = NotificationCenter.default.addObserver(
+                forName: UIPasteboard.changedNotification,
+                object: nil, queue: .main) { [weak self] _ in
+                self?.pollClipboard()
             }
         }
         updateReturnKeyTitle()
@@ -665,6 +676,21 @@ private var rerankWork: DispatchWorkItem?
         super.viewWillDisappear(animated)
         clipboardTimer?.invalidate()
         clipboardTimer = nil
+        if let pasteboardObserver {
+            NotificationCenter.default.removeObserver(
+                pasteboardObserver)
+            self.pasteboardObserver = nil
+        }
+    }
+
+    /// Same work the clipboard timer tick did before.
+    private func pollClipboard() {
+        ClipboardStore.shared.captureIfChanged(hasFullAccess: hasFullAccess)
+        checkPendingPaste()
+        if panel == .clipboard {
+            clipboardPanel?.hasFullAccess = hasFullAccess
+            clipboardPanel?.reload()
+        }
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
@@ -3965,11 +3991,16 @@ private var rerankWork: DispatchWorkItem?
         VimeMLReranker.shared.score(
             context: context,
             candidates: head.map(\.text)
-        ) { [weak self] scores in
+        ) { [weak self] scores, meta in
             guard let self, generation == self.rerankGeneration,
                   self.buffer == snapshot,
-                  self.candidatesBuffer == snapshot,
-                  let scores else { return }
+                  self.candidatesBuffer == snapshot
+            else { return }
+            guard let scores else {
+                PerfLog.recordRerankDetail(
+                    "\(snapshot) scores=nil \(meta)")
+                return
+            }
             // Reorder only within the same consumed length.
             // The model score is a sum of per-token log probs,
             // so a single character (fewer terms, all closer
@@ -4039,6 +4070,11 @@ private var rerankWork: DispatchWorkItem?
                 order.remove(at: at)
                 order.insert(word, at: 2)
             }
+            PerfLog.recordRerankDetail(Self.rerankDetailText(
+                buffer: snapshot, context: context, meta: meta,
+                head: head, scores: scores, boosts: boosts,
+                pinned: pinned, order: order,
+                changed: order != self.candidates.map(\.text)))
             guard order != self.candidates.map(\.text) else {
                 PerfLog.recordSegRerank(
                     buffer: snapshot, top: order,
@@ -4056,6 +4092,53 @@ private var rerankWork: DispatchWorkItem?
                 self.refreshTopBar()
             }
         }
+    }
+
+    /// Diagnostics text for PerfLog (no behaviour): one header
+    /// line plus one line per head candidate with its rank before
+    /// and after, engine score, model logp and source.
+    private static func rerankDetailText(
+        buffer: String, context: String, meta: String,
+        head: [Candidate], scores: [Double?],
+        boosts: [String: Int], pinned: [String],
+        order: [String], changed: Bool
+    ) -> String {
+        let tail = String(context.suffix(24))
+            .replacingOccurrences(of: "\n", with: "\\n")
+        var header = "\(buffer) changed=\(changed)"
+        header += " ctx[\(context.count)]=\"\(tail)\" \(meta)"
+        if !pinned.isEmpty {
+            header += " pin=" + pinned.joined(separator: ",")
+        }
+        var lines: [String] = [header]
+        for (index, candidate) in head.enumerated() {
+            let source: String
+            if candidate.score >= 100_000 {
+                source = "phrase"
+            } else {
+                switch candidate.source {
+                case .exact: source = "exact"
+                case .beamClean: source = "beam"
+                case .fuzzy: source = "fuzzy"
+                case .corrected: source = "corr"
+                }
+            }
+            let after = (order.firstIndex(of: candidate.text) ?? -1) + 1
+            var line = "  b\(index + 1)>a\(after) \(candidate.text)"
+            line += " c\(candidate.consumed) \(source)"
+            line += " e=\(candidate.score)"
+            if index < scores.count, let logp = scores[index] {
+                line += String(format: " m=%.2f bl=%.0f", logp,
+                               logp * 200 + Double(candidate.score))
+            } else {
+                line += " m=-"
+            }
+            if let boost = boosts[candidate.text], boost > 0 {
+                line += " L=\(boost)"
+            }
+            lines.append(line)
+        }
+        return lines.joined(separator: "\n")
     }
 
     /// Apply a stored rerank order if it still matches the

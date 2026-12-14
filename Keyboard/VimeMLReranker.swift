@@ -200,7 +200,7 @@ final class VimeMLReranker {
     /// nil overall when the model is unavailable. Never blocks
     /// the caller: download/compile/inference all run on `queue`.
     func score(context: String, candidates: [String],
-               completion: @escaping ([Double?]?) -> Void) {
+               completion: @escaping ([Double?]?, String) -> Void) {
         queue.async { [weak self] in
             guard let self else { return }
             // Inference builds many autoreleased ObjC
@@ -213,11 +213,13 @@ final class VimeMLReranker {
             // ~1.3MB at the large tier) otherwise leave
             // footprint ratcheting up with typing.
             var scores: [Double?]?
+            var metaText = ""
             let footprintBefore = PerfLog.footprintMB()
             let rerankTotalBefore = PerfLog.rerankTotal
             autoreleasepool {
                 scores = self.scoreLocked(context: context,
                                           candidates: candidates)
+                metaText = self.lastScoreMeta
             }
             PerfLog.recordRerankFootprint(
                 beforeMB: footprintBefore,
@@ -227,7 +229,7 @@ final class VimeMLReranker {
                PerfLog.rerankTotal % 16 == 0 {
                 malloc_zone_pressure_relief(nil, 0)
             }
-            DispatchQueue.main.async { completion(scores) }
+            DispatchQueue.main.async { completion(scores, metaText) }
         }
     }
 
@@ -299,8 +301,28 @@ final class VimeMLReranker {
 
     // MARK: - Scoring (queue only)
 
+    /// Diagnostics only (PerfLog rerank detail): tier, token and
+    /// dropped-row counts of the last scoreLocked call. Written and
+    /// read on 'queue' only; never feeds back into scoring.
+    private var lastScoreMeta = ""
+
     private func scoreLocked(context: String,
                              candidates: [String]) -> [Double?]? {
+        var metaTier = "-"
+        var metaCtxTok = 0
+        var metaPrefix = 0
+        var metaSufMax = 0
+        var metaDrop = 0
+        var metaTierDrop = 0
+        var metaCut = false
+        defer {
+            let cutText = metaCut ? "(cut32)" : ""
+            var text = "tier=\(metaTier) ctxTok=\(metaCtxTok)"
+            text += " prefix=\(metaPrefix)\(cutText)"
+            text += " sufMax=\(metaSufMax)"
+            text += " drop=\(metaDrop)+\(metaTierDrop)/\(candidates.count)"
+            lastScoreMeta = text
+        }
         guard ensureLoaded(), let tokenizer,
               aneMode || (model != nil && prefixModel != nil)
         else {
@@ -318,6 +340,7 @@ final class VimeMLReranker {
         // context+candidate, take the token prefix common to all
         // candidates as shared, score only the suffix tokens.
         let contextTokens = tokenizer.encode(context)
+        metaCtxTok = contextTokens.count
         var suffixes: [[Int32]] = []
         var sharedCount = Int.max
         for candidate in candidates {
@@ -360,6 +383,7 @@ final class VimeMLReranker {
             rows.append((index, suffix))
         }
         guard !rows.isEmpty else { return nil }
+        metaDrop = candidates.count - rows.count
 
         var maxSuffix0 = rows.map(\.suffix.count).max() ?? 0
         if aneMode {
@@ -386,8 +410,11 @@ final class VimeMLReranker {
                         prefix = [Self.bosID]
                             + Array(prefix.suffix(32))
                         prefixCount = prefix.count
+                        metaCut = true
                     }
+                    let rowsBeforeTierFilter = rows.count
                     rows = rows.filter { $0.suffix.count <= 8 }
+                    metaTierDrop = rowsBeforeTierFilter - rows.count
                     guard !rows.isEmpty else { return nil }
                     maxSuffix0 = rows.map(\.suffix.count)
                         .max() ?? 0
@@ -437,6 +464,10 @@ final class VimeMLReranker {
                 }
             }
         }
+        metaTier = aneMode ? (aneTierSmall == true ? "small" : "large")
+            : "cpu"
+        metaPrefix = prefixCount
+        metaSufMax = maxSuffix0
         do {
             // Prefill the shared prefix without its last token;
             // the scoring call feeds [last prefix token] +

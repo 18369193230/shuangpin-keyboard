@@ -237,3 +237,9 @@
 {"code": "heuv", "expect": "喝水", "source": "sentence-list", "kind": "rank"}
 {"code": "xqxiyixw", "expect": "休息一下", "source": "sentence-list", "kind": "rank"}
 {"code": "jwyb", "expect": "加油", "source": "sentence-list", "kind": "rank"}
+{"code": "wovgihkj", "expect": "我正常看", "source": "user", "kind": "rank"}
+{"code": "vemelpxp", "expect": "这么轮询", "source": "user", "kind": "rank", "note": "dict data: 轮训 4087 > 轮询 3536 (1.1.11 log)"}
+{"code": "fuvivihb", "expect": "复制之后", "source": "user", "kind": "rank"}
+{"code": "dagezikjkj", "expect": "打个字看看", "source": "user", "kind": "rank", "note": "打个字 not in dictionary: needs learning (1.1.11 log)"}
+{"code": "dagezikh", "expect": "打个字抗", "source": "user", "kind": "marker", "note": "typing-in-progress state; 打个字 vs 打个子 decided by rerank, see rerank detail log"}
+{"code": "dagezikhkh", "expect": "打个字抗抗", "source": "user", "kind": "marker", "note": "rerank flipped 字->子 on device (1.1.11); marker, not scored offline"}

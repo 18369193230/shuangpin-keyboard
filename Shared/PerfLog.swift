@@ -394,6 +394,24 @@ enum PerfLog {
             segSamples.removeFirst(segSamples.count - 60)
         }
     }
+    /// Rerank diagnostics (diagnosis only, no behaviour): the
+    /// last 20 reranks with top-10 before/after, engine score,
+    /// model logp, source, context, tier and dropped rows.
+    /// Bounded ring (a few KB), same lock as the rest.
+    private static var rerankDetails: [String] = []
+    private static var rerankDetailSeq = 0
+    static func recordRerankDetail(_ entry: String) {
+        lock.lock(); defer { lock.unlock() }
+        rerankDetailSeq += 1
+        rerankDetails.append("#\(rerankDetailSeq) " + entry)
+        if rerankDetails.count > 20 {
+            rerankDetails.removeFirst(rerankDetails.count - 20)
+        }
+    }
+    private static func rerankDetailSnapshot() -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        return rerankDetails
+    }
     static func recordCompute(_ t0: CFAbsoluteTime, bufferCount: Int) {
         lock.lock(); defer { lock.unlock() }
         let bucket = bufferCount <= 8 ? 0
@@ -545,11 +563,16 @@ enum PerfLog {
                 line("compute<=16", compute[1]),
                 line("compute<=24", compute[2]),
                 line("compute>24", compute[3])]
-        return lines
+        var text = lines
             .joined(separator: "\n")
             + "\n" + stages.keys.sorted().map { line($0, stages[$0] ?? []) }
                 .joined(separator: "\n")
             + String(format: "\nquery: n=%d total=%.1f ms", queryCount, queryMs)
             + "\n--- seg ---\n" + segSamples.joined(separator: "\n")
+        text += "\n--- rerank detail (last 20; bN>aN = rank before>after, "
+        text += "e = engine score, m = model logp sum, bl = m*200+e, "
+        text += "L = learned boost) ---\n"
+        text += rerankDetailSnapshot().joined(separator: "\n")
+        return text
     }
 }
