@@ -284,7 +284,8 @@ final class VimeMLReranker {
         // (per-candidate KV copies, ~113MB at step 2),
         // fixed in phrasesLocked by sharing one KV box
         // per row; skipping when tight only hid that.
-        switch ensureANETier(small: small) {
+        switch ensureANETier(small: small,
+                             forceLoad: true) {
         case .ready: break
         default: return false
         }
@@ -1277,7 +1278,9 @@ final class VimeMLReranker {
     /// never holds four specialized models. Sticky: once
     /// large is resident, small requests reuse large
     /// (shapes still fit, ANE share is higher there).
-    private func ensureANETier(small: Bool) -> ANETierResult {
+    private func ensureANETier(
+        small: Bool, forceLoad: Bool = false
+    ) -> ANETierResult {
         if let resident = aneTierSmall,
            resident == small || !resident {
             return aneModels.isEmpty ? .loadFailed : .ready
@@ -1293,7 +1296,9 @@ final class VimeMLReranker {
         // to start a load when headroom is this thin.
         // 28MB is a behaviour threshold, not a claim
         // about the extension's memory limit.
-        guard availMB > 28 else {
+        // forceLoad (phrase path): association must run,
+        // no memory-tight skip. Rerank keeps the gate.
+        guard forceLoad || availMB > 28 else {
             PerfLog.aneLine = String(
                 format: "ane: skipped, avail %.0fMB", availMB)
             return .memoryTight
