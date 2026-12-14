@@ -4478,7 +4478,7 @@ private var rerankWork: DispatchWorkItem?
         // force the large tier; a tail candidate longer
         // than every top-10 candidate could still raise
         // the longest suffix, and then the existing
-        // avail<=56MB stay-small gate applies unchanged.
+        // avail<=64MB stay-small gate applies unchanged.
         // (The legacy CPU package batches by row count, so
         // it does pay for the extra rows; ANE is the
         // normal path.) Promotion from ranks 11-16 into
@@ -4743,6 +4743,55 @@ private var rerankWork: DispatchWorkItem?
                         order.insert(head[best].text,
                                      at: min(1, order.count))
                     }
+                }
+            }
+            // Beam-over-exact promotion. Exact whole words
+            // lead the engine list unconditionally, and the
+            // rerank blend cannot overturn them: exact
+            // scores are raw frequencies (~6100) while beam
+            // scores carry boundary costs (~-6500), a
+            // 12000-point scale gap no model verdict can
+            // cross at weight 200 (bfdidamoxy: exact
+            // 阵地打模型 e6100 m-32.3 stayed first over
+            // beam 本地大模型 e-6485 m-21.1, gram 0.40 vs
+            // 0.88). Normalising by segments was measured
+            // and rejected offline (top1 171->86: it refunds
+            // the anti-fragmentation boundary cost). Instead
+            // the same evidence gate as correction
+            // promotion: when the best clean beam sentence
+            // beats the leading exact word on BOTH gram
+            // (>=0.4, lead >=0.3) and model logp (lead
+            // >=3 nats), it takes first place. A real exact
+            // whole word (记不住) has gram and model on its
+            // side and is never displaced; a learned phrase
+            // pin (score >= 100000) and pinned words are
+            // exempt. Without gram or model data nothing
+            // changes.
+            if !gram.isEmpty, let topText = order.first,
+               let topSlot = head.firstIndex(where: {
+                   $0.text == topText
+               }), head[topSlot].source == .exact,
+               head[topSlot].score < 100_000,
+               !pinned.contains(topText),
+               topSlot < gram.count,
+               let topModel = effectiveScores[topSlot] {
+                let beamSlots = head.indices.filter {
+                    head[$0].source == .beamClean
+                        && head[$0].consumed == snapshot.count
+                        && $0 < gram.count
+                        && effectiveScores[$0] != nil
+                }
+                if let best = beamSlots.max(by: {
+                    gram[$0] < gram[$1]
+                }), gram[best] >= Self.correctionGramFloor,
+                   gram[best] - gram[topSlot]
+                       >= Self.correctionGramLead,
+                   let beamModel = effectiveScores[best],
+                   beamModel - topModel >= 3.0,
+                   let at = order.firstIndex(
+                       of: head[best].text), at > 0 {
+                    order.remove(at: at)
+                    order.insert(head[best].text, at: 0)
                 }
             }
             // Pin learned words into the top 3, keeping their

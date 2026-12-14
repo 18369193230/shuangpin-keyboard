@@ -1012,16 +1012,21 @@ final class VimeMLReranker {
             // prefix to the small width instead; rerank
             // keeps running on the same candidates. When
             // the suffix itself is wide and avail is tight,
-            // stay small the same way (56MB is a behaviour
-            // threshold, 2x the any-load gate in
-            // ensureANETier, not a claim about the
-            // extension's memory limit): rows whose suffix
+            // stay small the same way (64MB behaviour
+            // threshold, calibrated 2026-12-14 from device
+            // logs: large residency measured +26MB and
+            // frag +19, so upgrading needs the 26MB plus
+            // a peak/fragmentation margin of the same
+            // order again, ~2.5x the 28MB any-load gate;
+            // on the tighter 13 Pro Max this acts earlier,
+            // which is the conservative direction -- rerank
+            // still runs small, nothing is cut): rows whose suffix
             // cannot fit are dropped from scoring and keep
             // engine order via nil entries.
             var wantSmall = maxSuffix0 <= 8
             if aneTierSmall != false,
                wantSmall || Double(os_proc_available_memory())
-                   / 1_048_576 <= 56 {
+                   / 1_048_576 <= 64 {
                 if prefix.count - 1 > 32 {
                     prefix = [Self.bosID]
                         + Array(prefix.suffix(32))

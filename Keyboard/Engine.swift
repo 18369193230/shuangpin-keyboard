@@ -2317,8 +2317,27 @@ final class Engine {
     /// Last beam dp for incremental reuse when the buffer grows
     /// by a syllable: positions before the new syllable were
     /// already expanded and pruned last keystroke.
+    /// Beam dp state: score, arena node, last word, bonus
+    /// taken, corrected flag. The sentence text is NOT
+    /// carried per state (that concatenated the whole
+    /// sentence on every expansion -- the largest per-key
+    /// allocation churn left in the beam); each state
+    /// points at an arena node (parent + word) and the
+    /// text is reconstructed once for the final states.
+    private struct BeamState {
+        var score: Int
+        var node: Int
+        var last: String
+        var bonus: Int
+        var corrected: Bool
+    }
+    private struct BeamNode {
+        var parent: Int
+        var word: String
+    }
     private var lastBeam: (buffer: String, correction: Bool,
-                           dp: [[(Int, String, String, Int, Bool)]])?
+                           dp: [[BeamState]],
+                           arena: [BeamNode])?
     private var correctedRowsCache = HalfEvictingCache<[(String, Int)]>(limit: 1000, byteLimit: 750_000, costOf: { rows in rows.reduce(48) { $0 + 48 + $1.0.utf8.count } })
     /// Beam pair-bonus memo scratch, reused across calls
     /// with capacity retained (MEMORY-MANAGEMENT.md temp
@@ -3698,23 +3717,34 @@ final class Engine {
         // end were already expanded and pruned. Only positions
         // that can reach past the old end need expanding.
         var reuseSyllables = 0
-        var dp: [[(Int, String, String, Int, Bool)]]
+        var dp: [[BeamState]]
+        var arena: [BeamNode]
         if let last = lastBeam, last.correction == allowCorrection,
            buffer.hasPrefix(last.buffer),
            syllables > last.buffer.count / 2,
-           syllables - last.buffer.count / 2 <= 2 {
+           syllables - last.buffer.count / 2 <= 2,
+           last.arena.count < 12000 {
             reuseSyllables = last.buffer.count / 2
             dp = last.dp + Array(repeating: [],
                                  count: syllables - reuseSyllables)
+            arena = last.arena
             for states in last.dp {
-                for state in states where !state.2.isEmpty {
-                    trackPrevs.insert(state.2.hashValue)
+                for state in states where !state.last.isEmpty {
+                    trackPrevs.insert(state.last.hashValue)
                 }
             }
         } else {
             dp = Array(repeating: [], count: syllables + 1)
-            dp[0] = [(0, "", "", 0, false)]
+            arena = [BeamNode(parent: -1, word: "")]
+            dp[0] = [BeamState(score: 0, node: 0, last: "",
+                               bonus: 0, corrected: false)]
         }
+        // Arena nodes are append-only within a beam and
+        // across incremental reuse; a long buffer prunes
+        // to 36 states/position but expansions still
+        // append ~2500 nodes/sentence. Reserve once so
+        // the arena itself does not realloc-copy per key.
+        arena.reserveCapacity(arena.count + 2600)
         let chars = Array(buffer)
         // Pair-bonus memo for this call: dozens of beam paths share
         // the same last word, so the same pair was re-checked (and
@@ -3807,11 +3837,11 @@ final class Engine {
                     if j > syllables { break }
                     // Already appended in the reused run.
                     if i < reuseSyllables, j <= reuseSyllables { continue }
-                    let pool = (current.4 ? poolClean : poolMixed)[length]
+                    let pool = (current.corrected ? poolClean : poolMixed)[length]
                     for row in pool {
                         var bonus = 0
-                        if !current.2.isEmpty {
-                            if let memo = pairMemo[current.2]?[row.0] {
+                        if !current.last.isEmpty {
+                            if let memo = pairMemo[current.last]?[row.0] {
                                 bonus = memo
                             } else {
                                 // Collocation: a quarter of the
@@ -3825,35 +3855,70 @@ final class Engine {
                                 // querying it is a guaranteed SQL
                                 // miss per unique pair, and unique
                                 // pairs are the beam-expand cost.
-                                let pairFreq = current.2.count + row.0.count <= 4
-                                    ? dictionaryFrequency(current.2 + row.0)
+                                let pairFreq = current.last.count + row.0.count <= 4
+                                    ? dictionaryFrequency(current.last + row.0)
                                     : 0
                                 if pairFreq > 0 {
                                     bonus += min(pairFreq / 4,
                                                  Self.collocationCap)
                                 }
-                                trackPrevs.insert(current.2.hashValue)
-                                if let count = bigrams[current.2]?[row.0] {
+                                // Cross-boundary suffix
+                                // collocation: the pair that
+                                // matters often straddles the
+                                // segment boundary inside the
+                                // previous word (多万|条: 万条
+                                // is the collocation, 多万条
+                                // is not an entry, so the
+                                // whole-word pair scored 0
+                                // while 跳|的 collected the
+                                // full 的-boundary bonus and
+                                // 二百多万条的 ranked behind
+                                // 跳的/挑的). Half weight for
+                                // the last-character pair,
+                                // max with the whole-word
+                                // bonus (never stacked).
+                                // Offline sweep alpha=0.5:
+                                // top1 171 unchanged, top5
+                                // 216->217, 条的 rank 4->2;
+                                // alpha=1.0 cost top1 -2.
+                                if current.last.count >= 2,
+                                   row.0.count <= 3 {
+                                    let suffixFreq =
+                                        dictionaryFrequency(
+                                            String(current.last.suffix(1))
+                                                + row.0)
+                                    if suffixFreq > 0 {
+                                        bonus = max(bonus,
+                                            min(suffixFreq / 4,
+                                                Self.collocationCap) / 2)
+                                    }
+                                }
+                                trackPrevs.insert(current.last.hashValue)
+                                if let count = bigrams[current.last]?[row.0] {
                                     bonus += min(count, 4) * 200
                                 }
-                                pairMemo[current.2, default: [:]][row.0] = bonus
+                                pairMemo[current.last, default: [:]][row.0] = bonus
                             }
                             // Sentence-wide cap: overlapping pairs
                             // (地一 + 一个) must not double-count
                             // past the boundary cost.
                             bonus = min(bonus, max(
-                                0, Self.sentenceBonusCap - current.3))
+                                0, Self.sentenceBonusCap - current.bonus))
                         }
-                        dp[j].append((current.0 + row.1 + bonus,
-                                      current.1 + row.0, row.0,
-                                      current.3 + bonus,
-                                      current.4 || row.2))
+                        arena.append(BeamNode(
+                            parent: current.node, word: row.0))
+                        dp[j].append(BeamState(
+                            score: current.score + row.1 + bonus,
+                            node: arena.count - 1, last: row.0,
+                            bonus: current.bonus + bonus,
+                            corrected: current.corrected || row.2))
                         // Cap intermediate states: dp[j] otherwise
                         // accumulates every path from every earlier
                         // position before its prune turn.
                         if dp[j].count > 240 {
-                            dp[j] = Array(dp[j].sorted { $0.0 > $1.0 }
-                                .prefix(60))
+                            dp[j] = Array(dp[j].sorted {
+                                $0.score > $1.score
+                            }.prefix(60))
                         }
                     }
                 }
@@ -3865,12 +3930,14 @@ final class Engine {
                     // One sort, then partition in order:
                     // filter+sort twice allocated two extra
                     // state arrays per position per keystroke.
-                    var clean: [(Int, String, String, Int, Bool)] = []
-                    var corr: [(Int, String, String, Int, Bool)] = []
+                    var clean: [BeamState] = []
+                    var corr: [BeamState] = []
                     clean.reserveCapacity(32)
                     corr.reserveCapacity(4)
-                    for state in dp[i + 1].sorted { $0.0 > $1.0 } {
-                        if state.4 {
+                    for state in dp[i + 1].sorted {
+                        $0.score > $1.score
+                    } {
+                        if state.corrected {
                             if corr.count < 4 { corr.append(state) }
                         } else if clean.count < 32 {
                             clean.append(state)
@@ -3889,8 +3956,9 @@ final class Engine {
                     // is not what the wider clean pool feeds.
                     dp[i + 1] = clean + corr
                 } else {
-                    dp[i + 1] = Array(dp[i + 1]
-                        .sorted { $0.0 > $1.0 }.prefix(32))
+                    dp[i + 1] = Array(dp[i + 1].sorted {
+                        $0.score > $1.score
+                    }.prefix(32))
                 }
             }
         }
@@ -3902,22 +3970,38 @@ final class Engine {
         // is the mistyped code. Both terms apply after the
         // dp, so lastBeam reuse and segmentRowsCache stay
         // context-free and valid across contexts.
-        lastBeam = (buffer, allowCorrection, dp)
+        lastBeam = (buffer, allowCorrection, dp, arena)
         PerfLog.recordStage("beam-rows", CFAbsoluteTimeGetCurrent() - rowsMs / 1000)
         PerfLog.recordStage("beam-expand", CFAbsoluteTimeGetCurrent() - expandMs / 1000)
+        // Reconstruct text only for final states (<=36):
+        // walk parent pointers, words come out reversed.
+        func text(of state: BeamState) -> String {
+            var words: [String] = []
+            var node = state.node
+            while node > 0 {
+                words.append(arena[node].word)
+                node = arena[node].parent
+            }
+            return words.reversed().joined()
+        }
         var seenClean = Set<String>()
-        let clean = dp[syllables].filter { !$0.4 }
-            .map { ($0.0 + codeBoost(buffer, $0.1)
-                        + contextBoost(context, buffer, $0.1),
-                    $0.1) }
+        let clean = dp[syllables].filter { !$0.corrected }
+            .map { state -> (Int, String) in
+                let sentence = text(of: state)
+                return (state.score
+                    + codeBoost(buffer, sentence)
+                    + contextBoost(context, buffer, sentence),
+                    sentence)
+            }
             .sorted { $0.0 > $1.0 }.filter {
                 !$0.1.isEmpty && seenClean.insert($0.1).inserted
             }.prefix(16).map { ($0.1, $0.0) }
         var seenCorr = Set<String>()
-        let corrected = dp[syllables].filter { $0.4 }
-            .sorted { $0.0 > $1.0 }
-            .filter { !$0.1.isEmpty && seenCorr.insert($0.1).inserted }
-            .prefix(5).map { ($0.1, $0.0) }
+        let corrected = dp[syllables].filter { $0.corrected }
+            .sorted { $0.score > $1.score }
+            .map { (text(of: $0), $0.score) }
+            .filter { !$0.0.isEmpty && seenCorr.insert($0.0).inserted }
+            .prefix(5).map { $0 }
         return (clean: clean, corrected: corrected)
     }
 
@@ -3975,7 +4059,8 @@ final class Engine {
     }
 
     private func learnBigramUnlocked(previous: String, next: String) {
-        guard !previous.isEmpty, !next.isEmpty, previous != next else { return }
+        guard !previous.isEmpty, !next.isEmpty, previous != next,
+              previous.count <= 8, next.count <= 8 else { return }
         var row = bigrams[previous] ?? [:]
         row[next, default: 0] += 1
         // Prune with hysteresis (48 -> 32, 2200 -> 1800): pruning
@@ -3990,6 +4075,41 @@ final class Engine {
         let prevHash = previous.hashValue
         candidateCache.removeAll { $0.prevs.contains(prevHash) }
         assocCache[previous] = nil
+        // Leaf cap as well as prev cap: 2200 prevs x 32
+        // nexts was a 70k-leaf worst case no audit had
+        // bounded. Keep strongest pairs (count, then
+        // prev/next for determinism), hysteresis
+        // 24000 -> 18000 leaves.
+        let bigramLeaves = bigrams.values.reduce(0) {
+            $0 + $1.count
+        }
+        if bigramLeaves > 24000 {
+            var pairs: [(String, String, Int)] = []
+            pairs.reserveCapacity(bigramLeaves)
+            for (previous, row) in bigrams {
+                for (next, count) in row {
+                    pairs.append((previous, next, count))
+                }
+            }
+            let keep = Set(pairs.sorted {
+                if $0.2 != $1.2 { return $0.2 > $1.2 }
+                if $0.0 != $1.0 { return $0.0 < $1.0 }
+                return $0.1 < $1.1
+            }.prefix(18000).map { $0.0 + "\u{1}" + $0.1 })
+            for previous in Array(bigrams.keys) {
+                bigrams[previous] = bigrams[previous]?.filter {
+                    keep.contains(previous + "\u{1}" + $0.key)
+                }
+                if bigrams[previous]?.isEmpty == true {
+                    bigrams.removeValue(forKey: previous)
+                }
+            }
+            candidateCache.removeAll()
+            segmentRowsCache.removeAll()
+            lastBeam = nil
+            correctedRowsCache.removeAll()
+            assocCache.removeAll()
+        }
         if bigrams.count > 2200 {
             bigrams = Dictionary(uniqueKeysWithValues:
                 bigrams.sorted { ($0.value.values.max() ?? 0) > ($1.value.values.max() ?? 0) }
@@ -4283,15 +4403,27 @@ final class Engine {
     }
 
     private var persistWork: DispatchWorkItem?
+    /// First unsaved learn time: the 3s debounce resets on
+    /// every pick, so continuous typing deferred persist
+    /// (and with it the persist-time learning-table
+    /// prune) without bound. Cap the defer at 10s.
+    private var persistFirstScheduledAt: Date?
 
     /// Learning fires several times per commit (word + sentence parts
     /// + bigram); writing every learning table each
     /// time blocked the main thread. Coalesce into one write.
     private func schedulePersist() {
+        if persistFirstScheduledAt == nil {
+            persistFirstScheduledAt = Date()
+        }
+        let waited = Date().timeIntervalSince(
+            persistFirstScheduledAt ?? Date())
+        let delay = max(0.5, min(3.0, 10.0 - waited))
         persistWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.persistNow() }
         persistWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + delay, execute: work)
     }
 
     /// Serial queue for learning-table persistence: encoding and
@@ -4320,6 +4452,7 @@ final class Engine {
     private func persistNowUnlocked() {
         persistWork?.cancel()
         persistWork = nil
+        persistFirstScheduledAt = nil
         // Prune before snapshot so the written tables stay bounded.
         // pruneLearningTables only runs past 4000 entries and is rare;
         // it clears the candidate cache so the next keystroke recomputes
@@ -4422,6 +4555,24 @@ final class Engine {
     /// Keep the 3000 most recently learned words.
     private func pruneLearningTables() {
         var pruned = false
+        // lastLearned is written on every code pick
+        // (learnCodeUnlocked) but the old prune only ran
+        // when legacy userCounts exceeded its cap -- and
+        // userCounts is migrated to empty, so lastLearned
+        // grew without bound. Cap it on its own, by
+        // recency, same 4000 -> 3000 hysteresis.
+        if lastLearned.count > 4000 {
+            let keep = Set(lastLearned
+                .sorted { $0.value > $1.value }
+                .prefix(3000).map { $0.key })
+            lastLearned = lastLearned.filter {
+                keep.contains($0.key)
+            }
+            userCounts = userCounts.filter {
+                keep.contains($0.key)
+            }
+            pruned = true
+        }
         if userCounts.count > 4000 {
             let keep = Set(lastLearned
                 .sorted { $0.value > $1.value }
@@ -4458,13 +4609,61 @@ final class Engine {
             }
             pruned = true
         }
+        // Orphan times: rows pruned from a counts table
+        // left their time entries behind in the sibling
+        // table, which then grew on its own; loaded
+        // residue can also exceed every cap. Sweep times
+        // to exactly the surviving keys on every persist
+        // (tables are capped, so this is bounded work).
+        do {
+            for code in Array(codeCountTimes.keys) {
+                let live = codeCounts[code] ?? [:]
+                codeCountTimes[code] =
+                    codeCountTimes[code]?.filter {
+                        live[$0.key] != nil
+                    }
+                if codeCountTimes[code]?.isEmpty == true {
+                    codeCountTimes.removeValue(forKey: code)
+                }
+            }
+            for context in Array(contextCountTimes.keys) {
+                for code in Array(
+                    (contextCountTimes[context] ?? [:]).keys) {
+                    let live = contextCounts[context]?[code]
+                        ?? [:]
+                    contextCountTimes[context]?[code] =
+                        contextCountTimes[context]?[code]?
+                            .filter { live[$0.key] != nil }
+                    if contextCountTimes[context]?[code]?
+                        .isEmpty == true {
+                        contextCountTimes[context]?
+                            .removeValue(forKey: code)
+                    }
+                }
+                if contextCountTimes[context]?.isEmpty
+                    == true {
+                    contextCountTimes.removeValue(
+                        forKey: context)
+                }
+            }
+            for code in Array(userPhraseTimes.keys) {
+                let live = userPhrases[code] ?? [:]
+                userPhraseTimes[code] =
+                    userPhraseTimes[code]?.filter {
+                        live[$0.key] != nil
+                    }
+                if userPhraseTimes[code]?.isEmpty == true {
+                    userPhraseTimes.removeValue(forKey: code)
+                }
+            }
+        }
         if pruned {
             // Pruned words lose their boost: cached results
             // are stale.
             candidateCache.removeAll()
-        segmentRowsCache.removeAll()
-                lastBeam = nil
-        correctedRowsCache.removeAll()
+            segmentRowsCache.removeAll()
+            lastBeam = nil
+            correctedRowsCache.removeAll()
         }
     }
 
@@ -4539,7 +4738,11 @@ final class Engine {
         codeCounts[code, default: [:]][word, default: 0] += 1
         codeCountTimes[code, default: [:]][word] =
             Date().timeIntervalSince1970
-        lastLearned[word] = Date().timeIntervalSince1970
+        // lastLearned is not written here: its only reader
+        // is the legacy userBoost, gated on userCounts,
+        // which migration empties. Writing it per pick
+        // grew a dead table (capped in prune, but pure
+        // persist/encode cost).
         let wordHash = word.hashValue
         let codeHash = code.hashValue
         candidateCache.removeAll {
@@ -4659,7 +4862,8 @@ final class Engine {
     }
 
     private func learnPhraseUnlocked(code: String, text: String) {
-        guard code.count >= 2, !text.isEmpty, text != code else { return }
+        guard code.count >= 2, !text.isEmpty, text != code,
+              text.count <= 20 else { return }
         userPhrases[code, default: [:]][text, default: 0] += 1
         userPhraseTimes[code, default: [:]][text] =
             Date().timeIntervalSince1970
@@ -4693,6 +4897,48 @@ final class Engine {
             userPhrases = userPhrases.filter { keep.contains($0.key) }
             userPhraseTimes = userPhraseTimes
                 .filter { keep.contains($0.key) }
+        }
+        // Leaf cap: codes (3000) x row (10) was a 30000-
+        // leaf worst case, 5-7x every other table's leaf
+        // bound, with long-sentence keys on the heap.
+        // Keep the 9000 best by decayed count/recency
+        // (rankedPhrases order), hysteresis 12000->9000.
+        let phraseLeaves = userPhrases.values.reduce(0) {
+            $0 + $1.count
+        }
+        if phraseLeaves > 12000 {
+            boostNow = Date().timeIntervalSince1970
+            var leaves: [(String, String, Double, Double)] = []
+            leaves.reserveCapacity(phraseLeaves)
+            for code in userPhrases.keys {
+                for phrase in rankedPhrases(for: code) {
+                    leaves.append((code, phrase.text,
+                                   phrase.effective,
+                                   phrase.lastPicked))
+                }
+            }
+            let keep = Set(leaves.sorted {
+                if $0.2 != $1.2 { return $0.2 > $1.2 }
+                if $0.3 != $1.3 { return $0.3 > $1.3 }
+                return $0.1 < $1.1
+            }.prefix(9000).map { $0.0 + "\u{1}" + $0.1 })
+            for code in Array(userPhrases.keys) {
+                userPhrases[code] = userPhrases[code]?.filter {
+                    keep.contains(code + "\u{1}" + $0.key)
+                }
+                userPhraseTimes[code] =
+                    userPhraseTimes[code]?.filter {
+                        keep.contains(code + "\u{1}" + $0.key)
+                    }
+                if userPhrases[code]?.isEmpty == true {
+                    userPhrases.removeValue(forKey: code)
+                    userPhraseTimes.removeValue(forKey: code)
+                }
+            }
+            candidateCache.removeAll()
+            segmentRowsCache.removeAll()
+            lastBeam = nil
+            correctedRowsCache.removeAll()
         }
         // Only results that consulted this code's phrases can change.
         let codeHash = code.hashValue

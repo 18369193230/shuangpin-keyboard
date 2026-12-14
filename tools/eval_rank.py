@@ -529,6 +529,15 @@ def beam(code, by_code, boundary, bigram, overlay, keep=None,
                         pair = WORD_SCORE.get(last + word, 0)
                         if pair:
                             bonus += min(pair // 4, COLLOCATION_CAP)
+                        # Cross-boundary suffix collocation
+                        # (Engine mirror): half weight for
+                        # last-char + word, max not stack.
+                        if len(last) >= 2 and len(word) <= 3:
+                            sp = WORD_SCORE.get(last[-1:] + word, 0)
+                            if sp:
+                                bonus = max(bonus,
+                                            min(sp // 4,
+                                                COLLOCATION_CAP) // 2)
                         # Character-successor table: only a single
                         # character to a single character has a key.
                         # Applied on that boundary, then clipped by
@@ -693,6 +702,15 @@ def beam_corrected(code, by_code, boundary, overlay, penalty,
                         pair = WORD_SCORE.get(last + word, 0)
                         if pair:
                             bonus += min(pair // 4, COLLOCATION_CAP)
+                        # Cross-boundary suffix collocation
+                        # (Engine mirror): half weight for
+                        # last-char + word, max not stack.
+                        if len(last) >= 2 and len(word) <= 3:
+                            sp = WORD_SCORE.get(last[-1:] + word, 0)
+                            if sp:
+                                bonus = max(bonus,
+                                            min(sp // 4,
+                                                COLLOCATION_CAP) // 2)
                         bonus = min(bonus, max(0, SENTENCE_BONUS_CAP - bonus_used))
                     dp[j].append((sc + wsc + bonus, text + word, word,
                                   bonus_used + bonus, now))

@@ -31,12 +31,12 @@ frag 64.5→83.8、avail 141→115。根源不是某个缓存涨了，而是没�
 
 | 子系统 | 配额 | 规则 |
 |---|---|---|
-| 模型档位 | small 常驻；large 仅 suffix>8 token 时升级 | prefix 长只截断到 small 宽度，不升级（2026-12-14 落地）。升级须 avail>56MB。粘性不降档，避免反复加载尖峰 |
+| 模型档位 | small 常驻；large 仅 suffix>8 token 时升级 | prefix 长只截断到 small 宽度，不升级（2026-12-14 落地）。升级须 avail>64MB（2026-12-14 按 large 常驻 +26MB、frag +19 实测校准：升级需常驻量加同量级峰值/碎片余量，约 2.5x 28MB 加载门；13 Pro Max avail 更紧、提前动作是保守方向，rerank 仍 small 档照常跑）。粘性不降档，避免反复加载尖峰 |
 | 引擎缓存合计 | 字节上限总和 ≤ 4.5MB | seg 1.0 / corr 0.75 / shortPrefix 0.5 / cand 1.0 / fuzzy 0.25 / fuzzyV 0.5 / pair 0.25 / assoc 0.25（MB）。条数上限不变。cost 估算须含结构体与字符串堆开销，不许只算 utf8 |
 | 候选全集 | 单次 ≤ 约 800 条（1 字母补全峰值 726） | 生成层有界（exact/partial fetch 512、fuzzy 20、beam 剪枝）；候选条窗口 20、rerank 头部 16，不为展示截断生成 |
 | 展开按钮池 | hide 后保留 ≤96 按钮 / 32 行 / 32 分隔 / 16 侧栏 | 压力时全清。池是复用不是常驻仓库 |
 | 面板 | letters 常驻；numbers 压力可拆；clipboard hide unload | 新面板须声明常驻/可拆与重建成本 |
-| 学习/bigram | 随使用增长，persist 后台逐表 | 增长须有衰减/剪枝（codeBoost 已有），新表先报预算 |
+| 学习/bigram | 全部表硬上限（见下） | userCounts/lastLearned/codeCounts 各 4000→3000；bigrams prev 2200→1800、行 48→32、叶 24000→18000；context 叶 5000→4000、行 16→12；userPhrases 码 3000→2500、行 10、叶 12000→9000；Times 表随主表过滤+每次 persist 孤儿清扫；persist 防抖最长推迟 10s，剪枝不被连续打字无限推迟；phrase 文本 ≤20 字、bigram 词 ≤8 字字节守卫 |
 
 ## 3. 池化与临时分配规则
 
@@ -53,8 +53,8 @@ frag 64.5→83.8、avail 141→115。根源不是某个缓存涨了，而是没�
 
 | 级别 | 触发 | 动作 |
 |---|---|---|
-| 正常 | avail > 56MB | 全部功能照常；large 档仅 suffix>8 可升级 |
-| 紧张 | avail ≤ 56MB | 不升级 large（suffix>8 的行不评分、保引擎序）；不触发新模型加载 |
+| 正常 | avail > 64MB | 全部功能照常；large 档仅 suffix>8 可升级 |
+| 紧张 | avail ≤ 64MB | 不升级 large（suffix>8 的行不评分、保引擎序）；不触发新模型加载 |
 | 警告/压力事件 | 系统警告或 pressure source | trimMemory(full)：清全部引擎缓存、释放模型（60s 冷却）、拆 numbers 面板、清展开池、拆闲置 VC、剪贴板 unload、arena relief |
 | hide | viewWillDisappear | trimMemory(非 full)：缓存 trimHalf、清 prefill、展开池裁到配额、剪贴板 unload、arena relief；模型与温缓存保留保 reappear 手感 |
 
@@ -96,8 +96,20 @@ key p95 ≤1.5ms、strip p95 ≤4ms。超线先查档位（tier 行）与池（c
    分区、fuzzy variants 预留容量、缓存成本插入时存好
    （淘汰不再重算 costOf）。
 
-待落地（按序，单独轮次验证）：
-1. beam dp 状态字符串拼接的分配（每扩张一次拼整句文本；
-   改回指针需单独评测，不与本轮混）。
-2. 学习/bigram 表的增长上限与剪枝审计。
-3. 13 Pro Max 真机内存基线复测后校准 avail 分级阈值。
+7. beam dp 回指针（2026-12-14）：状态只存分数/arena 节点号/
+   末词/已取 bonus/纠错标记，节点为 parent+word，整句文本
+   只在终局 ≤36 个状态重构。每扩张一次的字符串拼接分配
+   （统一 beam 2463 次/句）归零，arena 预留容量、增量复用
+   上限 12000 节点。评测 top1/top5 与改前一致（171/217，
+   后缀搭配同轮落地后 top5 +1）。
+8. 学习/bigram 增长审计落地（2026-12-14）：lastLearned
+   独立上限（原剪枝挂在已迁移为空的 userCounts 上、永不
+   触发）且停写死表；bigram 叶上限 24000→18000（原最坏
+   2200×48=105600 叶）；userPhrases 叶上限 12000→9000
+   （原最坏 30000 叶）；Times 孤儿每次 persist 清扫；
+   persist 防抖最长推迟 10s；字节守卫。全部表最坏叶数
+   与内存估算见配额表，理论最坏合计约 7MB 量级。
+9. 13 Pro Max 阈值保守校准（2026-12-14）：stay-small
+   avail 门 56→64MB，依据 large 常驻 +26MB、frag +19
+   实测与 28MB 加载门；真机复测为验证点（看 tier/loadMs/
+   mem/peak/frag），阈值只决定是否升级 large，不砍功能。
