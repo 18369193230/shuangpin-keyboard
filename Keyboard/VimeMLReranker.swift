@@ -436,8 +436,8 @@ final class VimeMLReranker {
     /// off the scoring queue at utility priority, one
     /// function at a time, plan released after each.
     private func diagnoseComputePlan(compiled: URL) {
-        guard #available(iOS 17.4, *) else {
-            PerfLog.aneLine = "ane: needs iOS 17.4+"
+        guard #available(iOS 18.0, *) else {
+            PerfLog.aneLine = "ane: needs iOS 18+"
             return
         }
         Task.detached(priority: .utility) {
