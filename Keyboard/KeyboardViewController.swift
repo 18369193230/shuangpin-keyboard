@@ -1889,7 +1889,23 @@ private var rerankWork: DispatchWorkItem?
             currentRow = nil
             usedWidth = 0
         }
-        for (offset, candidate) in shown {
+        // Build the grid in chunks of 60 cells: a full
+        // rebuild (yi: 135+ cells, style + constraints +
+        // stack arrange each) in one main-thread pass was
+        // the strip-expand 22.8ms single spike on device
+        // (1.1.29 log) while prepared rebuilds of small
+        // grids sat at ~1ms. The first chunk covers the
+        // visible rows; the rest land on following
+        // runloops, aborted if the signature moved on
+        // (new buffer / filter / close), so pooled
+        // buttons are never handed out twice.
+        var shownIndex = 0
+        var buildExpandChunk: (() -> Void)!
+        buildExpandChunk = {
+        let chunkEnd = min(shown.count, shownIndex + 60)
+        while shownIndex < chunkEnd {
+            let (offset, candidate) = shown[shownIndex]
+            shownIndex += 1
             let semibold = offset == 0 && !expandSingleOnly
             let font = semibold ? Self.stripFontSemibold
                 : Self.stripFont
@@ -1997,6 +2013,15 @@ private var rerankWork: DispatchWorkItem?
             currentRow?.addArrangedSubview(button)
             usedWidth += cellWidth
         }
+        if shownIndex < shown.count {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.candidateExpanded,
+                      self.expandSignature == signature
+                else { return }
+                buildExpandChunk()
+            }
+            return
+        }
         flushRow()
         if resetExpandScroll {
             expandScroll.setContentOffset(.zero, animated: false)
@@ -2020,6 +2045,8 @@ private var rerankWork: DispatchWorkItem?
                     CGPoint(x: 0, y: offsetY), animated: false)
             }
         }
+        }
+        buildExpandChunk()
     }
 
     /// Flat monochrome toolbar icon (SF Symbol), no emoji.
@@ -2759,6 +2786,23 @@ private var rerankWork: DispatchWorkItem?
         }
         heavyPanelView?.removeFromSuperview()
         heavyPanelView = nil
+        // Closing a heavy panel: return its arena pages
+        // BEFORE the incoming panel attaches and its
+        // glass surfaces allocate. Relief used to run in
+        // the next-runloop snapshot, after letters had
+        // re-attached on top of the settings tree's
+        // still-resident pages -- settings->letters
+        // transient peak 54.6MB on device (1.1.29 log)
+        // while steady mem was 32.4. Panel switches are
+        // not the typing hot path; one synchronous sweep
+        // here is cheaper than the peak it removes.
+        // Opening a heavy panel likewise sweeps the
+        // detached letters/numbers pages before the
+        // heavy tree builds over them.
+        if closingHeavy
+            || (newPanel != .letters && newPanel != .numbers) {
+            malloc_zone_pressure_relief(nil, 0)
+        }
         let built: UIView
         switch newPanel {
         case .letters:
@@ -2827,6 +2871,14 @@ private var rerankWork: DispatchWorkItem?
         updateReturnKeyTitle()
         updateToggleTitles()
         refreshTopBar()
+        // Idle relief was only scheduled from the typing
+        // path (scheduleCandidateRefresh): a session that
+        // ends in panel switches / commits never swept,
+        // so allocated sat at the session peak (frag
+        // 53-70 on device). Schedule here too; it still
+        // fires only after 4s idle with an empty buffer,
+        // at most once per 30s, cancelled by typing.
+        scheduleIdleArenaRelief()
         // Snapshot after the old panel is out of the tree;
         // next runloop so its deallocation has landed.
         // Closing a heavy panel drops its tree (and, for
@@ -5626,6 +5678,10 @@ private var rerankWork: DispatchWorkItem?
             resetComposingPicks()
             showLocalAssociations()
             scheduleAssociations()
+            // Commit ends the typing burst without going
+            // through scheduleCandidateRefresh, so idle
+            // arena relief was never armed after a pick.
+            scheduleIdleArenaRelief()
         }
     }
 

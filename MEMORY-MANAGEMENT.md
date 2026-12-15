@@ -153,3 +153,15 @@ key p95 ≤1.5ms、strip p95 ≤4ms。超线先查档位（tier 行）与池（c
     不再依赖 avail 门。验证：loadMs 无 large 行、
     subsys model 只有 t8/p32、切屏打字 peak 回落、
     settings 场景 iosurface 不再 30 量级。
+13. 内存收尾（2026-12-15，1.1.29 mem31.5/peak36.7
+    大头已治，续日志 settings->letters 瞬时峰54.6/
+    frag70.6）：settings 关闭 relief 原在 next-runloop
+    快照，letters 玻璃树已叠在 settings 残页上再扫，
+    瞬时峰即由此；改重面板关闭/打开时先 detach+同步
+    relief 再建/贴新面板。空闲归还原只挂打字路径，
+    提交/切面板结束的会话永不扫；改三处都武装（仍
+    4秒空闲+buffer空+30秒节流+按键取消）。展开网格
+    全量同步重建是 strip-expand 22.8ms 单尖峰，改
+    60格分片、签名守卫过期 chunk。tail-sentence
+    avg8.3 是单字母前缀范围扫描全长码排序，改26个
+    二字母码索引直查。

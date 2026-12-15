@@ -810,8 +810,47 @@ final class VimeMLReranker {
                     && !badEnd.contains(last)
             }
             let pool = usable.isEmpty ? finished : usable
-            let ranked = pool.sorted {
+            var ranked = pool.sorted {
                 rankScore($0) > rankScore($1)
+            }
+            // De-generalize: length-normalized conditional
+            // logp alone crowns phrases that follow almost
+            // anything (有没有/是不是/你是不是/你有没有 in
+            // device phrase samples) -- high unconditional
+            // frequency, near-zero information about this
+            // context. Rescore the head against an empty
+            // context and blend in the conditional gain
+            // per char (PMI-style): a phrase the context
+            // specifically predicts gains, a generic one
+            // gains ~0 and sinks below context-bound
+            // continuations. Blend, not pure PMI, so rare
+            // debris with a fluky gain cannot win outright.
+            // One extra score batch on the association
+            // queue; association still always runs, and a
+            // nil rescore keeps the conditional order.
+            var seenHead = Set<String>()
+            let head = ranked.filter {
+                seenHead.insert($0.text).inserted
+            }.prefix(12)
+            if head.count > 2,
+               let unconditional = scoreLocked(
+                   context: "",
+                   candidates: head.map(\.text)) {
+                var gain: [String: Double] = [:]
+                for (index, hyp) in head.enumerated() {
+                    if let base = unconditional[index] {
+                        gain[hyp.text] = (hyp.score - base)
+                            / Double(hyp.text.count)
+                    }
+                }
+                if !gain.isEmpty {
+                    ranked = ranked.sorted {
+                        rankScore($0)
+                            + 0.5 * (gain[$0.text] ?? 0)
+                            > rankScore($1)
+                            + 0.5 * (gain[$1.text] ?? 0)
+                    }
+                }
             }
             var phrases: [String] = []
             // Relative-confidence gate: phrases whose
@@ -836,7 +875,12 @@ final class VimeMLReranker {
                             && $0.last == hyp.text.last
                 }) { continue }
                 phrases.append(hyp.text)
-                if phrases.count >= 5 { break }
+                // Return 8, not 5: the caller dictionary-
+                // gates these and caps model slots at 3, so
+                // a top-5 of generic dictionary words used
+                // to fill the bar while specific words at
+                // rank 6-8 never reached the gate.
+                if phrases.count >= 8 { break }
             }
             return phrases.isEmpty ? nil : phrases
         } catch {

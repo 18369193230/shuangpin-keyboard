@@ -2551,6 +2551,42 @@ final class Engine {
                                 singleCharacterOnly: Bool = false) -> [(String, Int)] {
         // Range scan on the code index: [code, code + "{") covers all completions.
         guard let db else { return [] }
+        // One-letter single-character completion (the odd-
+        // length tail's predictive lane and the lone-initial
+        // lane): the range form below scans every code
+        // starting with the initial -- all lengths -- and
+        // temp-B-tree sorts it, because length(code)=2 is
+        // not indexable (tail-sentence avg 8.3ms on device,
+        // 1.1.29 log, most of it this cold scan per new
+        // initial). Length-2 codes under one initial are
+        // exactly 26 index seeks; each returns its singles
+        // in stored-score order from the covering index.
+        // Per-code fetch is capped at the caller's limit:
+        // a code contributing more than `limit` rows to a
+        // top-`limit` merge is impossible by construction.
+        if singleCharacterOnly, code.count == 1 {
+            var merged: [String: Int] = [:]
+            for second in "abcdefghijklmnopqrstuvwxyz" {
+                let full = code + String(second)
+                for (word, score) in query(
+                    sql: "SELECT word, score FROM entries "
+                        + "WHERE code = ? AND length(word) = 1 "
+                        + "ORDER BY score DESC LIMIT ?",
+                    bind: full, limit: limit) {
+                    let layered = frequencyScore(
+                        full, word, score)
+                    if merged[word] == nil
+                        || layered > merged[word]! {
+                        merged[word] = layered
+                    }
+                }
+            }
+            return merged
+                .map { ($0.key, $0.value) }
+                .sorted { $0.1 > $1.1 }
+                .prefix(limit)
+                .map { $0 }
+        }
         // The single-character variant filters in SQL, not after LIMIT:
         // high-scored multi-character addon words (aiye 爱液) would
         // otherwise fill the whole page and leave nothing to show.
