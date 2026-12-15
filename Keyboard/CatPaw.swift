@@ -30,6 +30,10 @@ enum CatPawStyle: String, CaseIterable {
         let eye: UIColor
         let stripe: UIColor?
         let bowtie: UIColor
+        /// Arm stroke. Separate from body: white/calico
+        /// bodies are near-white and vanished into the
+        /// white key faces as long white bars.
+        let paw: UIColor
     }
 
     fileprivate var palette: Palette {
@@ -41,7 +45,8 @@ enum CatPawStyle: String, CaseIterable {
                 earInner: UIColor(red: 1.00, green: 0.72, blue: 0.72, alpha: 1),
                 eye: UIColor(red: 0.25, green: 0.62, blue: 0.32, alpha: 1),
                 stripe: UIColor(red: 0.82, green: 0.42, blue: 0.12, alpha: 1),
-                bowtie: UIColor(red: 0.20, green: 0.55, blue: 0.85, alpha: 1))
+                bowtie: UIColor(red: 0.20, green: 0.55, blue: 0.85, alpha: 1),
+                paw: UIColor(red: 0.93, green: 0.55, blue: 0.20, alpha: 1))
         case .black:
             return Palette(
                 body: UIColor(red: 0.13, green: 0.13, blue: 0.16, alpha: 1),
@@ -49,7 +54,8 @@ enum CatPawStyle: String, CaseIterable {
                 earInner: UIColor(red: 0.95, green: 0.55, blue: 0.62, alpha: 1),
                 eye: UIColor(red: 0.98, green: 0.85, blue: 0.20, alpha: 1),
                 stripe: nil,
-                bowtie: UIColor(red: 0.88, green: 0.22, blue: 0.28, alpha: 1))
+                bowtie: UIColor(red: 0.88, green: 0.22, blue: 0.28, alpha: 1),
+                paw: UIColor(red: 0.16, green: 0.16, blue: 0.20, alpha: 1))
         case .white:
             return Palette(
                 body: UIColor(red: 0.99, green: 0.98, blue: 0.97, alpha: 1),
@@ -57,7 +63,8 @@ enum CatPawStyle: String, CaseIterable {
                 earInner: UIColor(red: 1.00, green: 0.68, blue: 0.76, alpha: 1),
                 eye: UIColor(red: 0.30, green: 0.58, blue: 0.92, alpha: 1),
                 stripe: nil,
-                bowtie: UIColor(red: 0.98, green: 0.55, blue: 0.72, alpha: 1))
+                bowtie: UIColor(red: 0.98, green: 0.55, blue: 0.72, alpha: 1),
+                paw: UIColor(red: 0.88, green: 0.76, blue: 0.80, alpha: 1))
         case .calico:
             return Palette(
                 body: UIColor(red: 0.99, green: 0.97, blue: 0.93, alpha: 1),
@@ -65,7 +72,8 @@ enum CatPawStyle: String, CaseIterable {
                 earInner: UIColor(red: 1.00, green: 0.70, blue: 0.74, alpha: 1),
                 eye: UIColor(red: 0.35, green: 0.28, blue: 0.20, alpha: 1),
                 stripe: nil,
-                bowtie: UIColor(red: 0.95, green: 0.62, blue: 0.18, alpha: 1))
+                bowtie: UIColor(red: 0.95, green: 0.62, blue: 0.18, alpha: 1),
+                paw: UIColor(red: 0.90, green: 0.72, blue: 0.58, alpha: 1))
         case .gray:
             return Palette(
                 body: UIColor(red: 0.55, green: 0.58, blue: 0.64, alpha: 1),
@@ -73,7 +81,8 @@ enum CatPawStyle: String, CaseIterable {
                 earInner: UIColor(red: 0.96, green: 0.68, blue: 0.72, alpha: 1),
                 eye: UIColor(red: 0.95, green: 0.68, blue: 0.18, alpha: 1),
                 stripe: UIColor(red: 0.40, green: 0.43, blue: 0.49, alpha: 1),
-                bowtie: UIColor(red: 0.55, green: 0.35, blue: 0.85, alpha: 1))
+                bowtie: UIColor(red: 0.55, green: 0.35, blue: 0.85, alpha: 1),
+                paw: UIColor(red: 0.52, green: 0.55, blue: 0.62, alpha: 1))
         }
     }
 }
@@ -86,7 +95,7 @@ enum CatPawStyle: String, CaseIterable {
 ///
 /// Memory-first (user rule: fun feature, must not bloat
 /// memory): the whole static cat head is ONE small rendered
-/// image (84x64pt, reused, released on stop); the moving
+/// image (50x38pt, reused, released on stop); the moving
 /// parts are four CAShapeLayers total (two dangling arms,
 /// one pat arm, one key flash) and three reused animation
 /// objects. No display link, no timers while idle, no
@@ -113,18 +122,22 @@ final class CatPawView: UIView {
     /// mid-flight from the presentation position.
     private var patTarget: CGPoint = .zero
 
-    // Geometry: head image 84x64 centered at the top, head
-    // center y=31 (inside the 54pt top bar); dangling paw
-    // tips reach y=76, overlapping the top key row.
+    // Geometry (shrunk ~40% on device feedback: the head
+    // blocked the middle of the candidate strip and the
+    // long pale dangling arms covered key faces): head
+    // image 50x38 centered at the top, head center y=19
+    // inside the 54pt top bar; dangling paw tips end at
+    // y=43, still inside the top bar, clear of the keys.
+    // Only the pat arm reaches down to the pressed key.
     private var centerX: CGFloat { bounds.width / 2 }
-    private let headCenterY: CGFloat = 31
-    private let headImageSize = CGSize(width: 84, height: 64)
+    private let headCenterY: CGFloat = 19
+    private let headImageSize = CGSize(width: 50, height: 38)
 
     private func shoulder(side: CGFloat) -> CGPoint {
-        CGPoint(x: centerX + side * 19, y: headCenterY + 17)
+        CGPoint(x: centerX + side * 11, y: headCenterY + 10)
     }
     private func restingPaw(side: CGFloat) -> CGPoint {
-        CGPoint(x: centerX + side * 16, y: headCenterY + 45)
+        CGPoint(x: centerX + side * 10, y: headCenterY + 24)
     }
 
     override init(frame: CGRect) {
@@ -134,6 +147,7 @@ final class CatPawView: UIView {
         clipsToBounds = true
         isHidden = true
         headView.isUserInteractionEnabled = false
+        headView.alpha = 0.92
         let keyTimes: [NSNumber] = [0, 0.34, 0.52, 1]
         patAnimation.keyTimes = keyTimes
         patAnimation.duration = 0.42
@@ -143,7 +157,7 @@ final class CatPawView: UIView {
             CAMediaTimingFunction(name: .easeInEaseOut),
         ]
         flashAnimation.keyTimes = [0, 0.34, 0.6, 1]
-        flashAnimation.values = [0, 0.55, 0.55, 0]
+        flashAnimation.values = [0, 0.40, 0.40, 0]
         flashAnimation.duration = 0.42
         tiltAnimation.duration = 0.14
         tiltAnimation.autoreverses = true
@@ -209,14 +223,16 @@ final class CatPawView: UIView {
             arm.path = armPath(from: shoulder(side: side),
                                to: restingPaw(side: side)).cgPath
             arm.fillColor = nil
-            arm.strokeColor = palette.body.cgColor
-            arm.lineWidth = 11
+            arm.strokeColor = palette.paw
+                .withAlphaComponent(0.85).cgColor
+            arm.lineWidth = 7
             arm.lineCap = .round
             arm.isHidden = false
         }
         patArmLayer.fillColor = nil
-        patArmLayer.strokeColor = palette.body.cgColor
-        patArmLayer.lineWidth = 13
+        patArmLayer.strokeColor = palette.paw
+            .withAlphaComponent(0.9).cgColor
+        patArmLayer.lineWidth = 8.5
         patArmLayer.lineCap = .round
         patArmLayer.isHidden = true
         highlightLayer.fillColor = UIColor(
@@ -290,7 +306,7 @@ final class CatPawView: UIView {
         let path = UIBezierPath()
         path.move(to: origin)
         let mid = CGPoint(x: (origin.x + paw.x) / 2,
-                          y: (origin.y + paw.y) / 2 + 7)
+                          y: (origin.y + paw.y) / 2 + 5)
         path.addQuadCurve(to: paw, controlPoint: mid)
         return path
     }
@@ -298,10 +314,15 @@ final class CatPawView: UIView {
     // MARK: - Static head (rendered once per style)
 
     private static func renderHead(style: CatPawStyle) -> UIImage {
-        let size = CGSize(width: 84, height: 64)
+        // Drawn in the original 84x64 coordinate space,
+        // scaled down to 50x38 (~40% smaller, and a
+        // smaller bitmap: memory goes down, not up).
+        let size = CGSize(width: 50, height: 38)
         let palette = style.palette
         let renderer = UIGraphicsImageRenderer(size: size)
-        return renderer.image { _ in
+        return renderer.image { rendererContext in
+            rendererContext.cgContext.scaleBy(
+                x: size.width / 84, y: size.height / 64)
             let cx: CGFloat = 42
             let cy: CGFloat = 31
             func fill(_ path: UIBezierPath, _ color: UIColor) {
