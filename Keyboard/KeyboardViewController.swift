@@ -6300,7 +6300,7 @@ private var rerankWork: DispatchWorkItem?
                 }
             }) ?? []
             await MainActor.run {
-                guard let self, generation == self.llmGeneration,
+                guard generation == self.llmGeneration,
                       self.buffer.isEmpty, self.panel == .letters,
                       self.textDocumentProxy.documentContextBeforeInput?
                         .hasSuffix(context) == true else { return }
