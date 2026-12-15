@@ -35,6 +35,8 @@ private struct HomeView: View {
     @State private var localRerank = Settings.localRerank
     @State private var fallingLeaves = Settings.fallingLeaves
     @State private var leavesStyle = Settings.fallingLeavesStyle
+    @State private var catPaw = Settings.catPaw
+    @State private var catPawStyle = Settings.catPawStyle
     @State private var requestStatus = ""
     @State private var dictionaries: [CloudDictionary] = []
     @State private var dictionaryStatus: [String: String] = [:]
@@ -507,10 +509,26 @@ private struct HomeView: View {
                         Settings.fallingLeavesStyle = value
                     }
                 }
+                Toggle("小猫拍键", isOn: $catPaw)
+                    .onChange(of: catPaw) { value in
+                        Settings.catPaw = value
+                    }
+                if catPaw {
+                    Picker("猫的形象", selection: $catPawStyle) {
+                        Text("橘猫").tag("orange")
+                        Text("黑猫").tag("black")
+                        Text("白猫").tag("white")
+                        Text("三花").tag("calico")
+                        Text("灰猫").tag("gray")
+                    }
+                    .onChange(of: catPawStyle) { value in
+                        Settings.catPawStyle = value
+                    }
+                }
             } header: {
                 Text("外观")
             } footer: {
-                Text("键盘高度和震动强度在键盘齿轮里调。")
+                Text("键盘高度和震动强度在键盘齿轮里调。小猫趴在键盘顶边，你按哪个键它就伸爪子拍哪个键。")
             }
         }
         .navigationTitle("键盘设置")
@@ -521,6 +539,8 @@ private struct HomeView: View {
             localRerank = Settings.localRerank
             fallingLeaves = Settings.fallingLeaves
             leavesStyle = Settings.fallingLeavesStyle
+            catPaw = Settings.catPaw
+            catPawStyle = Settings.catPawStyle
             refreshClipboardStats()
         }
         .alert("清空剪贴板历史？",

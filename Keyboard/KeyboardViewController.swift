@@ -379,6 +379,7 @@ private var rerankWork: DispatchWorkItem?
     private let expandSidebar = UIScrollView()
     private let contentView = UIView()
     private let leavesView = FallingLeavesView()
+    private let catView = CatPawView()
     private let flashLabel = UILabel()
 
     private weak var shiftButton: KeyButton?
@@ -596,6 +597,20 @@ private var rerankWork: DispatchWorkItem?
         setupOverlays()
         showPanel(panel, restoring: true)
         refreshTopBar()
+        // Cat paw-pat overlay above the keys, below the
+        // expanded-candidate grid and flash label. Never
+        // intercepts touches (isUserInteractionEnabled
+        // is false in CatPawView).
+        catView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(catView)
+        NSLayoutConstraint.activate([
+            catView.topAnchor.constraint(equalTo: view.topAnchor),
+            catView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            catView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            catView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
+        view.bringSubviewToFront(expandOverlay)
+        view.bringSubviewToFront(flashLabel)
     }
 
     /// Shed the whole view tree while off-screen (see
@@ -624,6 +639,11 @@ private var rerankWork: DispatchWorkItem?
         dismissResetPopup()
         leavesView.stop()
         leavesView.subviews.forEach { $0.removeFromSuperview() }
+        catView.stop()
+        if KeyButton.onAnyKeyPressOwner == ObjectIdentifier(self) {
+            KeyButton.onAnyKeyPress = nil
+            KeyButton.onAnyKeyPressOwner = nil
+        }
         // Panels and their keys (the bulk: ~33 glass
         // keys per cached panel).
         lettersPanel?.removeFromSuperview()
@@ -815,6 +835,7 @@ private var rerankWork: DispatchWorkItem?
         }
         runPendingRequests()
         applyLeavesSetting()
+        applyCatSetting()
         hapticGenerator.prepare()
         // Clipboard history is NOT decoded on appear (it was
         // resident for the process lifetime and every capture
@@ -991,6 +1012,7 @@ private var rerankWork: DispatchWorkItem?
             Settings.hapticIntensity = hapticIntensity
         }
         leavesView.stop()
+        catView.stop()
         Engine.shared.flushLearning()
         // Unified reclaim (see trimMemory): llm/sentence/
         // cloud caches + tasks, strip widths, engine warm
@@ -2872,6 +2894,7 @@ private var rerankWork: DispatchWorkItem?
         updateReturnKeyTitle()
         updateToggleTitles()
         refreshTopBar()
+        refreshCatVisibility()
         // Idle relief was only scheduled from the typing
         // path (scheduleCandidateRefresh): a session that
         // ends in panel switches / commits never swept,
@@ -4061,6 +4084,37 @@ private var rerankWork: DispatchWorkItem?
         panelView.onNumbers = { [weak self] in self?.showPanel(.numbers) }
         panelView.onDelete = { [weak self] in _ = self?.deleteStep() }
         return panelView
+    }
+
+    private func applyCatSetting() {
+        if Settings.catPaw {
+            catView.start(style: .saved)
+            KeyButton.onAnyKeyPressOwner = ObjectIdentifier(self)
+            KeyButton.onAnyKeyPress = { [weak self] key in
+                guard let self, self.isOnScreen,
+                      self.panel == .letters
+                        || self.panel == .numbers,
+                      self.expandOverlay.isHidden
+                else { return }
+                let frame = key.convert(key.bounds, to: self.view)
+                self.catView.pat(keyFrame: frame)
+            }
+        } else {
+            catView.stop()
+            if KeyButton.onAnyKeyPressOwner
+                == ObjectIdentifier(self) {
+                KeyButton.onAnyKeyPress = nil
+                KeyButton.onAnyKeyPressOwner = nil
+            }
+        }
+        refreshCatVisibility()
+    }
+
+    /// The cat only perches over the typing panels; heavy
+    /// panels (settings/clipboard/emoji/symbols) hide it.
+    private func refreshCatVisibility() {
+        catView.isHidden = !Settings.catPaw
+            || !(panel == .letters || panel == .numbers)
     }
 
     private func applyLeavesSetting() {

@@ -20,6 +20,14 @@ func makeGlassView() -> UIVisualEffectView? {
 /// A keyboard key: tap fires `onTap`, swipe up fires `onAlternate`,
 /// long press fires `onLongPress` when set. Shows a popup preview while touched.
 final class KeyButton: UIControl {
+    /// Decoration hook (cat paw pat): notified on every
+    /// key press, including extra-finger repeats and the
+    /// delete key. Set by the on-screen controller only;
+    /// the handler must stay cheap (layer animations) so
+    /// typing never waits on it.
+    static var onAnyKeyPress: ((UIView) -> Void)?
+    static var onAnyKeyPressOwner: ObjectIdentifier?
+
     var onTap: (() -> Void)?
     var onAlternate: (() -> Void)?
     var onLongPress: (() -> Void)?
@@ -289,7 +297,10 @@ final class KeyButton: UIControl {
                 // from being overwritten by a repeat firing.
                 let fired = firesOnTouchDown && repeatsOnExtraTouch
                 extraTouches[ObjectIdentifier(touch)] = fired
-                if fired { onTap?() }
+                if fired {
+                    KeyButton.onAnyKeyPress?(self)
+                    onTap?()
+                }
                 continue
             }
             beginPrimaryTouch(touch)
@@ -315,6 +326,7 @@ final class KeyButton: UIControl {
         // onTap, so the key visibly responds on touch-down even when
         // the engine takes a few ms.
         setHighlighted(true)
+        KeyButton.onAnyKeyPress?(self)
         if firesOnTouchDown {
             touchDownFired = true
             onTap?()
@@ -639,6 +651,7 @@ final class DeleteKey: UIControl {
         anchorY = touch.location(in: superview).y
         paragraphDeleted = false
         setHighlighted(true)
+        KeyButton.onAnyKeyPress?(self)
         // Tap vibrates once; holding to repeat-delete stays silent.
         onTapHaptic?()
         if performDelete() {

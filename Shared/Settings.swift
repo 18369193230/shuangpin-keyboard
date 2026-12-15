@@ -41,6 +41,7 @@ enum Settings {
     private static let migratedKeys = [
         "cloud_candidates", "local_rerank",
         "falling_leaves", "falling_leaves_style",
+        "cat_paw", "cat_paw_style",
         "kb_height", "haptic_intensity",
         // Dictionary/model/learning state moved to the
         // shared suite with the files (SharedContainer):
@@ -94,6 +95,7 @@ enum Settings {
     private static let cachedKeys = [
         "cloud_candidates", "local_rerank",
         "falling_leaves", "falling_leaves_style",
+        "cat_paw", "cat_paw_style",
         "kb_height", "haptic_intensity",
     ]
 
@@ -142,6 +144,18 @@ enum Settings {
     static var fallingLeavesStyle: String {
         get { cached("falling_leaves_style") as? String ?? "maple" }
         set { write(newValue, "falling_leaves_style") }
+    }
+
+    // Default on: the user asked for the cat; only an
+    // explicit off in the host app disables it.
+    static var catPaw: Bool {
+        get { cached("cat_paw") as? Bool ?? true }
+        set { write(newValue, "cat_paw") }
+    }
+
+    static var catPawStyle: String {
+        get { cached("cat_paw_style") as? String ?? "orange" }
+        set { write(newValue, "cat_paw_style") }
     }
 
     /// 0 = unset (caller applies its default).
