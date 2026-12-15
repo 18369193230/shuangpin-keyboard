@@ -186,3 +186,13 @@ key p95 ≤1.5ms、strip p95 ≤4ms。超线先查档位（tier 行）与池（c
     重武装，节流未到重武装），真正空闲时 trimCaches
     半裁重建字典桶解开碎片页钉住再 relief。打字路径
     只多一次 nil 判断。
+16. 长用 frag 续治（2026-12-15，1.1.32 长用 mem41.7/
+    peak44.4/frag73/allocated96 vs inUse23）：空闲归还
+    武装一次已落地但仍要 buffer 空才扫，长句打字思考
+    停顿 buffer 非空、提交后立刻下一句，扫永远等不到；
+    改只看距上键 4 秒（relief 不碰 buffer/候选），
+    节流仍 30 秒。idle 扫范围只含 Engine 缓存，VC 侧
+    stripWidth/展开池与 gram fragmentCache 桶在外钉页；
+    改一并裁，gram trimHalf 后重建字典存储释放峰值桶。
+    不砍功能、不调配额上限。验证：长用停手几秒后
+    mem/frag 对照 41.7/73 降，peak 不爬。

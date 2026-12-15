@@ -40,7 +40,7 @@ enum CatPawStyle: String, CaseIterable {
         switch self {
         case .orange:
             return Palette(
-                body: UIColor(red: 0.96, green: 0.58, blue: 0.22, alpha: 1),
+                body: UIColor(red: 0.98, green: 0.67, blue: 0.35, alpha: 1),
                 muzzle: UIColor(red: 1.00, green: 0.90, blue: 0.78, alpha: 1),
                 earInner: UIColor(red: 1.00, green: 0.72, blue: 0.72, alpha: 1),
                 eye: UIColor(red: 0.25, green: 0.62, blue: 0.32, alpha: 1),
@@ -49,7 +49,7 @@ enum CatPawStyle: String, CaseIterable {
                 paw: UIColor(red: 0.93, green: 0.55, blue: 0.20, alpha: 1))
         case .black:
             return Palette(
-                body: UIColor(red: 0.13, green: 0.13, blue: 0.16, alpha: 1),
+                body: UIColor(red: 0.24, green: 0.24, blue: 0.28, alpha: 1),
                 muzzle: UIColor(red: 0.98, green: 0.97, blue: 0.96, alpha: 1),
                 earInner: UIColor(red: 0.95, green: 0.55, blue: 0.62, alpha: 1),
                 eye: UIColor(red: 0.98, green: 0.85, blue: 0.20, alpha: 1),
@@ -76,7 +76,7 @@ enum CatPawStyle: String, CaseIterable {
                 paw: UIColor(red: 0.90, green: 0.72, blue: 0.58, alpha: 1))
         case .gray:
             return Palette(
-                body: UIColor(red: 0.55, green: 0.58, blue: 0.64, alpha: 1),
+                body: UIColor(red: 0.69, green: 0.72, blue: 0.78, alpha: 1),
                 muzzle: UIColor(red: 0.86, green: 0.88, blue: 0.91, alpha: 1),
                 earInner: UIColor(red: 0.96, green: 0.68, blue: 0.72, alpha: 1),
                 eye: UIColor(red: 0.95, green: 0.68, blue: 0.18, alpha: 1),
@@ -125,7 +125,15 @@ final class CatPawView: UIView {
     private let leftArmLayer = CAShapeLayer()
     private let rightArmLayer = CAShapeLayer()
     private let patArmLayer = CAShapeLayer()
+    /// Pink paw pads (main pad + toe beans), one layer
+    /// per arm; the arm shape itself is a filled tapered
+    /// path ending in a round paw ball. Opaque (user:
+    /// stick-like translucent arms looked bad).
+    private let leftPadLayer = CAShapeLayer()
+    private let rightPadLayer = CAShapeLayer()
+    private let patPadLayer = CAShapeLayer()
     private let patAnimation = CAKeyframeAnimation(keyPath: "path")
+    private let padAnimation = CAKeyframeAnimation(keyPath: "path")
     private let flashAnimation = CAKeyframeAnimation(keyPath: "opacity")
     private let tiltAnimation = CABasicAnimation(
         keyPath: "transform.rotation.z")
@@ -195,15 +203,19 @@ final class CatPawView: UIView {
         clipsToBounds = true
         isHidden = true
         headView.isUserInteractionEnabled = false
-        headView.alpha = 0.92
+        headView.alpha = 1
         let keyTimes: [NSNumber] = [0, 0.34, 0.52, 1]
         patAnimation.keyTimes = keyTimes
         patAnimation.duration = 0.42
+        padAnimation.keyTimes = keyTimes
+        padAnimation.duration = 0.42
         patAnimation.timingFunctions = [
             CAMediaTimingFunction(name: .easeOut),
             CAMediaTimingFunction(name: .linear),
             CAMediaTimingFunction(name: .easeInEaseOut),
         ]
+        padAnimation.timingFunctions =
+            patAnimation.timingFunctions
         flashAnimation.keyTimes = [0, 0.34, 0.6, 1]
         flashAnimation.values = [0, 0.40, 0.40, 0]
         flashAnimation.duration = 0.42
@@ -255,6 +267,9 @@ final class CatPawView: UIView {
             layer.addSublayer(leftArmLayer)
             layer.addSublayer(rightArmLayer)
             layer.addSublayer(patArmLayer)
+            layer.addSublayer(leftPadLayer)
+            layer.addSublayer(rightPadLayer)
+            layer.addSublayer(patPadLayer)
             addSubview(headView)
             pupilGroup.addSublayer(pupilLayer)
             pupilGroup.addSublayer(highlightDotLayer)
@@ -273,6 +288,7 @@ final class CatPawView: UIView {
         idleWork = nil
         patGeneration += 1
         patArmLayer.removeAllAnimations()
+        patPadLayer.removeAllAnimations()
         highlightLayer.removeAllAnimations()
         headView.layer.removeAllAnimations()
         idleMask.removeAllAnimations()
@@ -281,6 +297,8 @@ final class CatPawView: UIView {
         headView.transform = .identity
         leftArmLayer.opacity = 1
         rightArmLayer.opacity = 1
+        leftPadLayer.opacity = 1
+        rightPadLayer.opacity = 1
         pupilGroup.removeAllAnimations()
         pupilGroup.removeFromSuperlayer()
         pupilLayer.removeFromSuperlayer()
@@ -293,6 +311,9 @@ final class CatPawView: UIView {
         leftArmLayer.removeFromSuperlayer()
         rightArmLayer.removeFromSuperlayer()
         patArmLayer.removeFromSuperlayer()
+        leftPadLayer.removeFromSuperlayer()
+        rightPadLayer.removeFromSuperlayer()
+        patPadLayer.removeFromSuperlayer()
         builtWidth = 0
         isHidden = true
     }
@@ -304,23 +325,27 @@ final class CatPawView: UIView {
             x: centerX - headImageSize.width / 2, y: 0,
             width: headImageSize.width,
             height: headImageSize.height)
-        for (arm, side) in [(leftArmLayer, CGFloat(-1)),
-                            (rightArmLayer, CGFloat(1))] {
+        let padColor = UIColor(red: 1.0, green: 0.62,
+                               blue: 0.70, alpha: 1).cgColor
+        for (arm, pad, side) in [
+            (leftArmLayer, leftPadLayer, CGFloat(-1)),
+            (rightArmLayer, rightPadLayer, CGFloat(1))] {
             arm.path = armPath(from: shoulder(side: side),
                                to: restingPaw(side: side)).cgPath
-            arm.fillColor = nil
-            arm.strokeColor = palette.paw
-                .withAlphaComponent(0.85).cgColor
-            arm.lineWidth = 7
-            arm.lineCap = .round
+            arm.fillColor = palette.paw.cgColor
+            arm.strokeColor = nil
             arm.isHidden = false
+            pad.path = padPath(at: restingPaw(side: side)).cgPath
+            pad.fillColor = padColor
+            pad.strokeColor = nil
+            pad.isHidden = false
         }
-        patArmLayer.fillColor = nil
-        patArmLayer.strokeColor = palette.paw
-            .withAlphaComponent(0.9).cgColor
-        patArmLayer.lineWidth = 8.5
-        patArmLayer.lineCap = .round
+        patArmLayer.fillColor = palette.paw.cgColor
+        patArmLayer.strokeColor = nil
         patArmLayer.isHidden = true
+        patPadLayer.fillColor = padColor
+        patPadLayer.strokeColor = nil
+        patPadLayer.isHidden = true
         highlightLayer.fillColor = UIColor(
             red: 1.0, green: 0.45, blue: 0.62, alpha: 1).cgColor
         highlightLayer.opacity = 0
@@ -337,20 +362,21 @@ final class CatPawView: UIView {
         let pupils = UIBezierPath()
         let dots = UIBezierPath()
         for side in [CGFloat(-1), CGFloat(1)] {
-            let ex = 42 + side * 15
+            let ex = 42 + side * 14.5
+            let ey: CGFloat = 35
             pupils.append(UIBezierPath(ovalIn: CGRect(
-                x: (ex - 4.6) * sx, y: (35 - 6) * sy,
-                width: 9.2 * sx, height: 12 * sy)))
+                x: (ex - 3.1) * sx, y: (ey - 4.6) * sy,
+                width: 6.2 * sx, height: 9.2 * sy)))
             dots.append(UIBezierPath(ovalIn: CGRect(
-                x: (ex - 4.8) * sx, y: (35 - 6.2) * sy,
-                width: 5 * sx, height: 5 * sy)))
+                x: (ex - 2.2) * sx, y: (ey - 3.8) * sy,
+                width: 2.4 * sx, height: 2.4 * sy)))
             dots.append(UIBezierPath(ovalIn: CGRect(
-                x: (ex + 1.8) * sx, y: (35 + 2.2) * sy,
-                width: 2.8 * sx, height: 2.8 * sy)))
+                x: (ex + 0.8) * sx, y: (ey + 1.6) * sy,
+                width: 1.6 * sx, height: 1.6 * sy)))
         }
         pupilLayer.path = pupils.cgPath
         pupilLayer.fillColor = UIColor(
-            white: 0.08, alpha: 1).cgColor
+            red: 0.14, green: 0.12, blue: 0.13, alpha: 1).cgColor
         highlightDotLayer.path = dots.cgPath
         highlightDotLayer.fillColor = UIColor(
             white: 1, alpha: 0.95).cgColor
@@ -415,7 +441,10 @@ final class CatPawView: UIView {
 
         leftArmLayer.isHidden = side < 0
         rightArmLayer.isHidden = side > 0
+        leftPadLayer.isHidden = side < 0
+        rightPadLayer.isHidden = side > 0
         patArmLayer.isHidden = false
+        patPadLayer.isHidden = false
 
         patAnimation.values = [
             armPath(from: origin, to: start).cgPath,
@@ -426,6 +455,15 @@ final class CatPawView: UIView {
         patArmLayer.path = armPath(from: origin, to: rest).cgPath
         patArmLayer.removeAnimation(forKey: "pat")
         patArmLayer.add(patAnimation, forKey: "pat")
+        padAnimation.values = [
+            padPath(at: start).cgPath,
+            padPath(at: target).cgPath,
+            padPath(at: target).cgPath,
+            padPath(at: rest).cgPath,
+        ]
+        patPadLayer.path = padPath(at: rest).cgPath
+        patPadLayer.removeAnimation(forKey: "pat")
+        patPadLayer.add(padAnimation, forKey: "pat")
 
         highlightLayer.path = UIBezierPath(
             roundedRect: keyFrame.insetBy(dx: 1, dy: 1),
@@ -443,7 +481,10 @@ final class CatPawView: UIView {
             else { return }
             self.leftArmLayer.isHidden = false
             self.rightArmLayer.isHidden = false
+            self.leftPadLayer.isHidden = false
+            self.rightPadLayer.isHidden = false
             self.patArmLayer.isHidden = true
+            self.patPadLayer.isHidden = true
             // Eyes drift back to center after the pat.
             self.moveGaze(to: .zero, duration: 0.3)
         }
@@ -503,7 +544,8 @@ final class CatPawView: UIView {
         headView.layer.add(duckAnimation, forKey: "duck")
         fadeAnimation.fromValue = 1
         fadeAnimation.toValue = 0
-        for arm in [leftArmLayer, rightArmLayer] {
+        for arm in [leftArmLayer, rightArmLayer,
+                    leftPadLayer, rightPadLayer] {
             arm.opacity = 0
             arm.removeAnimation(forKey: "duckFade")
             arm.add(fadeAnimation, forKey: "duckFade")
@@ -521,10 +563,11 @@ final class CatPawView: UIView {
         isDucked = false
         idleMask.removeAllAnimations()
         layer.mask = nil
-        leftArmLayer.removeAnimation(forKey: "duckFade")
-        rightArmLayer.removeAnimation(forKey: "duckFade")
-        leftArmLayer.opacity = 1
-        rightArmLayer.opacity = 1
+        for arm in [leftArmLayer, rightArmLayer,
+                    leftPadLayer, rightPadLayer] {
+            arm.removeAnimation(forKey: "duckFade")
+            arm.opacity = 1
+        }
         headView.transform = .identity
         duckAnimation.fromValue = duckSink
         duckAnimation.toValue = 0
@@ -534,13 +577,56 @@ final class CatPawView: UIView {
         duckAnimation.duration = 0.35
     }
 
+    /// Filled tapered arm: thick at the shoulder,
+    /// narrowing toward a round paw ball at the tip.
+    /// (A uniform-width stroke read as a stick on
+    /// device.) Opaque fill, no stroke.
     private func armPath(from origin: CGPoint,
                          to paw: CGPoint) -> UIBezierPath {
+        let dx = paw.x - origin.x
+        let dy = paw.y - origin.y
+        let length = max(1, hypot(dx, dy))
+        let nx = -dy / length
+        let ny = dx / length
+        let shoulderHalf: CGFloat = 6
+        let pawHalf: CGFloat = 4.2
+        // Straight tapered sides, no sagging control
+        // point: the old +5 mid bend folded absurdly on
+        // long horizontal reaches (user feedback).
         let path = UIBezierPath()
-        path.move(to: origin)
-        let mid = CGPoint(x: (origin.x + paw.x) / 2,
-                          y: (origin.y + paw.y) / 2 + 5)
-        path.addQuadCurve(to: paw, controlPoint: mid)
+        path.move(to: CGPoint(
+            x: origin.x + nx * shoulderHalf,
+            y: origin.y + ny * shoulderHalf))
+        path.addLine(
+            to: CGPoint(x: paw.x + nx * pawHalf,
+                        y: paw.y + ny * pawHalf))
+        path.addQuadCurve(
+            to: CGPoint(x: paw.x - nx * pawHalf,
+                        y: paw.y - ny * pawHalf),
+            controlPoint: CGPoint(x: paw.x + dx / length * 5,
+                                  y: paw.y + dy / length * 5))
+        path.addLine(
+            to: CGPoint(x: origin.x - nx * shoulderHalf,
+                        y: origin.y - ny * shoulderHalf))
+        path.close()
+        // Round paw ball at the tip.
+        path.append(UIBezierPath(ovalIn: CGRect(
+            x: paw.x - 6, y: paw.y - 6, width: 12,
+            height: 12)))
+        return path
+    }
+
+    /// Pink pads on the paw ball: one main pad plus
+    /// three toe beans above it.
+    private func padPath(at paw: CGPoint) -> UIBezierPath {
+        let path = UIBezierPath(ovalIn: CGRect(
+            x: paw.x - 3.2, y: paw.y - 0.5, width: 6.4,
+            height: 5))
+        for dx in [CGFloat(-4), 0, 4] {
+            path.append(UIBezierPath(ovalIn: CGRect(
+                x: paw.x + dx - 1.5, y: paw.y - 5.5,
+                width: 3, height: 3.6)))
+        }
         return path
     }
 
@@ -548,15 +634,15 @@ final class CatPawView: UIView {
 
     private static func renderHead(style: CatPawStyle) -> UIImage {
         // Drawn in an 84x64 coordinate space, scaled to
-        // the 50x38 bitmap. Round soft style after the
-        // reference video (user: previous Q redraw was
-        // uglier): wide round face, small triangular
-        // ears with pink inners, big round glossy eyes,
-        // pale muzzle patch, blush, omega mouth, bowtie,
-        // soft top highlight for a plush 3D feel.
+        // the 50x38 bitmap. Sanrio-like round style
+        // (user asked for Kuromi/My Melody drawing style;
+        // borrow the style, not the characters): super
+        // round mochi face with puffy cheeks, small round
+        // ears, oval bean eyes, tiny nose/mouth, big soft
+        // blush, rounded bow accessory on the head.
         // Proportions verified on a local render of all
-        // five styles before committing. Same bitmap
-        // size, so memory is unchanged.
+        // five styles (cat-preview2.png) before
+        // committing. Same bitmap size; memory unchanged.
         let size = CGSize(width: 50, height: 38)
         let palette = style.palette
         let renderer = UIGraphicsImageRenderer(size: size)
@@ -573,137 +659,139 @@ final class CatPawView: UIView {
             func ellipse(_ rect: CGRect) -> UIBezierPath {
                 UIBezierPath(ovalIn: rect)
             }
-            // Small triangular ears, pink inners.
+            // Small round ears, pink inners.
             for side in [CGFloat(-1), CGFloat(1)] {
-                let bx = cx + side * 23
-                let ear = UIBezierPath()
-                ear.move(to: CGPoint(x: bx - 13, y: cy - 11))
-                ear.addQuadCurve(
-                    to: CGPoint(x: bx + side, y: cy - 27),
-                    controlPoint: CGPoint(x: bx - 7,
-                                          y: cy - 21))
-                ear.addQuadCurve(
-                    to: CGPoint(x: bx + 13, y: cy - 8),
-                    controlPoint: CGPoint(x: bx + 8,
-                                          y: cy - 19))
-                ear.close()
-                fill(ear, palette.body)
-                let inner = UIBezierPath()
-                inner.move(to: CGPoint(x: bx - 6, y: cy - 12))
-                inner.addLine(to: CGPoint(x: bx + side * 1,
-                                          y: cy - 23))
-                inner.addLine(to: CGPoint(x: bx + 7,
-                                          y: cy - 11))
-                inner.close()
-                fill(inner, palette.earInner)
+                let ex = cx + side * 23
+                fill(ellipse(CGRect(x: ex - 9.5, y: cy - 33,
+                                    width: 19, height: 18)),
+                     palette.body)
+                fill(ellipse(CGRect(x: ex - 5, y: cy - 29.5,
+                                    width: 10, height: 10)),
+                     palette.earInner)
             }
-            // Wide round face, soft darker outline so
-            // pale styles read on the light keyboard.
-            let headRect = CGRect(x: cx - 32, y: cy - 24,
-                                  width: 64, height: 49)
-            fill(ellipse(headRect), palette.body)
-            palette.body.withAlphaComponent(0.35).setStroke()
-            let outline = ellipse(headRect)
-            outline.lineWidth = 1.4
+            // Super round mochi face: superellipse
+            // (exponent 2.35) is fuller at the cheeks and
+            // chin than a plain ellipse. Rendered once
+            // into the bitmap, so the point loop is free.
+            func headPath() -> UIBezierPath {
+                let path = UIBezierPath()
+                let exponent: CGFloat = 2.35
+                for i in 0...72 {
+                    let t = CGFloat(i) / 72 * 2 * .pi
+                    let c = cos(t)
+                    let sn = sin(t)
+                    let x = cx + 35 * (c < 0 ? -1 : 1)
+                        * pow(abs(c), 2 / exponent)
+                    let y = cy + 25.5 * (sn < 0 ? -1 : 1)
+                        * pow(abs(sn), 2 / exponent)
+                    if i == 0 {
+                        path.move(to: CGPoint(x: x, y: y))
+                    } else {
+                        path.addLine(to: CGPoint(x: x, y: y))
+                    }
+                }
+                path.close()
+                return path
+            }
+            fill(headPath(), palette.body)
+            // Puffy cheeks.
+            for side in [CGFloat(-1), CGFloat(1)] {
+                fill(ellipse(CGRect(
+                    x: cx + side * 23 - 12, y: cy + 1,
+                    width: 24, height: 22)), palette.body)
+            }
+            // Calico patches, clipped to the face.
+            if style == .calico {
+                ctx.saveGState()
+                headPath().addClip()
+                fill(ellipse(CGRect(x: cx - 37, y: cy - 28,
+                                    width: 34, height: 23)),
+                     UIColor(red: 0.98, green: 0.67,
+                             blue: 0.35, alpha: 1))
+                fill(ellipse(CGRect(x: cx + 12, y: cy - 27,
+                                    width: 26, height: 21)),
+                     UIColor(red: 0.27, green: 0.25,
+                             blue: 0.27, alpha: 1))
+                ctx.restoreGState()
+                for side in [CGFloat(-1), CGFloat(1)] {
+                    fill(ellipse(CGRect(
+                        x: cx + side * 23 - 12, y: cy + 5,
+                        width: 24, height: 18)), palette.body)
+                }
+            }
+            // Soft outline so pale styles read on the
+            // light keyboard.
+            let outline = headPath()
+            outline.lineWidth = 1.2
+            palette.body.withAlphaComponent(0.45).setStroke()
             outline.stroke()
             // Plush top highlight, clipped to the face.
             ctx.saveGState()
-            ellipse(headRect).addClip()
-            let highlight = ellipse(CGRect(
-                x: cx - 26, y: cy - 23, width: 52,
-                height: 25))
-            UIColor(white: 1, alpha: 0.16).setFill()
-            highlight.fill()
-            // Calico patches.
-            if style == .calico {
-                fill(ellipse(CGRect(x: cx - 36, y: cy - 27,
-                                    width: 34, height: 25)),
-                     UIColor(red: 0.96, green: 0.58,
-                             blue: 0.22, alpha: 1))
-                fill(ellipse(CGRect(x: cx + 12, y: cy - 25,
-                                    width: 26, height: 21)),
-                     UIColor(red: 0.20, green: 0.18,
-                             blue: 0.20, alpha: 1))
-            }
+            headPath().addClip()
+            UIColor(white: 1, alpha: 0.14).setFill()
+            ellipse(CGRect(x: cx - 26, y: cy - 25,
+                           width: 52, height: 22)).fill()
             ctx.restoreGState()
-            // Forehead stripes (orange/gray).
+            // Forehead stripes (orange/gray), short+soft.
             if let stripe = palette.stripe {
                 for dx in [-11, 0, 11] as [CGFloat] {
                     fill(ellipse(CGRect(
-                        x: cx + dx - 1.7, y: cy - 23.7,
-                        width: 3.4, height: 9.4)),
-                         stripe.withAlphaComponent(0.8))
+                        x: cx + dx - 1.7, y: cy - 24.5,
+                        width: 3.4, height: 8)),
+                         stripe.withAlphaComponent(0.75))
                 }
             }
-            // Pale muzzle patch + blush.
-            fill(ellipse(CGRect(x: cx - 17, y: cy + 6,
-                                width: 34, height: 18)),
-                 palette.muzzle.withAlphaComponent(0.92))
+            // Big soft blush.
             for side in [CGFloat(-1), CGFloat(1)] {
                 fill(ellipse(CGRect(
-                    x: cx + side * 24 - 7, y: cy + 5,
-                    width: 14, height: 7)),
-                     UIColor(red: 1.0, green: 0.55,
-                             blue: 0.62, alpha: 0.45))
+                    x: cx + side * 24 - 7.5, y: cy + 4,
+                    width: 15, height: 8)),
+                     UIColor(red: 1.0, green: 0.65,
+                             blue: 0.71, alpha: 0.75))
             }
-            // Big round eyes: iris ring baked in,
-            // pupils/highlights are separate layers
+            // Oval bean eyes: iris baked in, pupils and
+            // highlights are separate layers
             // (layoutPupils) so gaze follows the key.
             for side in [CGFloat(-1), CGFloat(1)] {
-                let ex = cx + side * 15
-                fill(ellipse(CGRect(x: ex - 8, y: cy - 9,
-                                    width: 16, height: 16)),
+                let ex = cx + side * 14.5
+                fill(ellipse(CGRect(x: ex - 4.8, y: cy - 7.2,
+                                    width: 9.6, height: 12.4)),
                      palette.eye)
             }
-            // Tiny nose + omega mouth.
-            fill(ellipse(CGRect(x: cx - 3, y: cy + 8,
-                                width: 6, height: 4)),
-                 UIColor(red: 0.96, green: 0.45,
-                         blue: 0.55, alpha: 1))
+            // Tiny nose + small omega mouth.
+            fill(ellipse(CGRect(x: cx - 2.4, y: cy + 6.5,
+                                width: 4.8, height: 3.2)),
+                 UIColor(red: 0.98, green: 0.55,
+                         blue: 0.65, alpha: 1))
             let mouth = UIBezierPath()
-            mouth.lineWidth = 1.5
+            mouth.lineWidth = 1.4
             mouth.lineCapStyle = .round
-            mouth.move(to: CGPoint(x: cx - 9.2, y: cy + 12.5))
+            mouth.move(to: CGPoint(x: cx - 7, y: cy + 12))
             mouth.addQuadCurve(
-                to: CGPoint(x: cx, y: cy + 12.5),
-                controlPoint: CGPoint(x: cx - 4.6,
-                                      y: cy + 17))
+                to: CGPoint(x: cx, y: cy + 12),
+                controlPoint: CGPoint(x: cx - 3.5,
+                                      y: cy + 16))
             mouth.addQuadCurve(
-                to: CGPoint(x: cx + 9.2, y: cy + 12.5),
-                controlPoint: CGPoint(x: cx + 4.6,
-                                      y: cy + 17))
-            UIColor(red: 0.35, green: 0.24, blue: 0.24,
-                    alpha: 0.85).setStroke()
+                to: CGPoint(x: cx + 7, y: cy + 12),
+                controlPoint: CGPoint(x: cx + 3.5,
+                                      y: cy + 16))
+            UIColor(red: 0.43, green: 0.29, blue: 0.29,
+                    alpha: 0.9).setStroke()
             mouth.stroke()
-            // Thin whiskers.
-            UIColor(white: 0.47, alpha: 0.5).setStroke()
+            // Rounded bow accessory at the right ear.
+            let bx = cx + 24
+            let by = cy - 24
             for side in [CGFloat(-1), CGFloat(1)] {
-                for (dy, tilt) in [(CGFloat(8), CGFloat(-2)),
-                                   (CGFloat(12), CGFloat(1))] {
-                    let line = UIBezierPath()
-                    line.lineWidth = 1.0
-                    line.lineCapStyle = .round
-                    line.move(to: CGPoint(x: cx + side * 25,
-                                          y: cy + dy))
-                    line.addLine(to: CGPoint(
-                        x: cx + side * 37, y: cy + dy + tilt))
-                    line.stroke()
-                }
+                fill(ellipse(CGRect(
+                    x: bx + side * 7 - 6, y: by - 4.5,
+                    width: 12, height: 9)), palette.bowtie)
             }
-            // Bowtie overlapping the chin.
-            for side in [CGFloat(-1), CGFloat(1)] {
-                let wing = UIBezierPath()
-                wing.move(to: CGPoint(x: cx, y: cy + 23))
-                wing.addLine(to: CGPoint(x: cx + side * 11,
-                                         y: cy + 18))
-                wing.addLine(to: CGPoint(x: cx + side * 11,
-                                         y: cy + 28))
-                wing.close()
-                fill(wing, palette.bowtie)
-            }
-            fill(ellipse(CGRect(x: cx - 3.4, y: cy + 19.6,
-                                width: 6.8, height: 6.8)),
+            fill(ellipse(CGRect(x: bx - 3.2, y: by - 3.2,
+                                width: 6.4, height: 6.4)),
                  palette.bowtie)
+            fill(ellipse(CGRect(x: bx - 1.4, y: by - 1.4,
+                                width: 2.8, height: 2.8)),
+                 UIColor(white: 1, alpha: 0.85))
         }
     }
 }

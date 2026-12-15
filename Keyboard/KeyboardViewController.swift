@@ -2900,7 +2900,7 @@ private var rerankWork: DispatchWorkItem?
         // ends in panel switches / commits never swept,
         // so allocated sat at the session peak (frag
         // 53-70 on device). Schedule here too; it still
-        // fires only after 4s idle with an empty buffer,
+        // fires only after 4s with no key press,
         // at most once per 30s, cancelled by typing.
         scheduleIdleArenaRelief()
         // Snapshot after the old panel is out of the tree;
@@ -4525,7 +4525,14 @@ private var rerankWork: DispatchWorkItem?
             self.idleReliefWork = nil
             let now = Date()
             let idleFor = now.timeIntervalSince(self.lastKeyAt)
-            if !self.buffer.isEmpty || idleFor < 4 {
+            // No buffer-empty gate: long-sentence typing
+            // pauses to think with a non-empty buffer, and
+            // that was exactly when the sweep never ran
+            // (2026-12-15 long-use log mem 41.7/frag 73
+            // after the arm-once fix). 4s with no key is
+            // idle enough; relief does not touch the
+            // buffer or candidates.
+            if idleFor < 4 {
                 self.scheduleIdleArenaRelief()
                 return
             }
@@ -4542,6 +4549,12 @@ private var rerankWork: DispatchWorkItem?
             // scattered through them. Idle-only, so the
             // re-warm cost never lands in typing.
             Engine.shared.trimCaches()
+            // VC/Gram-side caches were outside the idle
+            // sweep, so their buckets kept pinning arena
+            // pages relief alone could not return.
+            self.stripWidthCache.removeAll()
+            self.trimExpandPoolsToQuota()
+            GramModel.shared.trimFragmentCache(full: false)
             malloc_zone_pressure_relief(nil, 0)
         }
         idleReliefWork = work

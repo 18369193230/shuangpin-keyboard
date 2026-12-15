@@ -376,6 +376,14 @@ final class GramModel {
             for key in Array(fragmentCache.keys.prefix(drop)) {
                 fragmentCache[key] = nil
             }
+            // Rebuild storage: dropping entries alone
+            // keeps peak bucket capacity resident, pinning
+            // the arena pages relief tries to return
+            // (same lesson as Engine trimHalf).
+            fragmentCache = Dictionary(
+                uniqueKeysWithValues: fragmentCache.map {
+                    ($0.key, $0.value)
+                })
         }
         snapshotLock.unlock()
     }

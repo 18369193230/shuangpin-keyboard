@@ -89,3 +89,5 @@
 - 联想去泛化（2026-12-15）：phrase 头部须空上下文重评分做条件增益（PMI 混合）排序，有没有/是不是类泛化短语不得默认占栏；返回 8 条过词典门再 cap 3 槽；联想必须跑、不回退，20M 模型天花板与排序问题分开判
 - 重面板峰（2026-12-15）：settings 里复制日志后离开 settings，before 不得再 56 量级（diagnose plan 逐函数释放+relief）；clipboard 解码后 arena 归还；tail-sentence 冷首字母由启动预热覆盖，p95 回个位数，yi 乙/135 全集与具名案例名次不变
 - 空闲 arena 归还（2026-12-15）：scheduleIdleArenaRelief 武装一次不得每键 cancel 重排；到点 buffer 非空/节流未到须重武装不得丢弃；真空闲 trimCaches+relief；长用 mem/peak/frag 对照 47.8/53.2/70.9 降
+- 空闲 arena 归还不得要求 buffer 空（2026-12-15 长用 mem41.7/frag73）：距上键 4 秒即扫，idle 扫含 Engine trimCaches+stripWidth 清空+展开池裁配额+gram fragmentCache 半裁重建桶，再 relief；长句思考停顿后 mem/frag 须回落
+- 猫爪（2026-12-15）：胳膊不透明渐变直臂不折弯（无下垂控制点），爪尖圆球+粉肉垫（主垫+三趾豆），pat/duck/wake/stop 肉垫层同步显隐释放；猫脸三丽鸥式超圆脸椭圆豆豆眼小嘴腮红头顶蝴蝶结，藏 T/Y 键后只露耳朵
