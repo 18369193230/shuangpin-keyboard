@@ -133,7 +133,9 @@ final class FallingLeavesView: UIView {
         isUserInteractionEnabled = false
         backgroundColor = .clear
         clipsToBounds = true
-        rebuildParticles()
+        // Particles build lazily on start(): building in
+        // init kept 8 image views resident per controller
+        // even with leaves off / keyboard never shown.
         isHidden = true
     }
 
@@ -152,8 +154,10 @@ final class FallingLeavesView: UIView {
     func setStyle(_ newStyle: FallingLeavesStyle) {
         guard newStyle != style else { return }
         style = newStyle
-        rebuildParticles()
-        if isRunning { seedPositions(distributed: true) }
+        if isRunning {
+            rebuildParticles()
+            seedPositions(distributed: true)
+        }
     }
 
     deinit {
@@ -163,6 +167,7 @@ final class FallingLeavesView: UIView {
     func start() {
         isRunning = true
         isHidden = false
+        if particles.isEmpty { rebuildParticles() }
         seedPositions(distributed: true)
         guard displayLink == nil else { return }
         lastTimestamp = 0
@@ -178,6 +183,13 @@ final class FallingLeavesView: UIView {
         displayLink?.invalidate()
         displayLink = nil
         isHidden = true
+        // Drop particle views on stop (hide/teardown):
+        // they used to stay in the array -- and, after
+        // teardown removed them from the tree, start()
+        // never re-added them, so leaves silently never
+        // came back. Rebuilt on next start.
+        particles.forEach { $0.view.removeFromSuperview() }
+        particles = []
     }
 
     /// Pause while the opaque expanded-candidate overlay covers the
@@ -281,6 +293,10 @@ final class FallingLeavesView: UIView {
     /// respawning leaves used to re-render a fresh UIImage through
     /// UIGraphicsImageRenderer every few seconds, forever.
     private static var imageCache: [String: UIImage] = [:]
+
+    /// Memory-pressure reclaim for the rendered-image
+    /// cache (was process-resident forever).
+    static func clearImageCache() { imageCache.removeAll() }
 
     private static func image(style: FallingLeavesStyle,
                               color: UIColor) -> UIImage? {

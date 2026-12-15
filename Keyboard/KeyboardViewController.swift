@@ -307,6 +307,8 @@ private var rerankWork: DispatchWorkItem?
     private static let stripDeferWindow: TimeInterval = 0.06
     private var lastKeyAt = Date.distantPast
     private var stripRefreshTimer: Timer?
+    private var idleReliefWork: DispatchWorkItem?
+    private var lastIdleRelief = Date.distantPast
     /// Candidate search runs here. The main thread only updates
     /// the buffer and the preview. Generation drops a result that
     /// a newer keystroke has already superseded.
@@ -607,6 +609,16 @@ private var rerankWork: DispatchWorkItem?
         viewTreeBuilt = false
         candidateExpanded = false
         expandSignature = ""
+        expandFullCache = []
+        expandFullCacheKey = ""
+        stripRefreshTimer?.invalidate()
+        stripRefreshTimer = nil
+        rerankWork?.cancel()
+        rerankWork = nil
+        stripResetWork?.cancel()
+        stripResetWork = nil
+        idleReliefWork?.cancel()
+        idleReliefWork = nil
         stripSignature = ""
         lastVisibleSignature = ""
         dismissResetPopup()
@@ -849,6 +861,7 @@ private var rerankWork: DispatchWorkItem?
         stripWidthCache.removeAll()
         cloudTitleCache.removeAll()
         GramModel.shared.trimFragmentCache(full: full)
+        if full { FallingLeavesView.clearImageCache() }
         if full {
             Engine.shared.clearCaches()
             // Pressure release: no immediate reload (its
@@ -1673,7 +1686,30 @@ private var rerankWork: DispatchWorkItem?
         // brought to front above, and leaving it over the collapse
         // button made layering depend on refresh history.
         if show { view.bringSubviewToFront(expandOverlay) }
-        guard show else { expandSignature = ""; return }
+        guard show else {
+            // Closing used to only hide the overlay: the
+            // full grid (yi: 155 buttons) stayed arranged
+            // in the hidden stack, so the pool quota trim
+            // removed buttons from the pool array while
+            // the superview kept them resident. Empty the
+            // tree on the show->hide transition (signature
+            // non-empty marks it), then trim pools to
+            // quota; reopening rebuilds from the pools.
+            if !expandSignature.isEmpty {
+                for arranged in expandStack.arrangedSubviews {
+                    (arranged as? UIStackView)?.arrangedSubviews
+                        .forEach { $0.removeFromSuperview() }
+                    arranged.removeFromSuperview()
+                }
+                expandSidebar.subviews.forEach {
+                    $0.removeFromSuperview()
+                }
+                trimExpandPoolsToQuota()
+                malloc_zone_pressure_relief(nil, 0)
+            }
+            expandSignature = ""
+            return
+        }
         // Rebuilding the whole grid on every keystroke was a major
         // source of lag; only rebuild when something actually changed.
         // expandFullCacheKey in the signature: when the
@@ -2678,15 +2714,27 @@ private var rerankWork: DispatchWorkItem?
         // so run the keys' leave-window cleanup (long-press
         // timer, popup, options, delete repeat) here.
         if newPanel != .letters, let letters = lettersPanel,
-           !letters.isHidden {
+           letters.superview != nil {
             resetKeyTransients(in: letters)
         }
         if newPanel != .numbers, let numbers = numbersPanel,
-           !numbers.isHidden {
+           numbers.superview != nil {
             resetKeyTransients(in: numbers)
         }
-        lettersPanel?.isHidden = newPanel != .letters
-        numbersPanel?.isHidden = newPanel != .numbers
+        // Detach (not isHidden) the panel being left: a
+        // hidden glass tree keeps its IOSurface backdrop
+        // resident (letters+numbers both cached = 61
+        // glass surfaces, iosurface 12.7MB long-session).
+        // The view objects stay cached for reuse, so
+        // switching back is a re-attach, not a rebuild;
+        // constraints to contentView are dropped by
+        // removeFromSuperview and re-added below.
+        if newPanel != .letters {
+            lettersPanel?.removeFromSuperview()
+        }
+        if newPanel != .numbers {
+            numbersPanel?.removeFromSuperview()
+        }
         heavyPanelView?.removeFromSuperview()
         heavyPanelView = nil
         let built: UIView
@@ -2740,12 +2788,9 @@ private var rerankWork: DispatchWorkItem?
         // reclaimable one (letters is the typing home);
         // it rebuilds on the next 123 tap, same as the
         // pressure-full path.
-        if newPanel == .symbols || newPanel == .emoji
-            || newPanel == .clipboard || newPanel == .settings {
-            numbersPanel?.removeFromSuperview()
-            numbersPanel = nil
-            numbersReturnButton = nil
-        }
+        // (Numbers used to be nilled here; detach above
+        // already releases its glass surfaces while the
+        // cached tree makes the next 123 tap instant.)
         built.isHidden = false
         if built.superview == nil {
             built.translatesAutoresizingMaskIntoConstraints = false
@@ -4328,7 +4373,30 @@ private var rerankWork: DispatchWorkItem?
         }
     }
 
+    /// Long sessions without a hide never returned arena
+    /// pages: relief only ran on hide/pressure/heavy-panel
+    /// close, so allocated stayed at the session peak
+    /// (104MB allocated vs 27MB in use, frag 77). After
+    /// typing settles with an empty buffer, hand pages
+    /// back at most once per 30s; the next keystroke
+    /// cancels the pending sweep, so it never lands in
+    /// the typing path.
+    private func scheduleIdleArenaRelief() {
+        idleReliefWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.buffer.isEmpty,
+                  Date().timeIntervalSince(
+                      self.lastIdleRelief) >= 30 else { return }
+            self.lastIdleRelief = Date()
+            malloc_zone_pressure_relief(nil, 0)
+        }
+        idleReliefWork = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 4, execute: work)
+    }
+
     private func scheduleCandidateRefresh() {
+        scheduleIdleArenaRelief()
         requestCloudDictCandidates()
         candidateStateLock.lock()
         candidateGeneration &+= 1

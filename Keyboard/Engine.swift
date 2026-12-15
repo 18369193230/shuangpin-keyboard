@@ -170,8 +170,8 @@ private struct HalfEvictingCache<Value> {
     }
 
     mutating func removeAll() {
-        storage.removeAll()
-        order.removeAll()
+        storage = [:]
+        order = []
         totalCost = 0
     }
 
@@ -189,7 +189,18 @@ private struct HalfEvictingCache<Value> {
     /// Drop the oldest half (keyboard hide / pressure):
     /// keeps the warm half, returns the rest to the arena
     /// for malloc_zone_pressure_relief to hand back.
-    mutating func trimHalf() { evictOldestHalf() }
+    mutating func trimHalf() {
+        evictOldestHalf()
+        // Rebuild storage/order at the trimmed size:
+        // dictionary buckets and the order array keep
+        // their peak capacity after eviction, so a cache
+        // that once filled stayed allocated at peak for
+        // the process lifetime (long-session arena
+        // retention). Hide/pressure is not the hot path.
+        storage = Dictionary(
+            uniqueKeysWithValues: storage.map { ($0.key, $0.value) })
+        order = Array(order)
+    }
 
     private mutating func evictOldestHalf() {
         let target = limit / 2

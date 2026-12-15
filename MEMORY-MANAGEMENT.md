@@ -125,3 +125,16 @@ key p95 ≤1.5ms、strip p95 ≤4ms。超线先查档位（tier 行）与池（c
     fallback 用）、joined 字符串只拼一次、展开池关闭
     展开层时即裁到配额（原只 hide 裁，candBtn 149/
     views 640 常驻）。排序行为不变（纯缓存/预读/池）。
+11. 长用爬升治理（2026-12-15，1.1.27 长用 mem 57.6/peak
+    62.6/frag 77.2，短用 41 已达标）：分解为双玻璃树
+    isHidden 常驻（iosurface 12.7）、展开关闭不清空隐藏
+    网格树（池配额被 superview 架空）、arena 只在
+    hide/压力归还（allocated 104 vs inUse 27）、缓存字典
+    桶容量停在峰值、落叶粒子/图缓存常驻。落地：隐藏面板
+    detach（对象缓存复用、surface 释放）、展开关闭清空
+    网格+侧栏再裁池、打字停顿 4 秒且 buffer 空时 arena
+    归还（30 秒节流、按键取消）、trimHalf 重建字典释放
+    桶容量、teardown 清 expandFullCache 与 pending work、
+    落叶粒子懒建/stop 释放/图缓存压力清理。目标长用
+    mem ≤45/peak ≤50，真机 vmtags iosurface 与 frag 对照
+    验证；step 模型闲置释放待测重加载耗时，未动。
