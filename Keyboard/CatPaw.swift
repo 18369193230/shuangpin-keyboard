@@ -1,9 +1,10 @@
 import UIKit
 
 /// Cat styles for the paw-pat decoration. Whole-cat
-/// artwork is user-supplied (five cats with body and
-/// front legs cut from one sheet, background keyed
-/// out, bundled as cat-<style>.png at 150x170px);
+/// artwork is user-supplied (five cats, head plus a
+/// small trapezoid body with no legs, cut from one
+/// sheet, background keyed out, bundled as
+/// cat-<style>.png at 150x156px);
 /// pupils are code layers over the painted irises so
 /// the gaze can follow the pressed key. The pat arm is
 /// likewise user-supplied artwork (five long arms cut
@@ -42,7 +43,7 @@ enum CatPawStyle: String, CaseIterable {
 ///
 /// Memory-first (user rule: fun feature, must not bloat
 /// memory): the whole static cat is ONE small bundled
-/// image (48x54pt display, reused, released on stop) and
+/// image (48x50pt display, reused, released on stop) and
 /// the pat arm is one more small image shown through two
 /// layers (shaft + paw tip); plus one key flash and
 /// reused animation objects. No display link, no per-press view/layer
@@ -69,12 +70,12 @@ final class CatPawView: UIView {
 
     private let headView = UIImageView()
     private let highlightLayer = CAShapeLayer()
-    /// No resting arms: the artwork already has front
-    /// legs. The pat arm is the supplied arm image in
-    /// two slices of the same bitmap: shaft (straight
-    /// middle section,
+    /// No resting arms: the artwork has no legs, the
+    /// arm only appears to pat. The pat arm is the
+    /// supplied arm image in two slices of the same
+    /// bitmap: shaft (straight middle section,
     /// stretches along its length) under the cat image
-    /// so its rounded top hides behind the painted leg,
+    /// so its rounded top hides behind the body,
     /// paw tip (bottom 36%, never stretched, so the
     /// white paw and toe lines keep their shape) over
     /// it. Both rotate rigidly from the shoulder --
@@ -124,13 +125,13 @@ final class CatPawView: UIView {
     /// mid-flight from the presentation position.
     private var patTarget: CGPoint = .zero
 
-    // Geometry: whole-cat image 48x54 centered at the
-    // top, inside the 54pt top bar, painted paw tips
-    // at y~51 clear of the keys. Only the pat arm
-    // reaches down to the pressed key.
+    // Geometry: whole-cat image 48x50 centered at the
+    // top, inside the 54pt top bar, trapezoid body
+    // bottom at y=50 clear of the keys. Only the pat
+    // arm reaches down to the pressed key.
     private var centerX: CGFloat { bounds.width / 2 }
     private let headCenterY: CGFloat = 27
-    private let headImageSize = CGSize(width: 48, height: 54)
+    private let headImageSize = CGSize(width: 48, height: 50)
     /// Ducked: mask keeps only above this y visible --
     /// just above the top-row key faces (54pt top bar
     /// plus a hair), so the sunk head hides behind the
@@ -140,23 +141,24 @@ final class CatPawView: UIView {
     /// ~45pt, eyes below the mask line.
     private let duckSink: CGFloat = 40
     private let idleDelay: TimeInterval = 1.2
-    /// Pat arm display width; paw slice height/width
-    /// ratio from the artwork (0.36*303px over 48px).
-    private let armWidth: CGFloat = 11
+    /// Pat arm display width (user: paw not so thick,
+    /// thinned from 11); paw slice height/width ratio
+    /// from the artwork (0.36*303px over 48px).
+    private let armWidth: CGFloat = 8
     private let pawAspect: CGFloat = 0.36 * 303 / 48
 
-    /// Shoulder sits inside the painted body at the
-    /// front leg's root (legs at x fractions ~55/188
-    /// and ~133/188 of the artwork), tucked in/up a
-    /// touch so the arm image's rounded top cap stays
-    /// hidden behind the body and the arm reads as
-    /// that leg stretching out; resting paw is the
-    /// painted paw tip (y ~200/213).
+    /// Shoulder sits inside the trapezoid body (body
+    /// spans x offsets about +-10pt at y=43, +-11.4pt
+    /// at its y=50 bottom), tucked in so the arm
+    /// image's rounded top cap stays hidden behind
+    /// the body and the arm reads as stretching out
+    /// from the body's side; resting paw sits just
+    /// outside the body's bottom corner.
     private func shoulder(side: CGFloat) -> CGPoint {
-        CGPoint(x: centerX + side * 7, y: 42)
+        CGPoint(x: centerX + side * 8, y: 43)
     }
     private func restingPaw(side: CGFloat) -> CGPoint {
-        CGPoint(x: centerX + side * 10, y: 51)
+        CGPoint(x: centerX + side * 13, y: 50)
     }
 
     override init(frame: CGRect) {
@@ -240,8 +242,8 @@ final class CatPawView: UIView {
         if headView.superview == nil {
             // Flash under everything; pat arm next, UNDER
             // the cat image so the shaft's top cap hides
-            // behind the painted leg and the arm reads as
-            // that leg stretching out; paw tip over the
+            // behind the body and the arm reads as
+            // stretching out from its side; paw tip over the
             // shaft but still under the cat.
             layer.addSublayer(highlightLayer)
             layer.addSublayer(patArmLayer)
@@ -321,10 +323,10 @@ final class CatPawView: UIView {
     }
 
     /// Pupil/highlight paths in cat-image coordinates
-    /// (48x54). Iris centers/radius measured on the
+    /// (48x50). Iris centers/radius measured on the
     /// supplied sheet (all five cats share geometry):
     /// centers at x fractions 51.5/188 and 135.5/188,
-    /// y 103.5/213, iris radius 14/188 of the width.
+    /// y 103.5/195, iris radius 14/188 of the width.
     /// Static paths; only the group transform moves.
     private func layoutPupils() {
         let w = headImageSize.width
@@ -334,7 +336,7 @@ final class CatPawView: UIView {
         let dots = UIBezierPath()
         for fx in [CGFloat(51.5) / 188, CGFloat(135.5) / 188] {
             let ex = fx * w
-            let ey = 103.5 / 213 * h
+            let ey = 103.5 / 195 * h
             let pr = irisR * 0.48
             pupils.append(UIBezierPath(ovalIn: CGRect(
                 x: ex - pr, y: ey - pr * 1.15,
