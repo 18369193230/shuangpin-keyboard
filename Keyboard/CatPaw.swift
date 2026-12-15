@@ -124,6 +124,16 @@ final class CatPawView: UIView {
     private var builtWidth: CGFloat = 0
 
     private let headView = UIImageView()
+    /// Round loaf body under the head (user: head with
+    /// only legs under it looked creepy). Three static
+    /// shape layers -- tail curl, body, chest patch --
+    /// paths set in layoutCat, sunk with the head when
+    /// ducking, released on stop. Arms grow out of the
+    /// body's sides, not out of the chin.
+    private let tailOutlineLayer = CAShapeLayer()
+    private let tailLayer = CAShapeLayer()
+    private let bodyLayer = CAShapeLayer()
+    private let chestLayer = CAShapeLayer()
     private let highlightLayer = CAShapeLayer()
     private let leftArmLayer = CAShapeLayer()
     private let rightArmLayer = CAShapeLayer()
@@ -209,10 +219,10 @@ final class CatPawView: UIView {
     private let idleDelay: TimeInterval = 1.2
 
     private func shoulder(side: CGFloat) -> CGPoint {
-        CGPoint(x: centerX + side * 11, y: headCenterY + 10)
+        CGPoint(x: centerX + side * 17, y: headCenterY + 19)
     }
     private func restingPaw(side: CGFloat) -> CGPoint {
-        CGPoint(x: centerX + side * 10, y: headCenterY + 24)
+        CGPoint(x: centerX + side * 13, y: headCenterY + 30)
     }
 
     override init(frame: CGRect) {
@@ -297,6 +307,10 @@ final class CatPawView: UIView {
         }
         if headView.superview == nil {
             layer.addSublayer(highlightLayer)
+            layer.addSublayer(tailOutlineLayer)
+            layer.addSublayer(tailLayer)
+            layer.addSublayer(bodyLayer)
+            layer.addSublayer(chestLayer)
             layer.addSublayer(leftFurLayer)
             layer.addSublayer(rightFurLayer)
             layer.addSublayer(patFurLayer)
@@ -348,6 +362,12 @@ final class CatPawView: UIView {
         highlightDotLayer.removeFromSuperlayer()
         pupilGroup.transform = CATransform3DIdentity
         gazeOffset = .zero
+        for bodyPart in [tailOutlineLayer, tailLayer,
+                         bodyLayer, chestLayer] {
+            bodyPart.removeAllAnimations()
+            bodyPart.transform = CATransform3DIdentity
+            bodyPart.removeFromSuperlayer()
+        }
         headView.image = nil
         headView.removeFromSuperview()
         highlightLayer.removeFromSuperlayer()
@@ -374,6 +394,7 @@ final class CatPawView: UIView {
             x: centerX - headImageSize.width / 2, y: 0,
             width: headImageSize.width,
             height: headImageSize.height)
+        layoutBody(palette: palette)
         let padColor = UIColor(red: 1.0, green: 0.62,
                                blue: 0.70, alpha: 1).cgColor
         for (arm, pad, sheen, fur, side) in [
@@ -413,6 +434,43 @@ final class CatPawView: UIView {
             red: 1.0, green: 0.45, blue: 0.62, alpha: 1).cgColor
         highlightLayer.opacity = 0
         layoutPupils()
+    }
+
+    /// Loaf body tucked under the chin: a wide round
+    /// ellipse (56x28, y 32...60) in the style's body
+    /// color with the artwork's dark outline, a pale
+    /// chest patch, and a tail curling up the right
+    /// side (dark under-stroke + body-color stroke).
+    /// Static paths; ducking sinks them with the head.
+    private func layoutBody(palette: CatPawStyle.Palette) {
+        let outline = UIColor(red: 0.23, green: 0.16,
+                              blue: 0.13, alpha: 1)
+        bodyLayer.path = UIBezierPath(ovalIn: CGRect(
+            x: centerX - 28, y: 32, width: 56,
+            height: 28)).cgPath
+        bodyLayer.fillColor = palette.body.cgColor
+        bodyLayer.strokeColor = outline.cgColor
+        bodyLayer.lineWidth = 1.8
+        chestLayer.path = UIBezierPath(ovalIn: CGRect(
+            x: centerX - 13, y: 40, width: 26,
+            height: 20)).cgPath
+        chestLayer.fillColor = palette.muzzle.cgColor
+        chestLayer.strokeColor = nil
+        let tail = UIBezierPath()
+        tail.addArc(withCenter: CGPoint(x: centerX + 26,
+                                        y: 49),
+                    radius: 9, startAngle: -1.35,
+                    endAngle: 2.6, clockwise: true)
+        tailOutlineLayer.path = tail.cgPath
+        tailOutlineLayer.fillColor = nil
+        tailOutlineLayer.strokeColor = outline.cgColor
+        tailOutlineLayer.lineWidth = 7.5
+        tailOutlineLayer.lineCap = .round
+        tailLayer.path = tail.cgPath
+        tailLayer.fillColor = nil
+        tailLayer.strokeColor = palette.paw.cgColor
+        tailLayer.lineWidth = 5
+        tailLayer.lineCap = .round
     }
 
     /// Pupil/highlight paths in head-image coordinates
@@ -638,6 +696,13 @@ final class CatPawView: UIView {
         duckAnimation.toValue = duckSink
         headView.layer.removeAnimation(forKey: "duck")
         headView.layer.add(duckAnimation, forKey: "duck")
+        for bodyPart in [tailOutlineLayer, tailLayer,
+                         bodyLayer, chestLayer] {
+            bodyPart.transform = CATransform3DMakeTranslation(
+                0, duckSink, 0)
+            bodyPart.removeAnimation(forKey: "duck")
+            bodyPart.add(duckAnimation, forKey: "duck")
+        }
         fadeAnimation.fromValue = 1
         fadeAnimation.toValue = 0
         for arm in [leftArmLayer, rightArmLayer,
@@ -674,6 +739,12 @@ final class CatPawView: UIView {
         duckAnimation.duration = 0.16
         headView.layer.removeAnimation(forKey: "duck")
         headView.layer.add(duckAnimation, forKey: "duck")
+        for bodyPart in [tailOutlineLayer, tailLayer,
+                         bodyLayer, chestLayer] {
+            bodyPart.transform = CATransform3DIdentity
+            bodyPart.removeAnimation(forKey: "duck")
+            bodyPart.add(duckAnimation, forKey: "duck")
+        }
         duckAnimation.duration = 0.35
     }
 
@@ -694,17 +765,16 @@ final class CatPawView: UIView {
                                      by: 1.35).cgColor
         sheen.strokeColor = nil
         sheen.opacity = 0.45
-        // Soft downy halo, not stubble: a slightly wider
-        // pale copy under the arm, feathered by its own
-        // blurred shadow (user: fluffy means soft down,
-        // no jagged fur texture).
+        // Soft downy halo, not stubble -- and no shadow:
+        // the blurred shadow read as a black smudge
+        // around the arm on device (user). Just a wider
+        // pale copy under the arm, low alpha, no shadow
+        // at all; softness from the sheen + pale edge.
         let halo = Self.shade(palette.paw, by: 1.45)
-        fur.fillColor = halo.withAlphaComponent(0.35).cgColor
+        fur.fillColor = halo.withAlphaComponent(0.18).cgColor
         fur.strokeColor = nil
-        fur.shadowColor = halo.cgColor
-        fur.shadowRadius = 3
-        fur.shadowOpacity = 0.8
-        fur.shadowOffset = .zero
+        fur.shadowOpacity = 0
+        fur.shadowRadius = 0
     }
 
     /// Multiply (by < 1) or lift toward white (by > 1)
@@ -766,7 +836,7 @@ final class CatPawView: UIView {
         for i in 1...24 {
             let angle = baseAngle
                 - CGFloat(i) / 24 * .pi
-            let r = 4.7 * f.scale + inflate
+            let r = 5.6 * f.scale + inflate
             points.append(CGPoint(
                 x: paw.x + cos(angle) * r,
                 y: paw.y + sin(angle) * r))
@@ -827,18 +897,20 @@ final class CatPawView: UIView {
                        inflate: 1.6 * f.scale)
     }
 
-    /// Pink pads on the paw ball: one main pad plus
-    /// three toe beans above it.
+    /// Pink pads on the round paw ball: one big main
+    /// pad plus three separated toe beans above it,
+    /// all clearly readable at display size (user:
+    /// blunt round paw, no pointy tip, distinct toes).
     private func padPath(at paw: CGPoint,
                          scale: CGFloat = 1) -> UIBezierPath {
         let path = UIBezierPath(ovalIn: CGRect(
-            x: paw.x - 2.2 * scale, y: paw.y - 0.2 * scale,
-            width: 4.4 * scale, height: 3.6 * scale))
-        for dx in [CGFloat(-2.8), 0, 2.8] {
+            x: paw.x - 2.6 * scale, y: paw.y + 0.4 * scale,
+            width: 5.2 * scale, height: 4.2 * scale))
+        for dx in [CGFloat(-3.4), 0, 3.4] {
             path.append(UIBezierPath(ovalIn: CGRect(
-                x: paw.x + (dx - 1.0) * scale,
-                y: paw.y - 3.9 * scale,
-                width: 2 * scale, height: 2.5 * scale)))
+                x: paw.x + (dx - 1.3) * scale,
+                y: paw.y - 4.6 * scale,
+                width: 2.6 * scale, height: 3.2 * scale)))
         }
         return path
     }
