@@ -242,6 +242,25 @@ final class KeyboardViewController: UIInputViewController {
     private var rerankGeneration = 0
 private var rerankWork: DispatchWorkItem?
     private var lastRerankAt = Date.distantPast
+    private var lastModelAssocAt = Date.distantPast
+    private var modelAssocWork: DispatchWorkItem?
+    private var lastLLMPredictionAt = Date.distantPast
+    private var lastClipboardPollAt = Date.distantPast
+
+    /// Heat tiers (2026-12-15, phone hot while typing):
+    /// fair already throttles -- waiting for serious meant
+    /// sustained inference + radio kept it at fair forever.
+    /// Nothing is cut: every lane still runs, just less
+    /// often. Low Power Mode counts as fair.
+    private var heatTier: Int {
+        switch ProcessInfo.processInfo.thermalState {
+        case .serious, .critical: return 2
+        case .fair: return 1
+        default:
+            return ProcessInfo.processInfo.isLowPowerModeEnabled
+                ? 1 : 0
+        }
+    }
     private var lastRerankSignature = ""
     private var pendingRerank: (buffer: String, order: [String])?
     /// Last applied rerank that changed the top: winner text
@@ -865,7 +884,15 @@ private var rerankWork: DispatchWorkItem?
         // ~10%). Each tick only compares changeCount unless
         // the pasteboard actually changed.
         clipboardTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            self?.pollClipboard()
+            guard let self else { return }
+            // Heat: poll less often when warm (notification
+            // path below stays instant). 0.5s tick kept so
+            // cooling down restores the fast poll by itself.
+            let interval = [0.5, 2.0, 5.0][self.heatTier]
+            guard Date().timeIntervalSince(
+                self.lastClipboardPollAt) >= interval else { return }
+            self.lastClipboardPollAt = Date()
+            self.pollClipboard()
         }
         // Near-instant path when the system delivers the
         // notification inside the extension; the timer above
@@ -4786,7 +4813,9 @@ private var rerankWork: DispatchWorkItem?
             // typing through; cloud-dictionary words merge late by design
             // and a request per short pause is sustained radio
             // load while typing.
-            try? await Task.sleep(nanoseconds: 400_000_000)
+            let debounceMs: UInt64 = [400, 1000, 2000][self?.heatTier ?? 0]
+            try? await Task.sleep(
+                nanoseconds: debounceMs * 1_000_000)
             // A newer buffer cancels this task; the generation
             // and buffer are re-checked on the main actor when
             // the response lands.
@@ -4917,7 +4946,11 @@ private var rerankWork: DispatchWorkItem?
         // fine. Within the interval only the latest buffer's
         // work item survives (cancel above).
         let sinceLast = Date().timeIntervalSince(lastRerankAt)
-        let delay = max(0.12, 0.8 - sinceLast)
+        // Heat: fair stretches the minimum interval to 2s
+        // (serious already skips inference in runRerank).
+        let minInterval = [0.8, 2.0, 2.0][heatTier]
+        let debounce = [0.12, 0.25, 0.25][heatTier]
+        let delay = max(debounce, minInterval - sinceLast)
         DispatchQueue.main.asyncAfter(deadline: .now() + delay,
                                       execute: work)
     }
@@ -5647,7 +5680,9 @@ private var rerankWork: DispatchWorkItem?
         sentenceTask = Task { [weak self] in
             // 350ms: long enough to skip mid-typing buffers, short
             // enough that the sentence lands while still composing.
-            try? await Task.sleep(nanoseconds: 350_000_000)
+            let debounceMs: UInt64 = [350, 900, 1800][self?.heatTier ?? 0]
+            try? await Task.sleep(
+                nanoseconds: debounceMs * 1_000_000)
             guard !Task.isCancelled else { return }
             let pinyin = PinyinDisplay.fullPinyin(for: snapshot)
             guard let sentence = try? await LLMClient.sentence(
@@ -6005,6 +6040,8 @@ private var rerankWork: DispatchWorkItem?
     /// a snapshot there; streamed words from the undone press
     /// must not land in it afterwards).
     private func invalidateLLMPrediction() {
+        modelAssocWork?.cancel()
+        modelAssocWork = nil
         llmGeneration += 1
         llmTask?.cancel()
         llmTask = nil
@@ -6107,6 +6144,28 @@ private var rerankWork: DispatchWorkItem?
         // inside scheduleLLMPrediction.
         guard let context = associationContext(limit: 28)
         else { return }
+        // Heat: local phrase decode is ~120ms of ANE/CPU
+        // per commit. When warm, space decodes out; the
+        // delayed re-run recomputes context, so a stale
+        // context never decodes. Cached phrases and the
+        // learned-bigram lane are unaffected.
+        let assocInterval = [0.0, 2.5, 5.0][heatTier]
+        let sinceAssoc = Date().timeIntervalSince(lastModelAssocAt)
+        if assocInterval > 0, sinceAssoc < assocInterval,
+           modelAssocCache[context] == nil {
+            modelAssocWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.scheduleAssociations()
+            }
+            modelAssocWork = work
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + (assocInterval - sinceAssoc),
+                execute: work)
+            // Cloud prediction runs on the delayed re-run
+            // too: one merged wakeup instead of two.
+            return
+        }
+        modelAssocWork?.cancel()
         scheduleLLMPrediction()
         guard localRerankEnabled, hasFullAccess,
               ModelInstaller.hasStepModel else { return }
@@ -6119,6 +6178,7 @@ private var rerankWork: DispatchWorkItem?
         }
         modelAssocGeneration += 1
         let generation = modelAssocGeneration
+        lastModelAssocAt = Date()
         VimeMLReranker.shared.predictPhrases(
             context: context
         ) { [weak self] phrases in
@@ -6215,7 +6275,21 @@ private var rerankWork: DispatchWorkItem?
         let generation = llmGeneration
         llmTask?.cancel()
         llmTask = Task { [weak self] in
-            guard !Task.isCancelled else { return }
+            // Heat: cloud prediction fired on every commit,
+            // keeping the radio awake. Warm: debounce and
+            // space requests out (streaming still lands
+            // word by word once it starts).
+            let tier = self?.heatTier ?? 0
+            if tier > 0 {
+                let spacing = [0.0, 3.0, 6.0][tier]
+                let since = Date().timeIntervalSince(
+                    self?.lastLLMPredictionAt ?? .distantPast)
+                let wait = max(0.6, spacing - since)
+                try? await Task.sleep(
+                    nanoseconds: UInt64(wait * 1_000_000_000))
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.lastLLMPredictionAt = Date()
             let suggestions = (try? await LLMClient.predictStream(
                 context: context, config: config) { [weak self] word in
                 Task { @MainActor in
