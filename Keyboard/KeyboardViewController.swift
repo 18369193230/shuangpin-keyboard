@@ -4511,12 +4511,37 @@ private var rerankWork: DispatchWorkItem?
     /// cancels the pending sweep, so it never lands in
     /// the typing path.
     private func scheduleIdleArenaRelief() {
-        idleReliefWork?.cancel()
+        // Arm once, never cancel-and-reschedule per
+        // keystroke: scheduleCandidateRefresh calls this
+        // on every key, so the old cancel+4s pattern meant
+        // a long continuous session (2026-12-15 log:
+        // mem 47.8, frag 70.9, allocated 96 vs inUse 25)
+        // never reached the sweep, and a fire that found
+        // a non-empty buffer or the 30s throttle dropped
+        // the sweep entirely instead of re-arming.
+        guard idleReliefWork == nil else { return }
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.buffer.isEmpty,
-                  Date().timeIntervalSince(
-                      self.lastIdleRelief) >= 30 else { return }
-            self.lastIdleRelief = Date()
+            guard let self else { return }
+            self.idleReliefWork = nil
+            let now = Date()
+            let idleFor = now.timeIntervalSince(self.lastKeyAt)
+            if !self.buffer.isEmpty || idleFor < 4 {
+                self.scheduleIdleArenaRelief()
+                return
+            }
+            let sinceRelief = now.timeIntervalSince(
+                self.lastIdleRelief)
+            if sinceRelief < 30 {
+                self.scheduleIdleArenaRelief()
+                return
+            }
+            self.lastIdleRelief = now
+            // Trim-half rebuilds cache dictionary storage,
+            // unpinning fragmented arena pages that relief
+            // alone cannot return while live buckets are
+            // scattered through them. Idle-only, so the
+            // re-warm cost never lands in typing.
+            Engine.shared.trimCaches()
             malloc_zone_pressure_relief(nil, 0)
         }
         idleReliefWork = work
