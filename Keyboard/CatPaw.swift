@@ -91,13 +91,20 @@ final class CatPawView: UIView {
     /// their shape). Both rotate rigidly from the
     /// shoulder -- no bending, no whip (user).
     private let patArmLayer = CALayer()
-    /// Rounded shoulder cap for the pat arm only: the
-    /// shaft slice starts mid-arm, so stretched out its
-    /// root showed a flat cut edge in front of the
-    /// belly (user 2026-12-15). The arm artwork's own
-    /// rounded top, unstretched, sits over the root
-    /// and turns with the arm; resting legs unchanged.
-    private let patCapLayer = CALayer()
+    /// The pat shaft draws BEHIND the cat image, in
+    /// its own container under the duck clip, so the
+    /// arm grows out of the body silhouette: the
+    /// shoulder origin sits inside the trapezoid and
+    /// the body covers the shaft's flat root and its
+    /// outline where they cross (user 2026-12-15:
+    /// a rounded cap in front of the belly still
+    /// read as pasted on, not one with the body).
+    /// Only the part outside the silhouette shows,
+    /// meeting the body's own outline. The paw tip
+    /// and the resting legs stay in front (resting
+    /// pose user-approved, unchanged). The container
+    /// sinks/rises with the duck like armContainer.
+    private let patShaftContainer = CALayer()
     private let patPawLayer = CALayer()
     /// Resting short arms, index 0 = left, 1 = right,
     /// same two-slice artwork as the pat arm. The
@@ -120,8 +127,6 @@ final class CatPawView: UIView {
     private let pawPositionAnimation = CAKeyframeAnimation(
         keyPath: "position")
     private let pawAngleAnimation = CAKeyframeAnimation(
-        keyPath: "transform.rotation.z")
-    private let capAngleAnimation = CAKeyframeAnimation(
         keyPath: "transform.rotation.z")
     private let flashAnimation = CAKeyframeAnimation(keyPath: "opacity")
     /// Idle-duck clip: one reused container holding the
@@ -193,6 +198,15 @@ final class CatPawView: UIView {
     private func shoulder(side: CGFloat) -> CGPoint {
         CGPoint(x: centerX + side * 9, y: 44)
     }
+    /// Pat shoulder: deeper inside the trapezoid
+    /// (half-width ~10.5pt at y=44-46) than the
+    /// resting shoulder, so the whole shaft root
+    /// hides behind the body and the arm emerges
+    /// through the silhouette edge -- one with the
+    /// body, no root outline on the belly.
+    private func patShoulder(side: CGFloat) -> CGPoint {
+        CGPoint(x: centerX + side * 7, y: 45)
+    }
     private func restingPaw(side: CGFloat) -> CGPoint {
         CGPoint(x: centerX + side * 12.5, y: 52)
     }
@@ -221,8 +235,7 @@ final class CatPawView: UIView {
         for animation in [armLengthAnimation,
                           armAngleAnimation,
                           pawPositionAnimation,
-                          pawAngleAnimation,
-                          capAngleAnimation] {
+                          pawAngleAnimation] {
             animation.keyTimes = keyTimes
             animation.duration = 0.3
             animation.timingFunctions = [
@@ -271,23 +284,25 @@ final class CatPawView: UIView {
             headView.image = Self.loadHead(style: style)
             let arm = Self.loadArm(style: style)?.cgImage
             patArmLayer.contents = arm
-            patCapLayer.contents = arm
             patPawLayer.contents = arm
             for layer in restArmLayers + restPawLayers {
                 layer.contents = arm
             }
         }
         if headView.superview == nil {
-            // Flash under everything, then the cat,
-            // then the arms IN FRONT of the body:
+            // Flash under everything, then the pat
+            // shaft BEHIND the cat (shoulder hidden
+            // in the body silhouette, arm grows out
+            // of it), then the cat, then the resting
+            // legs and paw tip IN FRONT of the body:
             // front legs over the belly sides, never
             // behind it (user 2026-12-15).
             layer.addSublayer(highlightLayer)
+            patShaftContainer.addSublayer(patArmLayer)
+            layer.addSublayer(patShaftContainer)
             for layer in restArmLayers + restPawLayers {
                 armContainer.addSublayer(layer)
             }
-            armContainer.addSublayer(patArmLayer)
-            armContainer.addSublayer(patCapLayer)
             armContainer.addSublayer(patPawLayer)
             addSubview(duckClipView)
             duckClipView.addSubview(headView)
@@ -309,7 +324,6 @@ final class CatPawView: UIView {
         idleWork = nil
         patGeneration += 1
         patArmLayer.removeAllAnimations()
-        patCapLayer.removeAllAnimations()
         patPawLayer.removeAllAnimations()
         for layer in restArmLayers + restPawLayers {
             layer.removeAllAnimations()
@@ -319,13 +333,15 @@ final class CatPawView: UIView {
         armContainer.removeAllAnimations()
         armContainer.transform = CATransform3DIdentity
         armContainer.removeFromSuperlayer()
+        patShaftContainer.removeAllAnimations()
+        patShaftContainer.transform = CATransform3DIdentity
+        patShaftContainer.removeFromSuperlayer()
         highlightLayer.removeAllAnimations()
         headView.layer.removeAllAnimations()
         duckClipView.layer.removeAllAnimations()
         isDucked = false
         headView.transform = .identity
         patArmLayer.opacity = 1
-        patCapLayer.opacity = 1
         patPawLayer.opacity = 1
         pupilGroup.removeAllAnimations()
         pupilGroup.removeFromSuperlayer()
@@ -335,7 +351,6 @@ final class CatPawView: UIView {
         gazeOffset = .zero
         headView.image = nil
         patArmLayer.contents = nil
-        patCapLayer.contents = nil
         patPawLayer.contents = nil
         for layer in restArmLayers + restPawLayers {
             layer.contents = nil
@@ -345,7 +360,6 @@ final class CatPawView: UIView {
         duckClipView.removeFromSuperview()
         highlightLayer.removeFromSuperlayer()
         patArmLayer.removeFromSuperlayer()
-        patCapLayer.removeFromSuperlayer()
         patPawLayer.removeFromSuperlayer()
         builtWidth = 0
         isHidden = true
@@ -370,22 +384,9 @@ final class CatPawView: UIView {
         patArmLayer.contentsGravity = .resize
         patArmLayer.anchorPoint = CGPoint(x: 0.5, y: 0)
         patArmLayer.isHidden = true
-        // Shoulder cap: top 24px of the 303px arm art
-        // (rounded cap reaches full width at ~20px),
-        // shown unstretched at arm width, so its
-        // height is 8*24/48=4pt with the shoulder
-        // point 20/24 down it -- the dome extends
-        // ~3.3pt back over the belly and 0.7pt
-        // overlaps the shaft, hiding the flat root.
-        patCapLayer.contentsRect = CGRect(
-            x: 0, y: 0, width: 1, height: 24.0 / 303)
-        patCapLayer.contentsGravity = .resize
-        patCapLayer.anchorPoint = CGPoint(
-            x: 0.5, y: 20.0 / 24)
-        patCapLayer.bounds = CGRect(
-            x: 0, y: 0, width: armWidth,
-            height: armWidth * 24 / 48)
-        patCapLayer.isHidden = true
+        // No shoulder cap: the shaft root sits behind
+        // the body silhouette (patShaftContainer under
+        // the cat image), so the flat cut never shows.
         patPawLayer.contentsRect = CGRect(
             x: 0, y: 0.70, width: 1, height: 0.30)
         patPawLayer.contentsGravity = .resize
@@ -520,7 +521,7 @@ final class CatPawView: UIView {
         let target = CGPoint(x: keyFrame.midX, y: keyFrame.midY)
         lookAt(keyCenter: target)
         let side: CGFloat = target.x < centerX ? -1 : 1
-        let origin = shoulder(side: side)
+        let origin = patShoulder(side: side)
         let rest = restingPaw(side: side)
         // Redirect from wherever the paw currently is: the
         // presentation path's endpoint is not readable, so
@@ -541,7 +542,6 @@ final class CatPawView: UIView {
         patSide = side
         layoutRestingArms()
         patArmLayer.isHidden = false
-        patCapLayer.isHidden = false
         patPawLayer.isHidden = false
 
         // Rigid arm: rotate from the shoulder to point
@@ -564,18 +564,27 @@ final class CatPawView: UIView {
         // gap opens at the join; the paw slice's colored
         // top overlaps it in the same color.
         let pawH = armWidth * pawAspect
+        // Retracted shaft length from the buried pat
+        // shoulder to the resting paw (pose()'s 14pt
+        // floor is for key targets, not the rest
+        // pose): the visible stub outside the body
+        // silhouette matches the resting leg it
+        // swaps back to.
+        let patRestLength = hypot(rest.x - origin.x,
+                                  rest.y - origin.y)
+            + pawH * 0.2
         patArmLayer.position = origin
         patArmLayer.bounds = CGRect(
             x: 0, y: 0, width: armWidth,
-            height: restShaftLength)
+            height: patRestLength)
         patArmLayer.transform = CATransform3DMakeRotation(
             restPose.angle, 0, 0, 1)
         armLengthAnimation.values = [
             inFlight ? startPose.length + pawH * 0.2
-                : restShaftLength,
+                : patRestLength,
             targetPose.length + pawH * 0.2,
             targetPose.length + pawH * 0.2,
-            restShaftLength,
+            patRestLength,
         ]
         patArmLayer.removeAnimation(forKey: "patLength")
         patArmLayer.add(armLengthAnimation,
@@ -586,13 +595,6 @@ final class CatPawView: UIView {
         ]
         patArmLayer.removeAnimation(forKey: "patAngle")
         patArmLayer.add(armAngleAnimation,
-                        forKey: "patAngle")
-        patCapLayer.position = origin
-        patCapLayer.transform = CATransform3DMakeRotation(
-            restPose.angle, 0, 0, 1)
-        capAngleAnimation.values = armAngleAnimation.values
-        patCapLayer.removeAnimation(forKey: "patAngle")
-        patCapLayer.add(capAngleAnimation,
                         forKey: "patAngle")
         patPawLayer.position = rest
         patPawLayer.transform = CATransform3DMakeRotation(
@@ -627,7 +629,6 @@ final class CatPawView: UIView {
             guard let self, self.patGeneration == generation
             else { return }
             self.patArmLayer.isHidden = true
-            self.patCapLayer.isHidden = true
             self.patPawLayer.isHidden = true
             // Hand shortens back beside the body, never
             // vanishes (user 2026-12-15).
@@ -669,7 +670,7 @@ final class CatPawView: UIView {
         // Arms fade out over the same span.
         fadeAnimation.fromValue = 1
         fadeAnimation.toValue = 0
-        for arm in [patArmLayer, patCapLayer, patPawLayer]
+        for arm in [patArmLayer, patPawLayer]
             + restArmLayers + restPawLayers {
             arm.opacity = 0
             arm.removeAnimation(forKey: "duckFade")
@@ -683,10 +684,18 @@ final class CatPawView: UIView {
         sink.duration = 0.6
         sink.timingFunction = CAMediaTimingFunction(
             name: .linear)
-        armContainer.transform = CATransform3DMakeTranslation(
-            0, duckSink, 0)
-        armContainer.removeAnimation(forKey: "duckSink")
-        armContainer.add(sink, forKey: "duckSink")
+        // Both arm containers sink with the head:
+        // resting legs/paw in front, pat shaft
+        // behind the body.
+        for container in [armContainer,
+                          patShaftContainer] {
+            container.transform =
+                CATransform3DMakeTranslation(
+                    0, duckSink, 0)
+            container.removeAnimation(
+                forKey: "duckSink")
+            container.add(sink, forKey: "duckSink")
+        }
         UIView.animate(
             withDuration: 0.6, delay: 0,
             options: [.curveLinear,
@@ -705,7 +714,7 @@ final class CatPawView: UIView {
         idleWork = nil
         guard isDucked else { return }
         isDucked = false
-        for arm in [patArmLayer, patCapLayer, patPawLayer]
+        for arm in [patArmLayer, patPawLayer]
             + restArmLayers + restPawLayers {
             arm.removeAnimation(forKey: "duckFade")
             arm.opacity = 1
@@ -718,9 +727,13 @@ final class CatPawView: UIView {
         rise.duration = 0.25
         rise.timingFunction = CAMediaTimingFunction(
             name: .easeOut)
-        armContainer.transform = CATransform3DIdentity
-        armContainer.removeAnimation(forKey: "duckSink")
-        armContainer.add(rise, forKey: "duckSink")
+        for container in [armContainer,
+                          patShaftContainer] {
+            container.transform = CATransform3DIdentity
+            container.removeAnimation(
+                forKey: "duckSink")
+            container.add(rise, forKey: "duckSink")
+        }
         UIView.animate(
             withDuration: 0.25, delay: 0,
             options: [.curveEaseOut,
