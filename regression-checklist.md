@@ -95,3 +95,4 @@
 - arena 句子边界扫（2026-12-15 长用 mem46/peak56.8/frag69.6/vc=5）：提交清空 buffer 时 next runloop 扫（30 秒节流、不进按键路径），连续使用停顿 <4 秒也须定期归还；teardown 须清 per-VC 缓存（stripWidth/cloudTitle/llm/sentence/calc/llmConfig），保留 VC 不得常驻缓存钉页；长用 mem/frag 对照 46.0/69.6 降
 - 发热降频（2026-12-15 手机发烫）：thermal fair 起降频（低电量模式算 fair），serious 更狠；rerank 最小间隔 0.8->2.0s、本地联想解码间隔 2.5/5s（延迟重跑重算 context，缓存联想不受影响）、云端词库防抖 400->1000/2000ms、云端整句 350->900/1800ms、云端大模型联想防抖+间隔 3/6s、剪贴板轮询 0.5->2/5s（通知路径仍即时）；功能不砍、凉下来自动恢复，thermal 不得长期 fair，联想/云端仍出
 - 猫缩回动画（2026-12-15 用户视频）：停手 1.2 秒身子须逐渐下沉藏到 T/Y 键后，不得一帧突然藏完；裁剪线固定 y=57 不动画、整猫 0.6 秒匀速下沉，铃铛/下巴/嘴巴/鼻子/眼睛逐次没入键面（裁剪高度跟着缩会把部位消失挤到最后几帧），按键唤醒冒头拍键无延迟
+- trimHalf 真半裁（2026-12-15 长用 mem55.3/peak59/frag71.5/vc=7/candBtn108）：HalfEvictingCache.trimHalf 须按实际常驻量半裁，不得按 limit/2（seg360/1500 等未满缓存旧版空转）；gram fragmentCache 同理；句子边界扫节流 8 秒且先 drain candidateQueue；sweep 时展开池只留 32 按钮+清 expandFullCache；长用 mem/frag 对照 55.3/71.5 降、candBtn 回落

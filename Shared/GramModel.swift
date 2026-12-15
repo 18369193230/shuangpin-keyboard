@@ -370,8 +370,10 @@ final class GramModel {
         snapshotLock.lock()
         if full {
             fragmentCache = [:]
-        } else if fragmentCache.count
-                      > Self.fragmentCacheLimit / 2 {
+        } else if fragmentCache.count > 0 {
+            // Halve resident entries even below limit/2:
+            // the old gate made the sweep a no-op in the
+            // common case (same bug as Engine trimHalf).
             let drop = fragmentCache.count / 2
             for key in Array(fragmentCache.keys.prefix(drop)) {
                 fragmentCache[key] = nil

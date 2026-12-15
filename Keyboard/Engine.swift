@@ -190,7 +190,13 @@ private struct HalfEvictingCache<Value> {
     /// keeps the warm half, returns the rest to the arena
     /// for malloc_zone_pressure_relief to hand back.
     mutating func trimHalf() {
-        evictOldestHalf()
+        // Halve what is actually resident, not the limit:
+        // most caches sit below limit/2 in a long session
+        // (seg 360/1500, corr 255/1000 in the 2026-12-15
+        // mem 55.3 log), so evicting down to limit/2 was
+        // a no-op and the sweep returned nothing.
+        evictOldestHalf(target: storage.count / 2,
+                        byteTarget: totalCost / 2)
         // Rebuild storage/order at the trimmed size:
         // dictionary buckets and the order array keep
         // their peak capacity after eviction, so a cache
@@ -202,9 +208,11 @@ private struct HalfEvictingCache<Value> {
         order = Array(order)
     }
 
-    private mutating func evictOldestHalf() {
-        let target = limit / 2
-        let byteTarget = byteLimit / 2
+    private mutating func evictOldestHalf(
+        target: Int? = nil, byteTarget: Int? = nil
+    ) {
+        let target = target ?? limit / 2
+        let byteTarget = byteTarget ?? byteLimit / 2
         var consumed = 0
         while (storage.count > target || totalCost > byteTarget),
               consumed < order.count {

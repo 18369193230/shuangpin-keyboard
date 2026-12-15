@@ -4578,7 +4578,7 @@ private var rerankWork: DispatchWorkItem?
             }
             let sinceRelief = now.timeIntervalSince(
                 self.lastIdleRelief)
-            if sinceRelief < 30 {
+            if sinceRelief < 8 {
                 self.scheduleIdleArenaRelief()
                 return
             }
@@ -4600,7 +4600,19 @@ private var rerankWork: DispatchWorkItem?
         Engine.shared.trimCaches()
         stripWidthCache.removeAll()
         cloudTitleCache.removeAll()
-        trimExpandPoolsToQuota()
+        // Expand pool is reuse, not residence: at sweep
+        // time keep only a strip-sized warm set (device
+        // candBtn 108 in the mem 55.3 log, pool quota 96
+        // plus strip). Next expansion re-pools on demand,
+        // chunked, so no typing-path cost.
+        if !candidateExpanded {
+            if expandButtonPool.count > 32 {
+                expandButtonPool.removeLast(
+                    expandButtonPool.count - 32)
+            }
+            expandFullCache = []
+            expandFullCacheKey = ""
+        }
         GramModel.shared.trimFragmentCache(full: false)
         malloc_zone_pressure_relief(nil, 0)
     }
@@ -4615,14 +4627,25 @@ private var rerankWork: DispatchWorkItem?
     /// natural boundary: sweep on the next runloop
     /// (never in the key path), at most once per 30s.
     private func scheduleCommitArenaRelief() {
+        // 8s, not 30s: at 30s a continuous chat burst
+        // re-grows the arena to its peak between sweeps
+        // and every log sample lands on the peak (mem
+        // 55.3/peak 59, allocated 108 vs inUse 36.6).
+        // Sentence boundaries are frequent and the sweep
+        // is next-runloop, off the key path.
         guard Date().timeIntervalSince(lastIdleRelief)
-            >= 30 else { return }
-        DispatchQueue.main.async { [weak self] in
-            guard let self,
-                  Date().timeIntervalSince(
-                      self.lastIdleRelief) >= 30
-            else { return }
-            self.performArenaRelief()
+            >= 8 else { return }
+        // Drain candidateQueue first: relief while a
+        // compute is in flight cannot return pages its
+        // transients still pin.
+        candidateQueue.async { [weak self] in
+            DispatchQueue.main.async {
+                guard let self,
+                      Date().timeIntervalSince(
+                          self.lastIdleRelief) >= 8
+                else { return }
+                self.performArenaRelief()
+            }
         }
     }
 

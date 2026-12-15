@@ -208,3 +208,16 @@ key p95 ≤1.5ms、strip p95 ≤4ms。超线先查档位（tier 行）与池（c
     钉页。不砍功能、不调配额。验证：长用 mem/frag
     对照 46.0/69.6 降，peak 不再 56 量级，打字 p95
     不变。
+18. trimHalf 空转（2026-12-15，1.1.33 长用 mem55.3/
+    peak59/frag71.5/vc=7/candBtn108/allocated108 vs
+    inUse36.6）：HalfEvictingCache.trimHalf 淘汰到
+    limit/2，而长用缓存多在 limit/2 以下（seg360/1500、
+    corr255/1000、cand131/250），扫等于没扫；gram
+    fragmentCache 同门。改按实际常驻量半裁。句子边界
+    扫节流 30→8 秒（30 秒内 arena 涨回峰值、日志永远
+    采在峰上）且先 drain candidateQueue 再 relief
+    （in-flight 计算的临时分配钉页）；sweep 时展开池
+    只留 32 按钮并清 expandFullCache（池配额 96 是
+    复用上限不是常驻目标）。不砍功能。验证：长用
+    mem/frag 对照 55.3/71.5 降、candBtn 回落、打字
+    p95 不变。
