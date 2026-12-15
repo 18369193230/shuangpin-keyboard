@@ -76,18 +76,20 @@ final class CatPawView: UIView {
 
     private let headView = UIImageView()
     private let highlightLayer = CAShapeLayer()
-    /// Resting arms: short arms stay visible at both
-    /// sides of the body (user 2026-12-15: after a pat
-    /// the hand must not vanish, it shortens and stops
-    /// beside the body). The pat arm is the
-    /// supplied arm image in two slices of the same
-    /// bitmap: shaft (straight middle section,
-    /// stretches along its length) under the cat image
-    /// so its rounded top hides behind the body,
-    /// paw tip (bottom 36%, never stretched, so the
-    /// white paw and toe lines keep their shape) over
-    /// it. Both rotate rigidly from the shoulder --
-    /// no bending, no whip (user).
+    /// Resting arms: short front legs stay visible in
+    /// FRONT of the belly at both its sides (user
+    /// 2026-12-15: after a pat the hand must not
+    /// vanish, it shortens and stops beside the body;
+    /// and legs do not go behind the belly -- with
+    /// the arm layers under the cat image only the
+    /// paw tips peeked out below the body). The pat
+    /// arm is the supplied arm image in two slices of
+    /// the same bitmap: shaft (straight middle
+    /// section, stretches along its length) and paw
+    /// tip (bottom 30%, the pale sock paw, never
+    /// stretched, so the paw and toe lines keep
+    /// their shape). Both rotate rigidly from the
+    /// shoulder -- no bending, no whip (user).
     private let patArmLayer = CALayer()
     private let patPawLayer = CALayer()
     /// Resting short arms, index 0 = left, 1 = right,
@@ -159,27 +161,36 @@ final class CatPawView: UIView {
     private let idleDelay: TimeInterval = 1.2
     /// Pat arm display width (user: paw not so thick,
     /// thinned from 11); paw slice height/width ratio
-    /// from the artwork (0.36*303px over 48px).
+    /// from the artwork (bottom 30%: 0.30*303px over
+    /// 48px). Cropping the slice at the sock paw
+    /// (pale fur starts ~72% down the arm image)
+    /// keeps its top off the chin/collar now that
+    /// the arms draw in front of the body.
     private let armWidth: CGFloat = 8
-    private let pawAspect: CGFloat = 0.36 * 303 / 48
+    private let pawAspect: CGFloat = 0.30 * 303 / 48
+    /// Resting paw display height: shorter than the
+    /// pat paw so the parked leg reads as a short
+    /// front leg on the belly, top at the collar,
+    /// tip just over the keyboard edge.
+    private let restPawHeight: CGFloat = 12
 
-    /// Shoulder sits inside the trapezoid body (body
-    /// spans x offsets about +-10pt at y=43, +-11.4pt
-    /// at its y=50 bottom), tucked in so the arm
-    /// image's rounded top cap stays hidden behind
-    /// the body and the arm reads as stretching out
-    /// from the body's side; resting paw sits just
-    /// outside the body's bottom corner.
+    /// Shoulder sits on the trapezoid body front
+    /// (body spans x offsets about +-11.4pt at its
+    /// y=50 bottom); resting paw parks at the body's
+    /// bottom corner, half over the belly and half
+    /// beside it, tip at y~54 over the keyboard
+    /// edge -- a front leg in front of the belly,
+    /// not hidden behind it (user 2026-12-15).
     private func shoulder(side: CGFloat) -> CGPoint {
-        CGPoint(x: centerX + side * 8, y: 43)
+        CGPoint(x: centerX + side * 9, y: 44)
     }
     private func restingPaw(side: CGFloat) -> CGPoint {
-        CGPoint(x: centerX + side * 12, y: 50)
+        CGPoint(x: centerX + side * 12.5, y: 52)
     }
-    /// Parked shaft length: the paw slice alone reads
-    /// as the short arm beside the body; a full-length
-    /// shaft overshoots past the paw like a leg.
-    private let restShaftLength: CGFloat = 5
+    /// Parked shaft length: shoulder to resting paw
+    /// is ~8.7pt; the shaft runs into the paw slice
+    /// so no gap opens at the join.
+    private let restShaftLength: CGFloat = 9
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -256,20 +267,19 @@ final class CatPawView: UIView {
             }
         }
         if headView.superview == nil {
-            // Flash under everything; pat arm next, UNDER
-            // the cat image so the shaft's top cap hides
-            // behind the body and the arm reads as
-            // stretching out from its side; paw tip over the
-            // shaft but still under the cat.
+            // Flash under everything, then the cat,
+            // then the arms IN FRONT of the body:
+            // front legs over the belly sides, never
+            // behind it (user 2026-12-15).
             layer.addSublayer(highlightLayer)
             for layer in restArmLayers + restPawLayers {
                 armContainer.addSublayer(layer)
             }
             armContainer.addSublayer(patArmLayer)
             armContainer.addSublayer(patPawLayer)
-            layer.addSublayer(armContainer)
             addSubview(duckClipView)
             duckClipView.addSubview(headView)
+            layer.addSublayer(armContainer)
             pupilGroup.addSublayer(pupilLayer)
             pupilGroup.addSublayer(highlightDotLayer)
             headView.layer.addSublayer(pupilGroup)
@@ -337,15 +347,15 @@ final class CatPawView: UIView {
         // Arm image slices (unit rects of arm-<style>):
         // shaft is the straight section only (the rounded
         // top cap stretched into a pointed ellipse beside
-        // the leg), its straight top edge hides behind
-        // the body; paw tip keeps its shape.
+        // the leg); paw tip is the sock paw and keeps
+        // its shape.
         patArmLayer.contentsRect = CGRect(
             x: 0, y: 0.10, width: 1, height: 0.68)
         patArmLayer.contentsGravity = .resize
         patArmLayer.anchorPoint = CGPoint(x: 0.5, y: 0)
         patArmLayer.isHidden = true
         patPawLayer.contentsRect = CGRect(
-            x: 0, y: 0.64, width: 1, height: 0.36)
+            x: 0, y: 0.70, width: 1, height: 0.30)
         patPawLayer.contentsGravity = .resize
         patPawLayer.anchorPoint = CGPoint(x: 0.5, y: 0.8)
         patPawLayer.bounds = CGRect(
@@ -361,7 +371,9 @@ final class CatPawView: UIView {
             layer.contentsRect = patPawLayer.contentsRect
             layer.contentsGravity = .resize
             layer.anchorPoint = CGPoint(x: 0.5, y: 0.8)
-            layer.bounds = patPawLayer.bounds
+            layer.bounds = CGRect(
+                x: 0, y: 0, width: armWidth,
+                height: restPawHeight)
         }
         layoutRestingArms()
         highlightLayer.fillColor = UIColor(
@@ -370,9 +382,10 @@ final class CatPawView: UIView {
         layoutPupils()
     }
 
-    /// Park both short arms beside the body: shoulder
-    /// inside the trapezoid, paw just outside its
-    /// bottom corner -- the pose a pat retracts to.
+    /// Park both short front legs in front of the
+    /// belly sides: shoulder on the trapezoid front,
+    /// paw at its bottom corner -- the pose a pat
+    /// retracts to.
     private func layoutRestingArms() {
         for (index, side) in [CGFloat(-1), 1].enumerated() {
             let origin = shoulder(side: side)
