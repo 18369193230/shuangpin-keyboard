@@ -4304,8 +4304,8 @@ private var rerankWork: DispatchWorkItem?
                     ? snapshot
                     : String(snapshot.prefix(filterSnapshot))
                 preparedFullKey = filterBuffer + "\u{1}"
-                    + previousWord + "\u{1}\(
-                        Engine.shared.dictionaryGeneration)"
+                    + previousWord + "\u{1}"
+                    + String(Engine.shared.dictionaryGeneration)
                 preparedFull = Engine.shared.fullCandidates(
                     for: filterBuffer,
                     previousWord: previousWord)
