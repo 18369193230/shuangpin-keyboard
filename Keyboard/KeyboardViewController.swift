@@ -1901,7 +1901,8 @@ private var rerankWork: DispatchWorkItem?
         // buttons are never handed out twice.
         var shownIndex = 0
         var buildExpandChunk: (() -> Void)!
-        buildExpandChunk = {
+        buildExpandChunk = { [weak self] in
+        guard let self else { return }
         let chunkEnd = min(shown.count, shownIndex + 60)
         while shownIndex < chunkEnd {
             let (offset, candidate) = shown[shownIndex]
