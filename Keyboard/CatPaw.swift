@@ -395,8 +395,6 @@ final class CatPawView: UIView {
             width: headImageSize.width,
             height: headImageSize.height)
         layoutBody(palette: palette)
-        let padColor = UIColor(red: 1.0, green: 0.62,
-                               blue: 0.70, alpha: 1).cgColor
         for (arm, pad, sheen, fur, side) in [
             (leftArmLayer, leftPadLayer, leftSheenLayer,
              leftFurLayer, CGFloat(-1)),
@@ -418,8 +416,11 @@ final class CatPawView: UIView {
                                scale: armFrame(
                                    from: shoulder(side: side),
                                    to: restingPaw(side: side)).scale).cgPath
-            pad.fillColor = padColor
-            pad.strokeColor = nil
+            pad.fillColor = palette.muzzle.cgColor
+            pad.strokeColor = UIColor(red: 0.23, green: 0.16,
+                                      blue: 0.13,
+                                      alpha: 1).cgColor
+            pad.lineWidth = 1.4
             pad.isHidden = false
         }
         styleArm(patArmLayer, sheen: patSheenLayer,
@@ -427,8 +428,11 @@ final class CatPawView: UIView {
         patArmLayer.isHidden = true
         patSheenLayer.isHidden = true
         patFurLayer.isHidden = true
-        patPadLayer.fillColor = padColor
-        patPadLayer.strokeColor = nil
+        patPadLayer.fillColor = palette.muzzle.cgColor
+        patPadLayer.strokeColor = UIColor(
+            red: 0.23, green: 0.16, blue: 0.13,
+            alpha: 1).cgColor
+        patPadLayer.lineWidth = 1.4
         patPadLayer.isHidden = true
         highlightLayer.fillColor = UIColor(
             red: 1.0, green: 0.45, blue: 0.62, alpha: 1).cgColor
@@ -757,9 +761,9 @@ final class CatPawView: UIView {
                           fur: CAShapeLayer,
                           palette: CatPawStyle.Palette) {
         arm.fillColor = palette.paw.cgColor
-        arm.strokeColor = Self.shade(palette.paw,
-                                     by: 0.80).cgColor
-        arm.lineWidth = 0.8
+        arm.strokeColor = UIColor(red: 0.23, green: 0.16,
+                                  blue: 0.13, alpha: 1).cgColor
+        arm.lineWidth = 1.2
         arm.lineJoin = .round
         sheen.fillColor = Self.shade(palette.paw,
                                      by: 1.35).cgColor
@@ -820,7 +824,7 @@ final class CatPawView: UIView {
         let f = armFrame(from: origin, to: paw)
         func edgePoint(_ t: CGFloat,
                        side: CGFloat) -> CGPoint {
-            let w = (5.0 * (1 - t) + 3.5 * t) * f.scale
+            let w = (5.5 * (1 - t) + 4.2 * t) * f.scale
                 + inflate
             return CGPoint(
                 x: origin.x + (paw.x - origin.x) * t
@@ -836,7 +840,7 @@ final class CatPawView: UIView {
         for i in 1...24 {
             let angle = baseAngle
                 - CGFloat(i) / 24 * .pi
-            let r = 5.6 * f.scale + inflate
+            let r = 6.2 * f.scale + inflate
             points.append(CGPoint(
                 x: paw.x + cos(angle) * r,
                 y: paw.y + sin(angle) * r))
@@ -897,22 +901,15 @@ final class CatPawView: UIView {
                        inflate: 1.6 * f.scale)
     }
 
-    /// Pink pads on the round paw ball: one big main
-    /// pad plus three separated toe beans above it,
-    /// all clearly readable at display size (user:
-    /// blunt round paw, no pointy tip, distinct toes).
+    /// Doraemon-style ball hand (user): a plain round
+    /// ball, no fingers, no toe beans, dark outline --
+    /// drawn on the old pad layers over the arm's end.
     private func padPath(at paw: CGPoint,
                          scale: CGFloat = 1) -> UIBezierPath {
-        let path = UIBezierPath(ovalIn: CGRect(
-            x: paw.x - 2.6 * scale, y: paw.y + 0.4 * scale,
-            width: 5.2 * scale, height: 4.2 * scale))
-        for dx in [CGFloat(-3.4), 0, 3.4] {
-            path.append(UIBezierPath(ovalIn: CGRect(
-                x: paw.x + (dx - 1.3) * scale,
-                y: paw.y - 4.6 * scale,
-                width: 2.6 * scale, height: 3.2 * scale)))
-        }
-        return path
+        let r = 6.2 * scale
+        return UIBezierPath(ovalIn: CGRect(
+            x: paw.x - r, y: paw.y - r,
+            width: r * 2, height: r * 2))
     }
 
     // MARK: - Static head (user-supplied artwork)
