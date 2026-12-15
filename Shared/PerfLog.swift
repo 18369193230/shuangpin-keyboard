@@ -281,8 +281,10 @@ enum PerfLog {
     /// raw tags so bucket labels stay verifiable.
     /// Tag numbers are VM_MEMORY_* from
     /// <mach/vm_statistics.h>: malloc family 1-13,
-    /// CoreAnimation 54/60, CGImage/CoreGraphics 61-66,
-    /// ImageIO 77, IOSurface 94.
+    /// LayerKit/CoreAnimation 51, CGImage 52, CG data
+    /// 54-57, ImageIO 70, IOSurface 88. (The old bucket
+    /// table had these shifted, so the 13MB IOSurface
+    /// head hid inside "other" for several logs.)
     static func vmTagSummary() -> String {
         var totals = [UInt64](repeating: 0, count: 256)
         var address: vm_address_t = 0
@@ -326,9 +328,9 @@ enum PerfLog {
         }
         let mallocMB = bucket([1, 2, 3, 4, 6, 7, 8, 9, 11,
                                12, 13])
-        let cgMB = bucket([61, 63, 64, 65, 66, 77])
-        let surfaceMB = bucket([94])
-        let caMB = bucket([54, 60])
+        let cgMB = bucket([52, 54, 55, 56, 57, 70])
+        let surfaceMB = bucket([88])
+        let caMB = bucket([51])
         let totalMB = Double(totals.reduce(0, +)) / 1_048_576
         let otherMB = max(0, totalMB - mallocMB - cgMB
             - surfaceMB - caMB)

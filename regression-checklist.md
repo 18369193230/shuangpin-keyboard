@@ -74,3 +74,7 @@
 - 快打延迟刷条：手指按着或距上一字母/删除 <140ms（键间隔估算，非实测）时，本地、抬手、云、LLM 都不刷条，只存；删除的组字 buffer 与字母键同一条后台路径，世代淘汰在飞的旧结果。停手后同一 140ms 定时器先合 LLM/云再刷一次。空格/点选 flush 强制刷。展开区不延迟。预览每键更新。点选旧词不在新列表则吞点击、不提交旧首选
 
 - gram 进 beam 解码（2026-12-14）：二字段 keep 8（乌鸡 wuji 第 8 须进池，keep 5 时 wujijr 乌鸡卷根本不生成）；词典搭配未触发时 gram 片段奖金 min(片段×600,1000)、未搭配罚 200 进 beam 总分，wujijr 首选乌鸡卷、bfdidamoxy 本地大模型第一、erbldowjtcde 二百多万条的进前二、yuglhkys 应该好用第 2；无 gram 文件时行为与旧版一致（fragmentScore nil 不奖不罚）；pairMemo 保证每唯一词对每键只查一次 mmap，不得逐扩张查表。语料标尺 tools/eval/corpus_samples.jsonl 2300 句：gram 关 top1 42.1%/top5 61.8%，开 46.0%/64.4%
+- jide 首选「记得」：增量包 shadow 分可能是上一包的优先级分（己的 shadow 8836），frequencyScore 对多音节 shadow>7000 必须落中性分，不得信任 shadow 原值；overlay 索引构建同样不存优先级 shadow。真机 jidejcuv「记得叫谁」须进 rerank 头部
+- strip 计时含展开网格重建：展开时打字全集由 candidateQueue 预备，refreshExpandOverlay 不得在主线程同步 fullCandidates 等 Engine 锁；hasDictionary/dictionaryGeneration 走快照锁，不得拿 accessLock 堵 strip
+- gram rerank 评分走 fragmentCache、prewarm 切 App 后 60s 节流重发 WILLNEED，gram 行不得再尖到 15ms 量级
+- 本地模型联想短语全长词典门（2 字也不例外），学习联想走 bigram 车道不受影响

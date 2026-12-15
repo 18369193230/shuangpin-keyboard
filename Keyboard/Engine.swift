@@ -538,10 +538,30 @@ final class Engine {
 
     static let catalogURL = URL(string: "https://jtcdm.xyz/shuangpin/manifest.json")!
 
+    /// Lock-free-ish snapshot for the strip path: refreshTopBar
+    /// reads hasDictionary/dictionaryGeneration on the main
+    /// thread per refresh, and taking accessLock there blocked
+    /// the strip behind a whole background compute (strip p95
+    /// 24.44ms on device, matching compute p95). Writers hold
+    /// accessLock and publish under snapshotLock (lock order
+    /// access -> snapshot); readers take snapshotLock only,
+    /// held for two word copies, never during compute.
+    private let snapshotLock = NSLock()
+    private var snapshotHasDictionary = false
+    private var snapshotGeneration = 0
+
+    /// Caller must hold accessLock (init excepted).
+    private func publishDictionarySnapshot() {
+        snapshotLock.lock()
+        snapshotHasDictionary = db != nil
+        snapshotGeneration = dictionaryGenerationValue
+        snapshotLock.unlock()
+    }
+
     var hasDictionary: Bool {
-        accessLock.lock()
-        defer { accessLock.unlock() }
-        return db != nil
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        return snapshotHasDictionary
     }
 
     /// Bumped whenever the open dictionary or its addon overlay
@@ -549,9 +569,9 @@ final class Engine {
     /// list was computed against the current dictionary.
     private var dictionaryGenerationValue = 0
     var dictionaryGeneration: Int {
-        accessLock.lock()
-        defer { accessLock.unlock() }
-        return dictionaryGenerationValue
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        return snapshotGeneration
     }
 
     var activeDictionaryID: String? {
@@ -770,6 +790,7 @@ final class Engine {
                 pairFreqCache.removeAll()
                 assocCache.removeAll()
                 dictionaryGenerationValue &+= 1
+        publishDictionarySnapshot()
                 buildWordFreqIndex(
                     path: dictionaryURL(id: active).path,
                     generation: dictionaryGenerationValue)
@@ -1051,6 +1072,7 @@ final class Engine {
               sqlite3_open_v2(path, &handle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK
         else {
             if let handle { sqlite3_close(handle) }
+            publishDictionarySnapshot()
             return false
         }
         db = handle
@@ -1067,6 +1089,7 @@ final class Engine {
         Settings.defaults.set(id, forKey: "active_dict_id")
         if reloadOverlay { reloadAddonKeys() }
         dictionaryGenerationValue &+= 1
+        publishDictionarySnapshot()
         // Build the word-frequency index only once the overlay
         // is loaded: it snapshots the overlay index,
         // and building during overlay decode would stack both
@@ -1239,7 +1262,9 @@ final class Engine {
                 let hash = Self.stableHash(key)
                 hashes.insert(hash)
                 if let base = shadow[key], base.count >= 3,
-                   let score = Int(base[2]) {
+                   let score = Int(base[2]),
+                   row[0].count <= 2
+                       || score <= Self.dailyScoreCeiling {
                     frequency[hash] = score
                 }
             }
@@ -1296,7 +1321,19 @@ final class Engine {
             }
             return stored
         }
-        return overlay.frequency(hash) ?? Self.neutralFrequency
+        // The shadow score itself can be addon priority:
+        // packs merge sequentially, so a later pack
+        // displacing an earlier pack's row records that
+        // row (8100-9200) as the "base" shadow. Device
+        // jide: 己的 shadow 8836 outranked 记得 5809+500
+        // even though exact already used frequencyScore.
+        // A multi-syllable shadow above the daily ceiling
+        // is not frequency evidence; fall to neutral.
+        if let shadow = overlay.frequency(hash),
+           code.count <= 2 || shadow <= Self.dailyScoreCeiling {
+            return shadow
+        }
+        return Self.neutralFrequency
     }
 
     /// Associations and sentence learning look entries up by word, but
@@ -2220,6 +2257,7 @@ final class Engine {
                 lastBeam = nil
                 correctedRowsCache.removeAll()
                 dictionaryGenerationValue &+= 1
+        publishDictionarySnapshot()
                 buildWordFreqIndex(
                     path: destination.path,
                     generation: dictionaryGenerationValue)
@@ -2264,6 +2302,7 @@ final class Engine {
         pairFreqCache.removeAll()
         shortPrefixCache.removeAll()
         assocCache.removeAll()
+        pairMemoScratch.removeAll()
         // The mapped word-frequency index stays mapped:
         // clean file-backed pages are purgeable and do not
         // count as heap footprint, so dropping the mapping
@@ -2290,6 +2329,7 @@ final class Engine {
         pairFreqCache.trimHalf()
         assocCache.trimHalf()
         shortPrefixCache.trimHalf()
+        pairMemoScratch.removeAll()
         lastBeam = nil
     }
 
@@ -3070,6 +3110,10 @@ final class Engine {
                     }
                 }
             }
+            // Lane assembly (exact/beam/corrected/fuzzy
+            // merge + dedupe) was unmeasured: about half
+            // of compute<=8 sat outside the three stages.
+            PerfLog.recordStage("merge", stageT0)
             // Partial words: choose the first word, keep the rest composing.
             stageT0 = CFAbsoluteTimeGetCurrent()
             if syllables >= 2 {
@@ -3110,6 +3154,7 @@ final class Engine {
                 add(row.0, buffer.count, row.1, source: .fuzzy)
             }
         }
+        let tailT0 = CFAbsoluteTimeGetCurrent()
         // Odd length: one letter into the next syllable. Candidates for
         // the completed part must still show (long sentences went blank
         // here), plus corrected whole words.
@@ -3333,6 +3378,7 @@ final class Engine {
         // source (exact/partial fetch bounds above, fuzzy
         // 20, beam pools pruned): yi full is 135 exact +
         // fuzzy, a long buffer a few hundred.
+        PerfLog.recordStage("tail", tailT0)
         return result
     }
 

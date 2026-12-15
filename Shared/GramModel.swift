@@ -287,6 +287,7 @@ final class GramModel {
     private var fragmentCache: [String: Double] = [:]
     private static let fragmentCacheLimit = 8192
     private var prewarmedVersion: Int?
+    private var lastPrewarmAt = Date.distantPast
 
     private init() {}
 
@@ -338,11 +339,19 @@ final class GramModel {
     /// it is debounced rerank work, not per-key.
     func prewarm() {
         queue.async { [weak self] in
+            // Readahead once per version was not enough:
+            // switching apps evicts/compresses the clean
+            // pages, and the next rerank gram score paid
+            // them back as faults (device gram 15.78ms
+            // after an app switch). Re-issue WILLNEED on
+            // appear, throttled to once a minute so rapid
+            // keyboard toggles do not re-read 55MB.
             guard let self,
-                  self.prewarmedVersion
-                      != GramInstaller.installedVersion,
+                  Date().timeIntervalSince(self.lastPrewarmAt)
+                      > 60,
                   self.ensureLoaded(), let data = self.data
             else { return }
+            self.lastPrewarmAt = Date()
             self.prewarmedVersion =
                 GramInstaller.installedVersion
             data.withUnsafeBytes { raw in
@@ -457,12 +466,66 @@ final class GramModel {
             let bytes = base.assumingMemoryBound(
                 to: UInt8.self)
             return candidates.map { candidate in
-                Self.gramScore(
+                self.gramScoreCached(
                     contextTail: contextTail,
                     candidate: Array(candidate),
                     bytes: bytes, slotCount: slotCount)
             }
         }
+    }
+
+    /// gramScore with the cross-keystroke fragment
+    /// cache: rerank re-scores near-identical candidate
+    /// sets every key, and the uncached version probed
+    /// ~512 hash-scattered pages per call -- cold after
+    /// an app switch that was the 15.78ms gram spike.
+    /// Cache stores the baseline-adjusted, clamped
+    /// fragment value, same shape fragmentScore stores
+    /// for lengths 3/4, so both paths share entries.
+    private func gramScoreCached(
+        contextTail: [Character], candidate: [Character],
+        bytes: UnsafePointer<UInt8>, slotCount: UInt64
+    ) -> Double {
+        guard !candidate.isEmpty else { return 0 }
+        let combined = contextTail + candidate
+        var sum = 0.0
+        for position in contextTail.count..<combined.count {
+            var best = 0.0
+            for length in [3, 4, 6, 7] {
+                let start = position - length + 1
+                guard start >= 0 else { continue }
+                let fragment = String(
+                    combined[start...position])
+                snapshotLock.lock()
+                let hit = fragmentCache[fragment]
+                snapshotLock.unlock()
+                let value: Double
+                if let hit {
+                    value = hit
+                } else {
+                    let raw = Self.lookup(
+                        fragment: combined[start...position],
+                        bytes: bytes, slotCount: slotCount)
+                    value = min(max(
+                        (raw ?? Self.baseline(length))
+                            - Self.baseline(length), 0), 2)
+                    snapshotLock.lock()
+                    if fragmentCache.count
+                        >= Self.fragmentCacheLimit {
+                        let drop = fragmentCache.count / 2
+                        for key in Array(fragmentCache.keys
+                            .prefix(drop)) {
+                            fragmentCache[key] = nil
+                        }
+                    }
+                    fragmentCache[fragment] = value
+                    snapshotLock.unlock()
+                }
+                best = max(best, value)
+            }
+            sum += min(max(best, 0), 2)
+        }
+        return sum / Double(candidate.count)
     }
 
     private func ensureLoaded() -> Bool {

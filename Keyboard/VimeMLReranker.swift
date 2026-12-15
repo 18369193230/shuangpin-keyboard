@@ -860,8 +860,18 @@ final class VimeMLReranker {
     }
 
     var debugState: String {
-        aneMode ? (aneModels.isEmpty ? "ane-ready" : "loaded-ane")
-            : (model != nil ? "loaded" : "unloaded")
+        // Resident model names encode the tier
+        // (score_b16_t8_p32 = small, t16/p64 = large, plus
+        // step for assoc): the log must show which tier and
+        // how many models are resident, or footprint
+        // accounting guesses at the largest single item.
+        if aneMode {
+            return aneModels.isEmpty ? "ane-ready"
+                : "loaded-ane["
+                    + aneModels.keys.sorted().joined(separator: ",")
+                    + "]"
+        }
+        return model != nil ? "loaded" : "unloaded"
     }
 
     func release(cooldown: TimeInterval = 0) {

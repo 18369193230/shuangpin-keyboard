@@ -270,6 +270,14 @@ private var rerankWork: DispatchWorkItem?
     private var expandSingleOnly = false
     private var expandFilterConsumed = 0  // 0 = all
     private var expandSignature = ""
+    /// Full set prepared on candidateQueue while the grid
+    /// is open, keyed by filter buffer + previous word.
+    /// refreshExpandOverlay used to compute it
+    /// synchronously on the main thread (and wait on the
+    /// engine lock behind the next key's compute) --
+    /// inside strip timing, a 20-50ms spike cohort.
+    private var expandFullCacheKey = ""
+    private var expandFullCache: [Candidate] = []
     /// Set when a candidate pick leaves a remaining buffer:
     /// the expanded grid then shows a new list for the rest,
     /// which starts at the top instead of keeping the scroll
@@ -422,6 +430,13 @@ private var rerankWork: DispatchWorkItem?
     private var expandPanDragging = false
     private var expandPanMomentumUntil = Date.distantPast
     private var stripWidthCache: [String: CGFloat] = [:]
+    /// Cloud-dict attributed titles by text+style: strip
+    /// rebuilds are per keystroke and re-allocating the
+    /// attributed string + invalidating the button title
+    /// for every cloud candidate every rebuild was pure
+    /// main-thread churn (the marker image itself is
+    /// already a process-wide static).
+    private var cloudTitleCache: [String: NSAttributedString] = [:]
     private var countedLive = false
     /// View-tree teardown state (1.1.13 device log:
     /// live vc=36 keys=1188 mem=112MB -- the system
@@ -665,6 +680,18 @@ private var rerankWork: DispatchWorkItem?
 
     deinit {
         memoryPressureSource?.cancel()
+        // A controller deiniting without a final disappear
+        // left its 0.5s clipboard timer in the runloop
+        // forever (weak capture, empty ticks) plus the
+        // pasteboard observer and pending strip work.
+        clipboardTimer?.invalidate()
+        stripRefreshTimer?.invalidate()
+        rerankWork?.cancel()
+        stripResetWork?.cancel()
+        if let pasteboardObserver {
+            NotificationCenter.default.removeObserver(
+                pasteboardObserver)
+        }
         // Leak fix: live: counters showed a full view tree
         // (cached letters+numbers keys, strip buttons, last
         // panel) surviving after this controller deinit.
@@ -814,6 +841,7 @@ private var rerankWork: DispatchWorkItem?
         cloudDictCandidates = []
         cloudDictBuffer = nil
         stripWidthCache.removeAll()
+        cloudTitleCache.removeAll()
         GramModel.shared.trimFragmentCache(full: full)
         if full {
             Engine.shared.clearCaches()
@@ -1676,11 +1704,24 @@ private var rerankWork: DispatchWorkItem?
         // list in `candidates` is the head set and must not
         // be scrolled as if it were the whole lane -- that
         // is how yi lost 乙. Filtered prefixes likewise.
-        let baseCandidates = Engine.shared.fullCandidates(
-            for: expandFilterConsumed == 0
-                ? buffer
-                : String(buffer.prefix(expandFilterConsumed)),
-            previousWord: lastCommittedWord)
+        let filterBuffer = expandFilterConsumed == 0
+            ? buffer
+            : String(buffer.prefix(expandFilterConsumed))
+        let fullKey = filterBuffer + "\u{1}" + lastCommittedWord
+            + "\u{1}\(Engine.shared.dictionaryGeneration)"
+        let baseCandidates: [Candidate]
+        if expandFullCacheKey == fullKey {
+            baseCandidates = expandFullCache
+        } else {
+            // First open / filter switch: one synchronous
+            // compute (engine-cached), then typing while
+            // expanded is served by the queue-prepared set.
+            baseCandidates = Engine.shared.fullCandidates(
+                for: filterBuffer,
+                previousWord: lastCommittedWord)
+            expandFullCacheKey = fullKey
+            expandFullCache = baseCandidates
+        }
         // One candidate order, two generation depths: the
         // head set's first 20 rows are the full set's first
         // 20, the strip renders those, this panel scrolls
@@ -1722,12 +1763,28 @@ private var rerankWork: DispatchWorkItem?
             usedWidth = 0
         }
         for (offset, candidate) in shown {
-            let font = UIFont.systemFont(
-                ofSize: 20,
-                weight: offset == 0 && !expandSingleOnly
-                    ? .semibold : .regular)
-            let textWidth = (candidate.text as NSString).size(
-                withAttributes: [.font: font]).width
+            let semibold = offset == 0 && !expandSingleOnly
+            let font = semibold ? Self.stripFontSemibold
+                : Self.stripFont
+            // Reuse the strip width cache (title+weight):
+            // measuring every grid cell uncached on each
+            // rebuild was a main-thread spike cohort.
+            let widthKey = candidate.text
+                + (semibold ? "\u{2}b" : "\u{2}r")
+            let textWidth: CGFloat
+            if let cached = stripWidthCache[widthKey] {
+                textWidth = cached - 24
+            } else {
+                textWidth = ceil((candidate.text as NSString)
+                    .size(withAttributes: [.font: font]).width)
+                if stripWidthCache.count > 600 {
+                    for stale in Array(stripWidthCache.keys
+                        .prefix(300)) {
+                        stripWidthCache[stale] = nil
+                    }
+                }
+                stripWidthCache[widthKey] = textWidth + 24
+            }
             // 14pt padding each side; a small minimum keeps
             // single-character cells comfortably tappable.
             let cellWidth = min(
@@ -1749,7 +1806,9 @@ private var rerankWork: DispatchWorkItem?
             // 1% fill) is untouched.
             let button = nextExpandButton()
             styleStripButton(button, title: candidate.text,
-                             green: false, semibold: false)
+                             green: false, semibold: false,
+                             keepAttributed:
+                                candidate.source == .cloudDict)
             button.resetWord = candidate.text
             button.didLongPressReset = false
             // Whole cell must be a real touch surface, not just
@@ -1767,12 +1826,14 @@ private var rerankWork: DispatchWorkItem?
                 button.setTitleColor(UIColor.systemGreen, for: .normal)
             }
             if candidate.source == .cloudDict {
-                button.setAttributedTitle(
-                    cloudDictAttributedTitle(
-                        candidate.text, font: font,
-                        color: offset == 0 && !expandSingleOnly
-                            ? .systemGreen : .label),
-                    for: .normal)
+                let attributed = cloudDictAttributedTitle(
+                    candidate.text, font: font,
+                    color: offset == 0 && !expandSingleOnly
+                        ? .systemGreen : .label)
+                if button.currentAttributedTitle !== attributed {
+                    button.setAttributedTitle(attributed,
+                                              for: .normal)
+                }
             }
             // Same touch contract as the strip: tap a cell,
             // select exactly that cell's candidate. No
@@ -1940,7 +2001,9 @@ private var rerankWork: DispatchWorkItem?
             candidateExpanded = false
             if !previewLabel.isHidden { previewLabel.isHidden = true }
         }
+        let expandT0 = CFAbsoluteTimeGetCurrent()
         refreshExpandOverlay()
+        PerfLog.recordStage("strip-expand", expandT0)
         // Expanded grid covers the strip; don't rebuild hidden buttons.
         if candidateExpanded, !buffer.isEmpty, !candidates.isEmpty { return }
         let composing = !buffer.isEmpty || !calcCandidates.isEmpty
@@ -2092,17 +2155,21 @@ private var rerankWork: DispatchWorkItem?
         setStrip(count: min(candidates.count, 20)) { button, index in
             let candidate = candidates[index]
             styleStripButton(button, title: candidate.text,
-                             green: index == 0, semibold: index == 0)
+                             green: index == 0, semibold: index == 0,
+                             keepAttributed:
+                                candidate.source == .cloudDict)
             if candidate.source == .cloudDict {
-                button.setAttributedTitle(
-                    cloudDictAttributedTitle(
-                        candidate.text,
-                        font: index == 0
-                            ? Self.stripFontSemibold
-                            : Self.stripFont,
-                        color: index == 0
-                            ? .systemGreen : .label),
-                    for: .normal)
+                let attributed = cloudDictAttributedTitle(
+                    candidate.text,
+                    font: index == 0
+                        ? Self.stripFontSemibold
+                        : Self.stripFont,
+                    color: index == 0
+                        ? .systemGreen : .label)
+                if button.currentAttributedTitle !== attributed {
+                    button.setAttributedTitle(attributed,
+                                              for: .normal)
+                }
             }
             button.resetWord = candidate.text
             button.tag = index
@@ -2221,7 +2288,13 @@ private var rerankWork: DispatchWorkItem?
                     width = ceil((title as NSString).size(
                         withAttributes: [.font: font]).width) + 24
                     if stripWidthCache.count > 600 {
-                        stripWidthCache.removeAll()
+                        // Half-evict: removeAll made the next
+                        // rebuild re-measure all 20 titles
+                        // (periodic strip spike).
+                        for key in Array(stripWidthCache.keys
+                            .prefix(300)) {
+                            stripWidthCache[key] = nil
+                        }
                     }
                     stripWidthCache[widthKey] = width
                 }
@@ -2308,8 +2381,9 @@ private var rerankWork: DispatchWorkItem?
     /// buttons keep their measured intrinsic size.
     private func styleStripButton(_ button: CandidateButton, title: String,
                                   green: Bool, semibold: Bool,
-                                  shrinkToFit: Bool = true) {
-        if button.currentAttributedTitle != nil {
+                                  shrinkToFit: Bool = true,
+                                  keepAttributed: Bool = false) {
+        if !keepAttributed, button.currentAttributedTitle != nil {
             button.setAttributedTitle(nil, for: .normal)
         }
         if button.currentTitle != title {
@@ -2368,11 +2442,21 @@ private var rerankWork: DispatchWorkItem?
     private func cloudDictAttributedTitle(
         _ title: String, font: UIFont, color: UIColor
     ) -> NSAttributedString {
+        let key = title + (font == Self.stripFontSemibold
+            ? "\u{2}b" : "\u{2}r")
+            + (color == .systemGreen ? "\u{2}g" : "\u{2}n")
+        if let cached = cloudTitleCache[key] { return cached }
         let text = NSMutableAttributedString(
             string: title,
             attributes: [.font: font,
                          .foregroundColor: color])
         text.append(Self.cloudDictMarker)
+        if cloudTitleCache.count > 128 {
+            for stale in Array(cloudTitleCache.keys.prefix(64)) {
+                cloudTitleCache[stale] = nil
+            }
+        }
+        cloudTitleCache[key] = text
         return text
     }
 
@@ -2579,6 +2663,19 @@ private var rerankWork: DispatchWorkItem?
         case .settings:
             built = makeSettingsPanel()
             heavyPanelView = built
+        }
+        // Heavy panels (settings/emoji/clipboard/symbols)
+        // sit over letters+numbers trees whose glass
+        // surfaces stay resident hidden (settings scene
+        // mem +3.3MB on device). Numbers is the
+        // reclaimable one (letters is the typing home);
+        // it rebuilds on the next 123 tap, same as the
+        // pressure-full path.
+        if newPanel == .symbols || newPanel == .emoji
+            || newPanel == .clipboard || newPanel == .settings {
+            numbersPanel?.removeFromSuperview()
+            numbersPanel = nil
+            numbersReturnButton = nil
         }
         built.isHidden = false
         if built.superview == nil {
@@ -4174,6 +4271,8 @@ private var rerankWork: DispatchWorkItem?
         // not read controller state from there. Context
         // learning keys on this word (Engine.candidates).
         let previousWord = lastCommittedWord
+        let expandedSnapshot = candidateExpanded
+        let filterSnapshot = expandFilterConsumed
         candidateRefreshScheduled = true
         // Preview follows the buffer immediately. Candidates
         // catch up when this generation's search finishes.
@@ -4194,6 +4293,23 @@ private var rerankWork: DispatchWorkItem?
             let result = Engine.shared.candidates(
                 for: snapshot, previousWord: previousWord)
             PerfLog.recordCompute(perfT0, bufferCount: snapshot.count)
+            // Grid open: prepare the full set here, on the
+            // candidate queue, so the main-thread grid
+            // rebuild never computes it (or waits on the
+            // engine lock) inside strip timing.
+            var preparedFull: [Candidate]?
+            var preparedFullKey = ""
+            if expandedSnapshot {
+                let filterBuffer = filterSnapshot == 0
+                    ? snapshot
+                    : String(snapshot.prefix(filterSnapshot))
+                preparedFullKey = filterBuffer + "\u{1}"
+                    + previousWord + "\u{1}\(
+                        Engine.shared.dictionaryGeneration)"
+                preparedFull = Engine.shared.fullCandidates(
+                    for: filterBuffer,
+                    previousWord: previousWord)
+            }
             DispatchQueue.main.async {
                 self.candidateStateLock.lock()
                 let still = self.candidateGeneration
@@ -4202,6 +4318,10 @@ private var rerankWork: DispatchWorkItem?
                 self.candidateRefreshScheduled = false
                 self.dismissResetPopup()
                 self.candidates = result
+                if let preparedFull {
+                    self.expandFullCacheKey = preparedFullKey
+                    self.expandFullCache = preparedFull
+                }
                 PerfLog.recordSeg(buffer: snapshot,
                                   top: result.map(\.text))
                 self.applyRerankCarry()
@@ -5666,15 +5786,16 @@ private var rerankWork: DispatchWorkItem?
             // A phrase the user can tap as a word is in the
             // dictionary (or learned, which arrives via the
             // bigram lane, not here); fragments are not.
-            // Length-2 phrases keep the old behaviour: the
-            // reranker's start/end filters already handle
-            // those, and two-char coinages are plausible
-            // associations. The feature still runs and
-            // still shows whenever it produces a real word.
+            // All lengths now: two-char fragments kept
+            // surfacing as debris in device phrase samples
+            // while real two-char words are dictionary
+            // entries anyway. Learned associations arrive
+            // via the bigram lane, not this one, so nothing
+            // personal is lost. The feature still runs and
+            // shows whenever it produces a real word.
             let phrases = (phrases ?? []).filter {
                 $0 != self.lastCommittedWord
-                    && ($0.count <= 2
-                        || Engine.shared.isDictionaryWord($0))
+                    && Engine.shared.isDictionaryWord($0)
             }
             self.modelAssocCache[context] = phrases
             if self.modelAssocCache.count > 60 {
