@@ -5,7 +5,13 @@ import UIKit
 /// front legs cut from one sheet, background keyed
 /// out, bundled as cat-<style>.png at 150x170px);
 /// pupils are code layers over the painted irises so
-/// the gaze can follow the pressed key.
+/// the gaze can follow the pressed key. The pat arm is
+/// likewise user-supplied artwork (five long arms cut
+/// from one sheet, arm-<style>.png at 48x303px): the
+/// shaft slice stretches, the paw-tip slice does not,
+/// and the whole arm rotates from the shoulder toward
+/// the pressed key. Code-drawn arms kept reading as
+/// sticks/balls (user), so no code arm remains.
 enum CatPawStyle: String, CaseIterable {
     case orange
     case black
@@ -26,39 +32,6 @@ enum CatPawStyle: String, CaseIterable {
     static var saved: CatPawStyle {
         CatPawStyle(rawValue: Settings.catPawStyle) ?? .orange
     }
-
-    fileprivate struct Palette {
-        /// Front-leg color sampled from the artwork, so
-        /// the code pat arm matches the painted legs.
-        let body: UIColor
-        /// Painted paw tips are cream/white on all five.
-        let paw: UIColor
-    }
-
-    fileprivate var palette: Palette {
-        switch self {
-        case .orange:
-            return Palette(
-                body: UIColor(red: 0.98, green: 0.67, blue: 0.31, alpha: 1),
-                paw: UIColor(red: 1.00, green: 0.92, blue: 0.80, alpha: 1))
-        case .black:
-            return Palette(
-                body: UIColor(red: 0.20, green: 0.20, blue: 0.24, alpha: 1),
-                paw: UIColor(red: 0.99, green: 0.99, blue: 1.00, alpha: 1))
-        case .white:
-            return Palette(
-                body: UIColor(red: 0.99, green: 0.99, blue: 0.98, alpha: 1),
-                paw: UIColor(red: 1.00, green: 1.00, blue: 1.00, alpha: 1))
-        case .calico:
-            return Palette(
-                body: UIColor(red: 1.00, green: 0.97, blue: 0.90, alpha: 1),
-                paw: UIColor(red: 1.00, green: 1.00, blue: 0.99, alpha: 1))
-        case .gray:
-            return Palette(
-                body: UIColor(red: 0.69, green: 0.71, blue: 0.77, alpha: 1),
-                paw: UIColor(red: 0.95, green: 0.96, blue: 0.98, alpha: 1))
-        }
-    }
 }
 
 /// One cat perched on the keyboard's top edge, front paws
@@ -69,9 +42,10 @@ enum CatPawStyle: String, CaseIterable {
 ///
 /// Memory-first (user rule: fun feature, must not bloat
 /// memory): the whole static cat is ONE small bundled
-/// image (48x54pt display, reused, released on stop); the moving
-/// parts are the pat arm trio, one key flash and reused animation
-/// objects. No display link, no per-press view/layer
+/// image (48x54pt display, reused, released on stop) and
+/// the pat arm is one more small image shown through two
+/// layers (shaft + paw tip); plus one key flash and
+/// reused animation objects. No display link, no per-press view/layer
 /// allocation -- a pat only swaps paths/values on the
 /// existing layers. Idle ducking (below) reuses one mask
 /// layer and one work item. stop() releases the image,
@@ -96,28 +70,25 @@ final class CatPawView: UIView {
     private let headView = UIImageView()
     private let highlightLayer = CAShapeLayer()
     /// No resting arms: the artwork already has front
-    /// legs. Only the pat arm is code-drawn, growing
-    /// out of the painted leg on that side.
-    private let patArmLayer = CAShapeLayer()
-    /// Pink paw pads (main pad + toe beans), one layer
-    /// per arm; the arm shape itself is a filled tapered
-    /// path ending in a round paw ball. Opaque (user:
-    /// stick-like translucent arms looked bad).
-    private let patPadLayer = CAShapeLayer()
-    /// Fluffy texture: a lighter sheen band along the
-    /// arm plus short fur strokes angled back toward
-    /// the shoulder. The arm outline itself is scalloped
-    /// (irregular tufts) and outlined in a darker shade;
-    /// a smooth tapered fill read as a stick on device
-    /// (user feedback). Two extra tiny shape layers per
-    /// arm, paths swapped like the arm's, no allocation
-    /// per press beyond the path objects already made.
-    private let patSheenLayer = CAShapeLayer()
-    private let patFurLayer = CAShapeLayer()
-    private let patAnimation = CAKeyframeAnimation(keyPath: "path")
-    private let padAnimation = CAKeyframeAnimation(keyPath: "path")
-    private let sheenAnimation = CAKeyframeAnimation(keyPath: "path")
-    private let furAnimation = CAKeyframeAnimation(keyPath: "path")
+    /// legs. The pat arm is the supplied arm image in
+    /// two slices of the same bitmap: shaft (straight
+    /// middle section,
+    /// stretches along its length) under the cat image
+    /// so its rounded top hides behind the painted leg,
+    /// paw tip (bottom 36%, never stretched, so the
+    /// white paw and toe lines keep their shape) over
+    /// it. Both rotate rigidly from the shoulder --
+    /// no bending, no whip (user).
+    private let patArmLayer = CALayer()
+    private let patPawLayer = CALayer()
+    private let armLengthAnimation = CAKeyframeAnimation(
+        keyPath: "bounds.size.height")
+    private let armAngleAnimation = CAKeyframeAnimation(
+        keyPath: "transform.rotation.z")
+    private let pawPositionAnimation = CAKeyframeAnimation(
+        keyPath: "position")
+    private let pawAngleAnimation = CAKeyframeAnimation(
+        keyPath: "transform.rotation.z")
     private let flashAnimation = CAKeyframeAnimation(keyPath: "opacity")
     private let tiltAnimation = CABasicAnimation(
         keyPath: "transform.rotation.z")
@@ -169,14 +140,20 @@ final class CatPawView: UIView {
     /// ~45pt, eyes below the mask line.
     private let duckSink: CGFloat = 40
     private let idleDelay: TimeInterval = 1.2
+    /// Pat arm display width; paw slice height/width
+    /// ratio from the artwork (0.36*303px over 48px).
+    private let armWidth: CGFloat = 11
+    private let pawAspect: CGFloat = 0.36 * 303 / 48
 
-    /// Shoulder sits at the painted front leg's root
-    /// (legs at x fractions ~55/188 and ~133/188 of the
-    /// artwork, visible leg y ~182/213), so the pat arm grows
-    /// out of that leg; resting paw is the painted paw
-    /// tip (y ~200/213).
+    /// Shoulder sits inside the painted body at the
+    /// front leg's root (legs at x fractions ~55/188
+    /// and ~133/188 of the artwork), tucked in/up a
+    /// touch so the arm image's rounded top cap stays
+    /// hidden behind the body and the arm reads as
+    /// that leg stretching out; resting paw is the
+    /// painted paw tip (y ~200/213).
     private func shoulder(side: CGFloat) -> CGPoint {
-        CGPoint(x: centerX + side * 10, y: 46)
+        CGPoint(x: centerX + side * 7, y: 42)
     }
     private func restingPaw(side: CGFloat) -> CGPoint {
         CGPoint(x: centerX + side * 10, y: 51)
@@ -199,22 +176,17 @@ final class CatPawView: UIView {
         // it never bends or swings (user: whip-like
         // flailing looked wrong, want a stiff arm).
         let keyTimes: [NSNumber] = [0, 0.4, 0.58, 1]
-        patAnimation.keyTimes = keyTimes
-        patAnimation.duration = 0.3
-        padAnimation.keyTimes = keyTimes
-        padAnimation.duration = 0.3
-        patAnimation.timingFunctions = [
-            CAMediaTimingFunction(name: .easeOut),
-            CAMediaTimingFunction(name: .linear),
-            CAMediaTimingFunction(name: .easeIn),
-        ]
-        padAnimation.timingFunctions =
-            patAnimation.timingFunctions
-        for animation in [sheenAnimation, furAnimation] {
+        for animation in [armLengthAnimation,
+                          armAngleAnimation,
+                          pawPositionAnimation,
+                          pawAngleAnimation] {
             animation.keyTimes = keyTimes
             animation.duration = 0.3
-            animation.timingFunctions =
-                patAnimation.timingFunctions
+            animation.timingFunctions = [
+                CAMediaTimingFunction(name: .easeOut),
+                CAMediaTimingFunction(name: .linear),
+                CAMediaTimingFunction(name: .easeIn),
+            ]
         }
         flashAnimation.keyTimes = [0, 0.4, 0.62, 1]
         flashAnimation.values = [0, 0.40, 0.40, 0]
@@ -261,17 +233,20 @@ final class CatPawView: UIView {
         isHidden = false
         if headView.image == nil || styleChanged {
             headView.image = Self.loadHead(style: style)
+            let arm = Self.loadArm(style: style)?.cgImage
+            patArmLayer.contents = arm
+            patPawLayer.contents = arm
         }
         if headView.superview == nil {
-            // Flash under everything; cat image next;
-            // pat arm trio OVER the image so the arm
-            // visibly grows out of the painted leg.
+            // Flash under everything; pat arm next, UNDER
+            // the cat image so the shaft's top cap hides
+            // behind the painted leg and the arm reads as
+            // that leg stretching out; paw tip over the
+            // shaft but still under the cat.
             layer.addSublayer(highlightLayer)
-            addSubview(headView)
-            layer.addSublayer(patFurLayer)
             layer.addSublayer(patArmLayer)
-            layer.addSublayer(patSheenLayer)
-            layer.addSublayer(patPadLayer)
+            layer.addSublayer(patPawLayer)
+            addSubview(headView)
             pupilGroup.addSublayer(pupilLayer)
             pupilGroup.addSublayer(highlightDotLayer)
             headView.layer.addSublayer(pupilGroup)
@@ -289,19 +264,15 @@ final class CatPawView: UIView {
         idleWork = nil
         patGeneration += 1
         patArmLayer.removeAllAnimations()
-        patPadLayer.removeAllAnimations()
-        patSheenLayer.removeAllAnimations()
-        patFurLayer.removeAllAnimations()
+        patPawLayer.removeAllAnimations()
         highlightLayer.removeAllAnimations()
         headView.layer.removeAllAnimations()
         idleMask.removeAllAnimations()
         layer.mask = nil
         isDucked = false
         headView.transform = .identity
-        for armLayer in [patArmLayer, patPadLayer,
-                         patSheenLayer, patFurLayer] {
-            armLayer.opacity = 1
-        }
+        patArmLayer.opacity = 1
+        patPawLayer.opacity = 1
         pupilGroup.removeAllAnimations()
         pupilGroup.removeFromSuperlayer()
         pupilLayer.removeFromSuperlayer()
@@ -309,34 +280,40 @@ final class CatPawView: UIView {
         pupilGroup.transform = CATransform3DIdentity
         gazeOffset = .zero
         headView.image = nil
+        patArmLayer.contents = nil
+        patPawLayer.contents = nil
         headView.removeFromSuperview()
         highlightLayer.removeFromSuperlayer()
         patArmLayer.removeFromSuperlayer()
-        patPadLayer.removeFromSuperlayer()
-        patSheenLayer.removeFromSuperlayer()
-        patFurLayer.removeFromSuperlayer()
+        patPawLayer.removeFromSuperlayer()
         builtWidth = 0
         isHidden = true
     }
 
     private func layoutCat() {
         builtWidth = bounds.width
-        let palette = style.palette
         headView.frame = CGRect(
             x: centerX - headImageSize.width / 2, y: 0,
             width: headImageSize.width,
             height: headImageSize.height)
-        styleArm(patArmLayer, sheen: patSheenLayer,
-                 fur: patFurLayer, palette: palette)
+        // Arm image slices (unit rects of arm-<style>):
+        // shaft is the straight section only (the rounded
+        // top cap stretched into a pointed ellipse beside
+        // the leg), its straight top edge hides behind
+        // the body; paw tip keeps its shape.
+        patArmLayer.contentsRect = CGRect(
+            x: 0, y: 0.10, width: 1, height: 0.68)
+        patArmLayer.contentsGravity = .resize
+        patArmLayer.anchorPoint = CGPoint(x: 0.5, y: 0)
         patArmLayer.isHidden = true
-        patSheenLayer.isHidden = true
-        patFurLayer.isHidden = true
-        patPadLayer.fillColor = palette.paw.cgColor
-        patPadLayer.strokeColor = UIColor(
-            red: 0.23, green: 0.16, blue: 0.13,
-            alpha: 1).cgColor
-        patPadLayer.lineWidth = 1.6
-        patPadLayer.isHidden = true
+        patPawLayer.contentsRect = CGRect(
+            x: 0, y: 0.64, width: 1, height: 0.36)
+        patPawLayer.contentsGravity = .resize
+        patPawLayer.anchorPoint = CGPoint(x: 0.5, y: 0.8)
+        patPawLayer.bounds = CGRect(
+            x: 0, y: 0, width: armWidth,
+            height: armWidth * pawAspect)
+        patPawLayer.isHidden = true
         highlightLayer.fillColor = UIColor(
             red: 1.0, green: 0.45, blue: 0.62, alpha: 1).cgColor
         highlightLayer.opacity = 0
@@ -427,54 +404,71 @@ final class CatPawView: UIView {
         // presentation path's endpoint is not readable, so
         // approximate with the last target while a pat is
         // still in flight, else the resting paw.
-        let inFlight = patArmLayer.animation(forKey: "pat") != nil
+        let inFlight = patArmLayer.animation(forKey: "patLength") != nil
         let start = inFlight ? patTarget : rest
         patTarget = target
 
         patArmLayer.isHidden = false
-        patPadLayer.isHidden = false
-        patSheenLayer.isHidden = false
-        patFurLayer.isHidden = false
+        patPawLayer.isHidden = false
 
-        patAnimation.values = [
-            armPath(from: origin, to: start).cgPath,
-            armPath(from: origin, to: target).cgPath,
-            armPath(from: origin, to: target).cgPath,
-            armPath(from: origin, to: rest).cgPath,
+        // Rigid arm: rotate from the shoulder to point
+        // at the key, shaft length telescopes, paw tip
+        // rides the endpoint unrotated-in-shape (same
+        // rotation, fixed size). Angle from straight
+        // down: rotation.z turns the down vector to
+        // (-sin, cos), so theta = atan2(-dx, dy).
+        func pose(_ point: CGPoint)
+            -> (angle: CGFloat, length: CGFloat) {
+            let dx = point.x - origin.x
+            let dy = point.y - origin.y
+            return (atan2(-dx, dy),
+                    max(14, hypot(dx, dy)))
+        }
+        let startPose = pose(start)
+        let targetPose = pose(target)
+        let restPose = pose(rest)
+        // Shaft runs a little into the paw slice so no
+        // gap opens at the join; the paw slice's colored
+        // top overlaps it in the same color.
+        let pawH = armWidth * pawAspect
+        patArmLayer.position = origin
+        patArmLayer.bounds = CGRect(
+            x: 0, y: 0, width: armWidth,
+            height: restPose.length + pawH * 0.2)
+        patArmLayer.transform = CATransform3DMakeRotation(
+            restPose.angle, 0, 0, 1)
+        armLengthAnimation.values = [
+            startPose.length + pawH * 0.2,
+            targetPose.length + pawH * 0.2,
+            targetPose.length + pawH * 0.2,
+            restPose.length + pawH * 0.2,
         ]
-        patArmLayer.path = armPath(from: origin, to: rest).cgPath
-        patArmLayer.removeAnimation(forKey: "pat")
-        patArmLayer.add(patAnimation, forKey: "pat")
-        padAnimation.values = [
-            padPath(at: start).cgPath,
-            padPath(at: target).cgPath,
-            padPath(at: target).cgPath,
-            padPath(at: rest).cgPath,
+        patArmLayer.removeAnimation(forKey: "patLength")
+        patArmLayer.add(armLengthAnimation,
+                        forKey: "patLength")
+        armAngleAnimation.values = [
+            startPose.angle, targetPose.angle,
+            targetPose.angle, restPose.angle,
         ]
-        patPadLayer.path = padPath(at: rest,
-                                   scale: 0.85).cgPath
-        patPadLayer.removeAnimation(forKey: "pat")
-        patPadLayer.add(padAnimation, forKey: "pat")
-        sheenAnimation.values = [
-            sheenPath(from: origin, to: start).cgPath,
-            sheenPath(from: origin, to: target).cgPath,
-            sheenPath(from: origin, to: target).cgPath,
-            sheenPath(from: origin, to: rest).cgPath,
+        patArmLayer.removeAnimation(forKey: "patAngle")
+        patArmLayer.add(armAngleAnimation,
+                        forKey: "patAngle")
+        patPawLayer.position = rest
+        patPawLayer.transform = CATransform3DMakeRotation(
+            restPose.angle, 0, 0, 1)
+        pawPositionAnimation.values = [
+            NSValue(cgPoint: start),
+            NSValue(cgPoint: target),
+            NSValue(cgPoint: target),
+            NSValue(cgPoint: rest),
         ]
-        patSheenLayer.path = sheenPath(from: origin,
-                                       to: rest).cgPath
-        patSheenLayer.removeAnimation(forKey: "pat")
-        patSheenLayer.add(sheenAnimation, forKey: "pat")
-        furAnimation.values = [
-            furPath(from: origin, to: start).cgPath,
-            furPath(from: origin, to: target).cgPath,
-            furPath(from: origin, to: target).cgPath,
-            furPath(from: origin, to: rest).cgPath,
-        ]
-        patFurLayer.path = furPath(from: origin,
-                                   to: rest).cgPath
-        patFurLayer.removeAnimation(forKey: "pat")
-        patFurLayer.add(furAnimation, forKey: "pat")
+        patPawLayer.removeAnimation(forKey: "patPosition")
+        patPawLayer.add(pawPositionAnimation,
+                        forKey: "patPosition")
+        pawAngleAnimation.values = armAngleAnimation.values
+        patPawLayer.removeAnimation(forKey: "patAngle")
+        patPawLayer.add(pawAngleAnimation,
+                        forKey: "patAngle")
 
         highlightLayer.path = UIBezierPath(
             roundedRect: keyFrame.insetBy(dx: 1, dy: 1),
@@ -491,9 +485,7 @@ final class CatPawView: UIView {
             guard let self, self.patGeneration == generation
             else { return }
             self.patArmLayer.isHidden = true
-            self.patPadLayer.isHidden = true
-            self.patSheenLayer.isHidden = true
-            self.patFurLayer.isHidden = true
+            self.patPawLayer.isHidden = true
             // Eyes drift back to center after the pat.
             self.moveGaze(to: .zero, duration: 0.3)
         }
@@ -553,8 +545,7 @@ final class CatPawView: UIView {
         headView.layer.add(duckAnimation, forKey: "duck")
         fadeAnimation.fromValue = 1
         fadeAnimation.toValue = 0
-        for arm in [patArmLayer, patPadLayer,
-                    patSheenLayer, patFurLayer] {
+        for arm in [patArmLayer, patPawLayer] {
             arm.opacity = 0
             arm.removeAnimation(forKey: "duckFade")
             arm.add(fadeAnimation, forKey: "duckFade")
@@ -572,8 +563,7 @@ final class CatPawView: UIView {
         isDucked = false
         idleMask.removeAllAnimations()
         layer.mask = nil
-        for arm in [patArmLayer, patPadLayer,
-                    patSheenLayer, patFurLayer] {
+        for arm in [patArmLayer, patPawLayer] {
             arm.removeAnimation(forKey: "duckFade")
             arm.opacity = 1
         }
@@ -586,181 +576,13 @@ final class CatPawView: UIView {
         duckAnimation.duration = 0.35
     }
 
-    /// Colors for one arm trio: base fill with a darker
-    /// outline (the head artwork has a dark outline; an
-    /// unoutlined arm read as a flat stick), a lighter
-    /// sheen band, darker fur strokes. All opaque.
-    private func styleArm(_ arm: CAShapeLayer,
-                          sheen: CAShapeLayer,
-                          fur: CAShapeLayer,
-                          palette: CatPawStyle.Palette) {
-        arm.fillColor = palette.body.cgColor
-        arm.strokeColor = UIColor(red: 0.23, green: 0.16,
-                                  blue: 0.13, alpha: 1).cgColor
-        arm.lineWidth = 1.6
-        arm.lineJoin = .round
-        sheen.fillColor = Self.shade(palette.body,
-                                     by: 1.18).cgColor
-        sheen.strokeColor = nil
-        sheen.opacity = 0.35
-        // Soft downy halo, not stubble -- and no shadow:
-        // the blurred shadow read as a black smudge
-        // around the arm on device (user). Just a wider
-        // pale copy under the arm, low alpha, no shadow
-        // at all; softness from the sheen + pale edge.
-        let halo = Self.shade(palette.body, by: 1.3)
-        fur.fillColor = halo.withAlphaComponent(0.18).cgColor
-        fur.strokeColor = nil
-        fur.shadowOpacity = 0
-        fur.shadowRadius = 0
-    }
-
-    /// Multiply (by < 1) or lift toward white (by > 1)
-    /// an opaque color, keeping it opaque.
-    private static func shade(_ color: UIColor,
-                              by factor: CGFloat) -> UIColor {
-        var r: CGFloat = 0, g: CGFloat = 0
-        var b: CGFloat = 0, a: CGFloat = 0
-        color.getRed(&r, green: &g, blue: &b, alpha: &a)
-        func lift(_ v: CGFloat) -> CGFloat {
-            factor <= 1 ? v * factor
-                : min(1, v + (1 - v) * (factor - 1))
-        }
-        return UIColor(red: lift(r), green: lift(g),
-                       blue: lift(b), alpha: 1)
-    }
-
-    /// Shared arm frame: unit direction, normal, and a
-    /// width scale so the short dangling arm stays
-    /// in proportion with a long reach.
-    private func armFrame(from origin: CGPoint,
-                          to paw: CGPoint)
-        -> (ux: CGFloat, uy: CGFloat, nx: CGFloat,
-            ny: CGFloat, length: CGFloat, scale: CGFloat) {
-        let dx = paw.x - origin.x
-        let dy = paw.y - origin.y
-        let length = max(1, hypot(dx, dy))
-        return (dx / length, dy / length,
-                -dy / length, dx / length, length,
-                min(1, max(0.55, length / 90)))
-    }
-
-    /// Real foreleg proportions (user: slender, small
-    /// round paw, nothing exaggerated; fluffy means
-    /// soft down, not stubble; edge is one smooth curve
-    /// with no bumps -- softness comes from the sheen
-    /// gradient and feathered halo, never from outline
-    /// undulation): ~10pt at the shoulder tapering to
-    /// ~7pt at the wrist, straight centerline.
-    private func armPath(from origin: CGPoint,
-                         to paw: CGPoint,
-                         inflate: CGFloat = 0) -> UIBezierPath {
-        let f = armFrame(from: origin, to: paw)
-        func edgePoint(_ t: CGFloat,
-                       side: CGFloat) -> CGPoint {
-            // Wrist flares into the ball hand over the
-            // last fifth so arm and ball merge instead
-            // of a thin wrist meeting a round ball.
-            let flare = t > 0.8
-                ? pow((t - 0.8) / 0.2, 2) * 1.5 : 0
-            let w = (5.5 * (1 - t) + 4.2 * t + flare)
-                * f.scale + inflate
-            return CGPoint(
-                x: origin.x + (paw.x - origin.x) * t
-                    + f.nx * side * w,
-                y: origin.y + (paw.y - origin.y) * t
-                    + f.ny * side * w)
-        }
-        var points: [CGPoint] = []
-        for i in 0...8 {
-            points.append(edgePoint(CGFloat(i) / 8, side: 1))
-        }
-        let baseAngle = atan2(f.ny, f.nx)
-        for i in 1...24 {
-            let angle = baseAngle
-                - CGFloat(i) / 24 * .pi
-            let r = 6.2 * f.scale + inflate
-            points.append(CGPoint(
-                x: paw.x + cos(angle) * r,
-                y: paw.y + sin(angle) * r))
-        }
-        for i in stride(from: 8, through: 0, by: -1) {
-            points.append(edgePoint(CGFloat(i) / 8, side: -1))
-        }
-        let path = UIBezierPath()
-        path.move(to: points[0])
-        for i in 1..<points.count {
-            let mid = CGPoint(
-                x: (points[i - 1].x + points[i].x) / 2,
-                y: (points[i - 1].y + points[i].y) / 2)
-            path.addQuadCurve(to: mid,
-                              controlPoint: points[i - 1])
-        }
-        path.close()
-        return path
-    }
-
-    /// Lighter band along the upper side of the arm:
-    /// fake gradient/volume so the fill is not flat.
-    private func sheenPath(from origin: CGPoint,
-                           to paw: CGPoint) -> UIBezierPath {
-        let f = armFrame(from: origin, to: paw)
-        func point(_ rawT: CGFloat,
-                   side: CGFloat) -> CGPoint {
-            // Inset + tapered ends: a flat-ended band on
-            // the short resting arm read as a rectangle
-            // sticker on the body.
-            let t = 0.08 + 0.84 * rawT
-            let taper = 0.2 + 0.8 * sin(.pi * rawT)
-            let w = (2.4 * (1 - t) + 1.8 * t) * f.scale
-                * taper
-            let cx = origin.x + (paw.x - origin.x) * t
-                + f.nx * 1.5 * f.scale
-            let cy = origin.y + (paw.y - origin.y) * t
-                + f.ny * 1.5 * f.scale
-            return CGPoint(x: cx + f.nx * side * w,
-                           y: cy + f.ny * side * w)
-        }
-        let path = UIBezierPath()
-        let steps = 24
-        path.move(to: point(0, side: 1))
-        for i in 1...steps {
-            path.addLine(to: point(CGFloat(i) / CGFloat(steps),
-                                   side: 1))
-        }
-        for i in stride(from: steps, through: 0, by: -1) {
-            path.addLine(to: point(CGFloat(i) / CGFloat(steps),
-                                   side: -1))
-        }
-        path.close()
-        return path
-    }
-
-    /// Downy halo outline: the arm shape inflated a
-    /// touch, drawn pale and feathered under the arm.
-    /// Same structure as armPath so keyframe
-    /// interpolation stays in sync.
-    private func furPath(from origin: CGPoint,
-                         to paw: CGPoint) -> UIBezierPath {
-        let f = armFrame(from: origin, to: paw)
-        return armPath(from: origin, to: paw,
-                       inflate: 1.6 * f.scale)
-    }
-
-    /// Doraemon-style ball hand (user): a plain round
-    /// ball, no fingers, no toe beans, dark outline --
-    /// drawn on the old pad layers over the arm's end.
-    private func padPath(at paw: CGPoint,
-                         scale: CGFloat = 1) -> UIBezierPath {
-        let r = 6.2 * scale
-        return UIBezierPath(ovalIn: CGRect(
-            x: paw.x - r, y: paw.y - r,
-            width: r * 2, height: r * 2))
-    }
-
     // MARK: - Static head (user-supplied artwork)
 
     private static func loadHead(style: CatPawStyle) -> UIImage? {
         UIImage(named: "cat-\(style.rawValue)")
+    }
+
+    private static func loadArm(style: CatPawStyle) -> UIImage? {
+        UIImage(named: "arm-\(style.rawValue)")
     }
 }
