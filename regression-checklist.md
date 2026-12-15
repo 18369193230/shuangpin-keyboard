@@ -84,3 +84,4 @@
 - large 档永不加载（2026-12-15）：rerank 宽 suffix（整句候选 >8 token）与联想长上下文（>32 token）都不得升 large，prefix 截断 32、宽行共同头分组评分、仍宽保引擎序；loadMs 不得出现 large，subsys model 只许 t8/p32/step_b16_p32_s8；切 App 后打长句 peak 不得再 80 量级
 - 切屏叠加：viewWillAppear 先拆其他 VC 视图树（系统按宿主保留 VC，旧宿主 disappear 可能未跑），只许一个玻璃树在屏；切回旧宿主重建正常、buffer 保留
 - tail-sentence 不得 miss 重跑 clean beam：缓存命中用 beam 最佳句，miss 用嵌套候选首个整覆盖干净行；单字母 prefix 缓存与 limit 无关（60/256 共用一条），tail-sentence avg 回 1ms 量级
+- 长句单字母纠错召回（dazohbde 打字后的，2026-12-15）：纠错 dp 剪枝干净 32+纠错 8（清单一直写 8、引擎曾漂移成 4），纠错句尾巴留 10 进展开/rerank 头部；纠错行带 variant（正确）码的 codeBoost，学习在正确码下计（dazo->dazi 打字），correctedRowsCache 与 segmentRowsCache 同步失效；dazo 有打字、dazohbde 打字后的须进候选（选过一次打字即进 rerank 头部），woxdkjkk 我想看看不退化；离线注入恢复 top5 73->80/top16 92->104，干净 top1/top5 与 corr_in_top5 不变，expansions +6%

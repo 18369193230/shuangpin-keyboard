@@ -771,7 +771,7 @@ def beam_corrected(code, by_code, boundary, overlay, penalty,
             continue
         seen.add(text)
         (corr_out if corrected else clean_out).append((text, sc))
-    return clean_out[:5], corr_out[:5]
+    return clean_out[:16], corr_out[:10]
 
 
 def assemble(code, by_code, boundary, exact_n, beam_n, sentences,

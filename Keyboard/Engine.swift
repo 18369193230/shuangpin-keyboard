@@ -3910,14 +3910,16 @@ final class Engine {
     /// ~2.6x the clean expansions per keystroke. Unified measures
     /// 2463 vs 1540 expansions/sentence (1.60x, eval_rank.py
     /// --inject; 2603 vs 1629 on 3+ syllables, same ratio).
-    /// Pruning: correction on keeps 32 clean + 4 corrected per
+    /// Pruning: correction on keeps 32 clean + 8 corrected per
     /// landing position so an early correction is not pruned
     /// away; correction off keeps 32 clean. The final clean
-    /// list keeps 16 sentences: the merged lane shows 5, the
-    /// rest ride the candidate tail for the rerank head.
-    /// Clean rows carry codeBoost and learned phrases; corrected
-    /// rows carry neither (the word was learned, if at all, under
-    /// its correct code, not the mistyped segment code).
+    /// list keeps 16 sentences and the corrected list 10: the
+    /// merged lane shows 5, the rest ride the candidate tail
+    /// for the rerank head. Clean rows carry codeBoost and
+    /// learned phrases; corrected rows carry codeBoost under
+    /// the variant (correct) code -- the correction hypothesis
+    /// is that the user meant that code, and the word was
+    /// learned, if at all, under it (dazo -> dazi 打字).
     private func beamSentences(
         _ buffer: String, allowCorrection: Bool,
         context: String = ""
@@ -4184,16 +4186,16 @@ final class Engine {
                     var clean: [BeamState] = []
                     var corr: [BeamState] = []
                     clean.reserveCapacity(32)
-                    corr.reserveCapacity(4)
+                    corr.reserveCapacity(8)
                     for state in dp[i + 1].sorted(by: {
                         $0.score > $1.score
                     }) {
                         if state.corrected {
-                            if corr.count < 4 { corr.append(state) }
+                            if corr.count < 8 { corr.append(state) }
                         } else if clean.count < 32 {
                             clean.append(state)
                         }
-                        if clean.count == 32, corr.count == 4 {
+                        if clean.count == 32, corr.count == 8 {
                             break
                         }
                     }
@@ -4201,10 +4203,20 @@ final class Engine {
                     // 16+4 for speed): the gram + model rerank
                     // can only rescue a sentence that survived
                     // pruning, and 打起字来 never reached the
-                    // candidate list at 16. Corrected stays 4:
-                    // typo recovery was 75/129 at 16+4 vs
-                    // 78/129 at 32+8, and the corrected lane
-                    // is not what the wider clean pool feeds.
+                    // candidate list at 16. Corrected 4 -> 8
+                    // (the checklist always said 32+8; the
+                    // engine had drifted to 32+4): a corrected
+                    // path competes with every other variant of
+                    // the same segment plus suffix variants, so
+                    // at 4 the intended sentence is pruned
+                    // before the suffix even lands (dazohbde
+                    // 打字后的 absent, while dazo alone shows
+                    // 打字 through the fuzzy lane). Offline
+                    // (base db, no gram, 129 injected typos):
+                    // recovery top5 73 -> 80, top16 92 -> 104
+                    // with the final list widened to 10, clean
+                    // top1/top5 and corrected-in-top5
+                    // unchanged, expansions +6%.
                     dp[i + 1] = clean + corr
                 } else {
                     dp[i + 1] = Array(dp[i + 1].sorted {
@@ -4229,7 +4241,7 @@ final class Engine {
             ? (buffer, allowCorrection, dp, arena) : nil
         PerfLog.recordStage("beam-rows", CFAbsoluteTimeGetCurrent() - rowsMs / 1000)
         PerfLog.recordStage("beam-expand", CFAbsoluteTimeGetCurrent() - expandMs / 1000)
-        // Reconstruct text only for final states (<=36):
+        // Reconstruct text only for final states (<=40):
         // walk parent pointers, words come out reversed.
         func text(of state: BeamState) -> String {
             var words: [String] = []
@@ -4257,7 +4269,7 @@ final class Engine {
             .sorted { $0.score > $1.score }
             .map { (text(of: $0), $0.score) }
             .filter { !$0.0.isEmpty && seenCorr.insert($0.0).inserted }
-            .prefix(5).map { $0 }
+            .prefix(10).map { $0 }
         return (clean: clean, corrected: corrected)
     }
 
@@ -4279,7 +4291,18 @@ final class Engine {
                 variant[index] = neighbour
                 let variantCode = String(variant)
                 for row in fuzzyVariantRows(variantCode) {
+                    // codeBoost under the variant code: the
+                    // hypothesis is the user meant that code,
+                    // so picks learned under it count. Without
+                    // it a personally common word (打字 under
+                    // dazi) loses the corrected pool to
+                    // dictionary-common variants (动作/打造)
+                    // and the long sentence never forms.
+                    // correctedRowsCache is cleared everywhere
+                    // segmentRowsCache is, so learning cannot
+                    // leave a stale boost behind.
                     let score = frequencyScore(variantCode, row.0, row.1)
+                        + codeBoost(variantCode, row.0)
                         - Self.boundaryCost - penalty
                     if best[row.0] == nil || score > best[row.0]! {
                         best[row.0] = score
