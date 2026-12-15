@@ -1780,17 +1780,32 @@ final class VimeMLReranker {
                 config.computeUnits = .cpuAndNeuralEngine
                 config.functionName = name
                 do {
-                    let plan = try await MLComputePlan.load(
-                        contentsOf: compiled,
-                        configuration: config)
-                    autoreleasepool {
-                        parts.append(
-                            Self.summarize(plan: plan, name: name))
+                    // Scope the plan so it deallocates
+                    // before the next function loads, then
+                    // return its arena pages. MLComputePlan
+                    // .load materializes the model graph;
+                    // without relief the transient stayed in
+                    // the arena as fragmentation -- entering
+                    // settings at ~36MB and leaving at ~56MB
+                    // on device (1.1.30 log, copy-log is the
+                    // only diagnose trigger and it runs in
+                    // settings), which then read as a
+                    // panel-switch peak.
+                    let summary: String
+                    do {
+                        let plan = try await MLComputePlan.load(
+                            contentsOf: compiled,
+                            configuration: config)
+                        summary = autoreleasepool {
+                            Self.summarize(plan: plan, name: name)
+                        }
                     }
+                    parts.append(summary)
                 } catch {
                     parts.append("\(name): plan failed "
                         + String(describing: error))
                 }
+                malloc_zone_pressure_relief(nil, 0)
             }
             PerfLog.aneLine = "ane: "
                 + parts.joined(separator: " | ")

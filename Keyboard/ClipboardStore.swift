@@ -146,6 +146,13 @@ final class ClipboardStore {
         let completions = loadCompletions
         loadCompletions = []
         for completion in completions { completion() }
+        // Decode/merge/write transients (journal merge,
+        // streaming rewrite buffers) are dead once the
+        // panel has its rows; return their arena pages
+        // now instead of carrying them as fragmentation
+        // until panel close (frag 73.8 on device, 1.1.30
+        // log). Panel open is not the typing hot path.
+        malloc_zone_pressure_relief(nil, 0)
     }
 
     /// Drop the decoded history. The file (plus journal) is

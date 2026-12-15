@@ -807,6 +807,7 @@ final class Engine {
                     path: dictionaryURL(id: active).path,
                     generation: dictionaryGenerationValue)
                 accessLock.unlock()
+                prewarmShortPrefixCache()
                 DispatchQueue.main.async {
                     NotificationCenter.default.post(
                         name: .dictionaryOverlayLoaded, object: nil)
@@ -1113,6 +1114,7 @@ final class Engine {
         if reloadOverlay {
             buildWordFreqIndex(path: path,
                                generation: dictionaryGenerationValue)
+            prewarmShortPrefixCache()
         }
         return true
     }
@@ -2512,6 +2514,42 @@ final class Engine {
     /// hundred codes; byte-capped like every other cache
     /// (it used to be an unbounded dictionary).
     private var shortPrefixCache = HalfEvictingCache<[(String, Int)]>(limit: 800, byteLimit: 500_000, costOf: { rows in rows.reduce(48) { $0 + 48 + $1.0.utf8.count } })
+
+    /// Fill the 26 single-initial entries off the typing
+    /// path. A cold initial is 26 index seeks plus a
+    /// frequencyScore pass over every single under it
+    /// (y: 726 rows) with scattered mmap page faults --
+    /// that cold scan is the remaining tail-sentence
+    /// spike (avg 2.42 / p95 10.45 on device, 1.1.30
+    /// log; warm initials are a cache hit). Runs on a
+    /// utility queue after the overlay lands (rows carry
+    /// frequencyScore, so prewarming before the overlay
+    /// would memoize pre-overlay scores), taking
+    /// accessLock per initial and releasing it between
+    /// initials so typing interleaves; a dictionary swap
+    /// mid-prewarm aborts via the generation check (the
+    /// swap clears the cache and starts its own prewarm).
+    /// Resident cost is the cache's existing byte quota:
+    /// 26 entries of <=256 rows, ~340KB estimated, inside
+    /// the 500KB shortPrefix budget.
+    private func prewarmShortPrefixCache() {
+        DispatchQueue.global(qos: .utility).async { [self] in
+            accessLock.lock()
+            let generation = dictionaryGenerationValue
+            accessLock.unlock()
+            for initial in "abcdefghijklmnopqrstuvwxyz" {
+                accessLock.lock()
+                guard dictionaryGenerationValue == generation,
+                      db != nil else {
+                    accessLock.unlock()
+                    return
+                }
+                _ = prefix(String(initial), limit: 60,
+                           singleCharacterOnly: true)
+                accessLock.unlock()
+            }
+        }
+    }
 
     private func prefix(_ code: String, limit: Int,
                         singleCharacterOnly: Bool = false) -> [(String, Int)] {

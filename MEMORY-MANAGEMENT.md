@@ -165,3 +165,16 @@ key p95 ≤1.5ms、strip p95 ≤4ms。超线先查档位（tier 行）与池（c
     60格分片、签名守卫过期 chunk。tail-sentence
     avg8.3 是单字母前缀范围扫描全长码排序，改26个
     二字母码索引直查。
+14. 重面板峰与 tail 冷查（2026-12-15，1.1.30 mem36.6/
+    peak49.3/frag73.8，settings->clipboard before56.0）：
+    峰不在切面板瞬间，进 settings 时 36 量级、离开时
+    56——settings 里复制日志触发 diagnoseComputePlan，
+    MLComputePlan.load 逐函数物化模型图，plan 释放后
+    arena 页不归还成碎片。改 plan 作用域内释放+每函数
+    后 relief；剪贴板解码合并的临时分配在 finishLoad
+    后同样归还。tail-sentence avg2.42/p95 10.45 是
+    每个新首字母冷扫 26 码+全单字 frequencyScore+
+    mmap 散页 fault，暖首字母是缓存命中；改 overlay
+    落地后 utility 队列预热 26 首字母（逐个拿锁放锁
+    让打字插队，词库切换世代守卫中止），常驻在
+    shortPrefix 既有 500KB 配额内。

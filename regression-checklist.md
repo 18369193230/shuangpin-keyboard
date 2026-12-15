@@ -87,3 +87,4 @@
 - 长句单字母纠错召回（dazohbde 打字后的，2026-12-15）：纠错 dp 剪枝干净 32+纠错 8（清单一直写 8、引擎曾漂移成 4），纠错句尾巴留 10 进展开/rerank 头部；纠错行带 variant（正确）码的 codeBoost，学习在正确码下计（dazo->dazi 打字），correctedRowsCache 与 segmentRowsCache 同步失效；dazo 有打字、dazohbde 打字后的须进候选（选过一次打字即进 rerank 头部），woxdkjkk 我想看看不退化；离线注入恢复 top5 73->80/top16 92->104，干净 top1/top5 与 corr_in_top5 不变，expansions +6%
 - 内存收尾（2026-12-15）：settings->letters 不得瞬时峰（重面板关闭先 detach+同步 relief 再贴 letters，打开重面板同理先扫再建）；空闲 arena 归还须在打字/提交/切面板三路径都武装；展开网格 60 格分片建、签名过期 chunk 必须中止（yi 展开乙/135 全集仍补齐）；单字母单字补全走 26 码索引直查，不得范围扫描全长码排序，tail-sentence avg 回个位数以下
 - 联想去泛化（2026-12-15）：phrase 头部须空上下文重评分做条件增益（PMI 混合）排序，有没有/是不是类泛化短语不得默认占栏；返回 8 条过词典门再 cap 3 槽；联想必须跑、不回退，20M 模型天花板与排序问题分开判
+- 重面板峰（2026-12-15）：settings 里复制日志后离开 settings，before 不得再 56 量级（diagnose plan 逐函数释放+relief）；clipboard 解码后 arena 归还；tail-sentence 冷首字母由启动预热覆盖，p95 回个位数，yi 乙/135 全集与具名案例名次不变
