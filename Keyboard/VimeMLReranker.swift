@@ -1294,7 +1294,7 @@ final class VimeMLReranker {
         let output = try scoreModel.prediction(from: provider)
         guard let logprobs = output
             .featureValue(for: "target_logprobs")?.multiArrayValue
-        else { return nil }
+        else { throw CocoaError(.featureUnsupported) }
         // Pointer reads for the same reason as the
         // input writes above; fail closed on an
         // unexpected shape/dtype instead of walking
