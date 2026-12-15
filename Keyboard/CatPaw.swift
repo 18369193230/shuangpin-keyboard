@@ -1,7 +1,10 @@
 import UIKit
 
-/// Cat styles for the paw-pat decoration. Vector-drawn in
-/// code; no image assets bundled.
+/// Cat styles for the paw-pat decoration. Head artwork
+/// is user-supplied (five heads cut from one sheet,
+/// background keyed out, bundled as cat-<style>.png at
+/// 151x150px); pupils are code layers over the painted
+/// irises so the gaze can follow the pressed key.
 enum CatPawStyle: String, CaseIterable {
     case orange
     case black
@@ -94,8 +97,8 @@ enum CatPawStyle: String, CaseIterable {
 /// never blocks typing.
 ///
 /// Memory-first (user rule: fun feature, must not bloat
-/// memory): the whole static cat head is ONE small rendered
-/// image (50x38pt, reused, released on stop); the moving
+/// memory): the whole static cat head is ONE small bundled
+/// image (48x48pt display, reused, released on stop); the moving
 /// parts are four CAShapeLayers total (two dangling arms,
 /// one pat arm, one key flash) and reused animation
 /// objects. No display link, no per-press view/layer
@@ -177,8 +180,8 @@ final class CatPawView: UIView {
     // y=43, still inside the top bar, clear of the keys.
     // Only the pat arm reaches down to the pressed key.
     private var centerX: CGFloat { bounds.width / 2 }
-    private let headCenterY: CGFloat = 19
-    private let headImageSize = CGSize(width: 50, height: 38)
+    private let headCenterY: CGFloat = 24
+    private let headImageSize = CGSize(width: 48, height: 48)
     /// Ducked: mask keeps only above this y visible --
     /// just above the top-row key faces (54pt top bar
     /// plus a hair), so the sunk head hides behind the
@@ -260,7 +263,7 @@ final class CatPawView: UIView {
         isRunning = true
         isHidden = false
         if headView.image == nil || styleChanged {
-            headView.image = Self.renderHead(style: style)
+            headView.image = Self.loadHead(style: style)
         }
         if headView.superview == nil {
             layer.addSublayer(highlightLayer)
@@ -353,26 +356,27 @@ final class CatPawView: UIView {
     }
 
     /// Pupil/highlight paths in head-image coordinates
-    /// (50x38), matching the iris positions renderHead
-    /// draws in its 84x64 space. Static paths; only the
-    /// group transform moves.
+    /// (48x48). Iris centers/radius measured on the
+    /// supplied sheet (all five heads share geometry):
+    /// centers at x fractions 61/218 and 156/218, y
+    /// 120/217, iris radius 15.5/218 of the width.
+    /// Static paths; only the group transform moves.
     private func layoutPupils() {
-        let sx = headImageSize.width / 84
-        let sy = headImageSize.height / 64
+        let w = headImageSize.width
+        let h = headImageSize.height
+        let irisR = 15.5 / 218 * w
         let pupils = UIBezierPath()
         let dots = UIBezierPath()
-        for side in [CGFloat(-1), CGFloat(1)] {
-            let ex = 42 + side * 14.5
-            let ey: CGFloat = 35
+        for fx in [CGFloat(61) / 218, CGFloat(156) / 218] {
+            let ex = fx * w
+            let ey = 120.0 / 217 * h
+            let pr = irisR * 0.48
             pupils.append(UIBezierPath(ovalIn: CGRect(
-                x: (ex - 3.1) * sx, y: (ey - 4.6) * sy,
-                width: 6.2 * sx, height: 9.2 * sy)))
+                x: ex - pr, y: ey - pr * 1.15,
+                width: pr * 2, height: pr * 2.3)))
             dots.append(UIBezierPath(ovalIn: CGRect(
-                x: (ex - 2.2) * sx, y: (ey - 3.8) * sy,
-                width: 2.4 * sx, height: 2.4 * sy)))
-            dots.append(UIBezierPath(ovalIn: CGRect(
-                x: (ex + 0.8) * sx, y: (ey + 1.6) * sy,
-                width: 1.6 * sx, height: 1.6 * sy)))
+                x: ex - pr * 0.45, y: ey - pr * 0.75,
+                width: pr * 0.4, height: pr * 0.4)))
         }
         pupilLayer.path = pupils.cgPath
         pupilLayer.fillColor = UIColor(
@@ -388,9 +392,9 @@ final class CatPawView: UIView {
     private func lookAt(keyCenter: CGPoint) {
         let dx = max(-1, min(1,
             (keyCenter.x - centerX) / max(1, bounds.width / 2)))
-            * 2.2
+            * 1.2
         let dy = max(0, min(1,
-            (keyCenter.y - headCenterY) / 140)) * 1.8
+            (keyCenter.y - headCenterY) / 140)) * 1.0
         moveGaze(to: CGPoint(x: dx, y: dy), duration: 0.18)
     }
 
@@ -630,168 +634,9 @@ final class CatPawView: UIView {
         return path
     }
 
-    // MARK: - Static head (rendered once per style)
+    // MARK: - Static head (user-supplied artwork)
 
-    private static func renderHead(style: CatPawStyle) -> UIImage {
-        // Drawn in an 84x64 coordinate space, scaled to
-        // the 50x38 bitmap. Sanrio-like round style
-        // (user asked for Kuromi/My Melody drawing style;
-        // borrow the style, not the characters): super
-        // round mochi face with puffy cheeks, small round
-        // ears, oval bean eyes, tiny nose/mouth, big soft
-        // blush, rounded bow accessory on the head.
-        // Proportions verified on a local render of all
-        // five styles (cat-preview2.png) before
-        // committing. Same bitmap size; memory unchanged.
-        let size = CGSize(width: 50, height: 38)
-        let palette = style.palette
-        let renderer = UIGraphicsImageRenderer(size: size)
-        return renderer.image { rendererContext in
-            let ctx = rendererContext.cgContext
-            ctx.scaleBy(x: size.width / 84,
-                        y: size.height / 64)
-            let cx: CGFloat = 42
-            let cy: CGFloat = 36
-            func fill(_ path: UIBezierPath, _ color: UIColor) {
-                color.setFill()
-                path.fill()
-            }
-            func ellipse(_ rect: CGRect) -> UIBezierPath {
-                UIBezierPath(ovalIn: rect)
-            }
-            // Small round ears, pink inners.
-            for side in [CGFloat(-1), CGFloat(1)] {
-                let ex = cx + side * 23
-                fill(ellipse(CGRect(x: ex - 9.5, y: cy - 33,
-                                    width: 19, height: 18)),
-                     palette.body)
-                fill(ellipse(CGRect(x: ex - 5, y: cy - 29.5,
-                                    width: 10, height: 10)),
-                     palette.earInner)
-            }
-            // Super round mochi face: superellipse
-            // (exponent 2.35) is fuller at the cheeks and
-            // chin than a plain ellipse. Rendered once
-            // into the bitmap, so the point loop is free.
-            func headPath() -> UIBezierPath {
-                let path = UIBezierPath()
-                let exponent: CGFloat = 2.35
-                for i in 0...72 {
-                    let t = CGFloat(i) / 72 * 2 * .pi
-                    let c = cos(t)
-                    let sn = sin(t)
-                    let x = cx + 35 * (c < 0 ? -1 : 1)
-                        * pow(abs(c), 2 / exponent)
-                    let y = cy + 25.5 * (sn < 0 ? -1 : 1)
-                        * pow(abs(sn), 2 / exponent)
-                    if i == 0 {
-                        path.move(to: CGPoint(x: x, y: y))
-                    } else {
-                        path.addLine(to: CGPoint(x: x, y: y))
-                    }
-                }
-                path.close()
-                return path
-            }
-            fill(headPath(), palette.body)
-            // Puffy cheeks.
-            for side in [CGFloat(-1), CGFloat(1)] {
-                fill(ellipse(CGRect(
-                    x: cx + side * 23 - 12, y: cy + 1,
-                    width: 24, height: 22)), palette.body)
-            }
-            // Calico patches, clipped to the face.
-            if style == .calico {
-                ctx.saveGState()
-                headPath().addClip()
-                fill(ellipse(CGRect(x: cx - 37, y: cy - 28,
-                                    width: 34, height: 23)),
-                     UIColor(red: 0.98, green: 0.67,
-                             blue: 0.35, alpha: 1))
-                fill(ellipse(CGRect(x: cx + 12, y: cy - 27,
-                                    width: 26, height: 21)),
-                     UIColor(red: 0.27, green: 0.25,
-                             blue: 0.27, alpha: 1))
-                ctx.restoreGState()
-                for side in [CGFloat(-1), CGFloat(1)] {
-                    fill(ellipse(CGRect(
-                        x: cx + side * 23 - 12, y: cy + 5,
-                        width: 24, height: 18)), palette.body)
-                }
-            }
-            // Soft outline so pale styles read on the
-            // light keyboard.
-            let outline = headPath()
-            outline.lineWidth = 1.2
-            palette.body.withAlphaComponent(0.45).setStroke()
-            outline.stroke()
-            // Plush top highlight, clipped to the face.
-            ctx.saveGState()
-            headPath().addClip()
-            UIColor(white: 1, alpha: 0.14).setFill()
-            ellipse(CGRect(x: cx - 26, y: cy - 25,
-                           width: 52, height: 22)).fill()
-            ctx.restoreGState()
-            // Forehead stripes (orange/gray), short+soft.
-            if let stripe = palette.stripe {
-                for dx in [-11, 0, 11] as [CGFloat] {
-                    fill(ellipse(CGRect(
-                        x: cx + dx - 1.7, y: cy - 24.5,
-                        width: 3.4, height: 8)),
-                         stripe.withAlphaComponent(0.75))
-                }
-            }
-            // Big soft blush.
-            for side in [CGFloat(-1), CGFloat(1)] {
-                fill(ellipse(CGRect(
-                    x: cx + side * 24 - 7.5, y: cy + 4,
-                    width: 15, height: 8)),
-                     UIColor(red: 1.0, green: 0.65,
-                             blue: 0.71, alpha: 0.75))
-            }
-            // Oval bean eyes: iris baked in, pupils and
-            // highlights are separate layers
-            // (layoutPupils) so gaze follows the key.
-            for side in [CGFloat(-1), CGFloat(1)] {
-                let ex = cx + side * 14.5
-                fill(ellipse(CGRect(x: ex - 4.8, y: cy - 7.2,
-                                    width: 9.6, height: 12.4)),
-                     palette.eye)
-            }
-            // Tiny nose + small omega mouth.
-            fill(ellipse(CGRect(x: cx - 2.4, y: cy + 6.5,
-                                width: 4.8, height: 3.2)),
-                 UIColor(red: 0.98, green: 0.55,
-                         blue: 0.65, alpha: 1))
-            let mouth = UIBezierPath()
-            mouth.lineWidth = 1.4
-            mouth.lineCapStyle = .round
-            mouth.move(to: CGPoint(x: cx - 7, y: cy + 12))
-            mouth.addQuadCurve(
-                to: CGPoint(x: cx, y: cy + 12),
-                controlPoint: CGPoint(x: cx - 3.5,
-                                      y: cy + 16))
-            mouth.addQuadCurve(
-                to: CGPoint(x: cx + 7, y: cy + 12),
-                controlPoint: CGPoint(x: cx + 3.5,
-                                      y: cy + 16))
-            UIColor(red: 0.43, green: 0.29, blue: 0.29,
-                    alpha: 0.9).setStroke()
-            mouth.stroke()
-            // Rounded bow accessory at the right ear.
-            let bx = cx + 24
-            let by = cy - 24
-            for side in [CGFloat(-1), CGFloat(1)] {
-                fill(ellipse(CGRect(
-                    x: bx + side * 7 - 6, y: by - 4.5,
-                    width: 12, height: 9)), palette.bowtie)
-            }
-            fill(ellipse(CGRect(x: bx - 3.2, y: by - 3.2,
-                                width: 6.4, height: 6.4)),
-                 palette.bowtie)
-            fill(ellipse(CGRect(x: bx - 1.4, y: by - 1.4,
-                                width: 2.8, height: 2.8)),
-                 UIColor(white: 1, alpha: 0.85))
-        }
+    private static func loadHead(style: CatPawStyle) -> UIImage? {
+        UIImage(named: "cat-\(style.rawValue)")
     }
 }
