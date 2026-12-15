@@ -55,18 +55,20 @@ enum CatPawStyle: String, CaseIterable {
 /// Idle: 1.2s after the last press (or after appearing)
 /// the cat sinks down behind the top key row (user:
 /// hide behind the T/Y keys, not at the very top edge)
-/// -- the head translates down 40pt while a clipping
-/// container shrinks to y=57 (just above the top-row
-/// key faces, under the 54pt top bar), so only the ear
-/// tips and forehead peek out above T/Y and the rest
-/// reads as hidden behind the keys. Both run in ONE
-/// UIView animation (0.45s): the previous mask-layer
-/// animations did not interpolate on device and the
-/// body vanished in a single frame (user video
-/// 2026-12-15). Arms fade with it. The next press
-/// wakes it instantly (clip restored, head pops back
-/// up) and the pat proceeds in the same beat, so
-/// typing never waits on the cat.
+/// -- the whole cat sinks down 40pt at a constant
+/// speed behind a FIXED clip line at y=57 (just above
+/// the top-row key faces, under the 54pt top bar), so
+/// bell, chin, mouth, nose and eyes submerge behind
+/// the keys one after another and only the ear tips
+/// and forehead peek out above T/Y (user 2026-12-15).
+/// The clip height must NOT animate: shrinking it
+/// from full bounds compressed every part's crossing
+/// into the last 10% of the animation, so the body
+/// vanished almost in one frame (user video). Arms
+/// fade with it. The next press wakes it (head rises
+/// back through the same clip line) and the pat
+/// proceeds in the same beat, so typing never waits
+/// on the cat.
 final class CatPawView: UIView {
     private(set) var style: CatPawStyle = .orange
     private var isRunning = false
@@ -98,10 +100,10 @@ final class CatPawView: UIView {
     private let tiltAnimation = CABasicAnimation(
         keyPath: "transform.rotation.z")
     /// Idle-duck clip: one reused container holding the
-    /// head view. Ducking animates its frame height
-    /// from full bounds down to the ear strip in the
-    /// same UIView animation that sinks the head, so
-    /// clip and sink stay in lockstep frame by frame.
+    /// head view, permanently clipped at the ear strip
+    /// (the resting cat, y 0-50, fits inside it). Only
+    /// the head's translation animates, at constant
+    /// speed, so parts submerge one by one.
     private let duckClipView = UIView()
     private let fadeAnimation = CABasicAnimation(
         keyPath: "opacity")
@@ -201,7 +203,7 @@ final class CatPawView: UIView {
         duckClipView.isUserInteractionEnabled = false
         duckClipView.backgroundColor = .clear
         duckClipView.clipsToBounds = true
-        fadeAnimation.duration = 0.45
+        fadeAnimation.duration = 0.6
         fadeAnimation.timingFunction = CAMediaTimingFunction(
             name: .easeInEaseOut)
     }
@@ -215,14 +217,11 @@ final class CatPawView: UIView {
         if isRunning, bounds.width > 0,
            abs(bounds.width - builtWidth) > 1 {
             layoutCat()
-            if isDucked {
-                // Width changed mid-duck (rotation): snap
-                // the clip to the new ear strip.
-                duckClipView.layer.removeAllAnimations()
-                duckClipView.frame = CGRect(
-                    x: 0, y: 0, width: bounds.width,
-                    height: duckMaskHeight)
-            }
+            // Width changed (rotation): clip strip
+            // follows the new width; height never moves.
+            duckClipView.frame = CGRect(
+                x: 0, y: 0, width: bounds.width,
+                height: duckMaskHeight)
         }
     }
 
@@ -293,10 +292,9 @@ final class CatPawView: UIView {
 
     private func layoutCat() {
         builtWidth = bounds.width
-        duckClipView.frame = isDucked
-            ? CGRect(x: 0, y: 0, width: bounds.width,
-                     height: duckMaskHeight)
-            : bounds
+        duckClipView.frame = CGRect(
+            x: 0, y: 0, width: bounds.width,
+            height: duckMaskHeight)
         headView.frame = CGRect(
             x: centerX - headImageSize.width / 2, y: 0,
             width: headImageSize.width,
@@ -391,8 +389,8 @@ final class CatPawView: UIView {
     /// redirect the same layers/animations; nothing queues.
     func pat(keyFrame: CGRect) {
         guard isRunning, bounds.width > 0 else { return }
-        // Wake first, same beat: clip restored instantly
-        // so the pat is never clipped by the ear strip.
+        // Wake first, same beat: head rises back through
+        // the clip line while the pat proceeds.
         wake()
         scheduleIdle()
         if abs(bounds.width - builtWidth) > 1 { layoutCat() }
@@ -519,13 +517,12 @@ final class CatPawView: UIView {
         guard isRunning, !isDucked, bounds.width > 0
         else { return }
         isDucked = true
-        // Sink + clip in ONE UIView animation so the
-        // body slides down behind the top row gradually
-        // and progressively -- clip height and head
-        // translation interpolate together every frame.
-        // (Mask-layer animations snapped in one frame on
-        // device; user video 2026-12-15.) Arms fade out
-        // over the same span.
+        // Constant-speed sink behind the FIXED clip
+        // line: bell, chin, mouth, nose, eyes cross
+        // y=57 one after another (user 2026-12-15).
+        // Animating the clip height too compressed all
+        // crossings into the animation's last frames.
+        // Arms fade out over the same span.
         fadeAnimation.fromValue = 1
         fadeAnimation.toValue = 0
         for arm in [patArmLayer, patPawLayer] {
@@ -534,34 +531,29 @@ final class CatPawView: UIView {
             arm.add(fadeAnimation, forKey: "duckFade")
         }
         UIView.animate(
-            withDuration: 0.45, delay: 0,
-            options: [.curveEaseInOut,
+            withDuration: 0.6, delay: 0,
+            options: [.curveLinear,
                       .beginFromCurrentState]) {
-            self.duckClipView.frame = CGRect(
-                x: 0, y: 0, width: self.bounds.width,
-                height: self.duckMaskHeight)
             self.headView.transform = CGAffineTransform(
                 translationX: 0, y: self.duckSink)
         }
     }
 
-    /// Instant wake: clip restored, arm opacity reset,
-    /// then the head pops back up from behind the keys.
-    /// Safe to call when not ducked -- it just cancels
-    /// any pending duck.
+    /// Wake: arm opacity reset, head rises back up
+    /// through the fixed clip line (parts emerge in
+    /// reverse order). Safe to call when not ducked --
+    /// it just cancels any pending duck.
     private func wake() {
         idleWork?.cancel()
         idleWork = nil
         guard isDucked else { return }
         isDucked = false
-        duckClipView.layer.removeAllAnimations()
-        duckClipView.frame = bounds
         for arm in [patArmLayer, patPawLayer] {
             arm.removeAnimation(forKey: "duckFade")
             arm.opacity = 1
         }
         UIView.animate(
-            withDuration: 0.16, delay: 0,
+            withDuration: 0.25, delay: 0,
             options: [.curveEaseOut,
                       .beginFromCurrentState]) {
             self.headView.transform = .identity
