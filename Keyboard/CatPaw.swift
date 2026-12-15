@@ -30,6 +30,25 @@ enum CatPawStyle: String, CaseIterable {
         }
     }
 
+    /// Arm/body fill sampled from the supplied
+    /// artwork, for the shoulder blend shapes.
+    var armColor: UIColor {
+        switch self {
+        case .orange, .calico:
+            return UIColor(red: 1.0, green: 171.0 / 255,
+                           blue: 81.0 / 255, alpha: 1)
+        case .black:
+            return UIColor(red: 52.0 / 255, green: 50.0 / 255,
+                           blue: 61.0 / 255, alpha: 1)
+        case .white:
+            return UIColor(red: 254.0 / 255, green: 253.0 / 255,
+                           blue: 248.0 / 255, alpha: 1)
+        case .gray:
+            return UIColor(red: 174.0 / 255, green: 180.0 / 255,
+                           blue: 196.0 / 255, alpha: 1)
+        }
+    }
+
     static var saved: CatPawStyle {
         CatPawStyle(rawValue: Settings.catPawStyle) ?? .orange
     }
@@ -105,6 +124,23 @@ final class CatPawView: UIView {
     /// pose user-approved, unchanged). The container
     /// sinks/rises with the duck like armContainer.
     private let patShaftContainer = CALayer()
+    /// Shoulder blend (user 2026-12-15: shaft behind
+    /// the body alone still did not read as one with
+    /// it -- the arm left the bottom corner as a
+    /// constant-width stick cut by the body's own
+    /// outline). A tapered wedge behind the body,
+    /// root ~18pt wide inside the silhouette narrowing
+    /// to the 8pt shaft over 30pt, same fill as the
+    /// arm artwork with the dark outline only along
+    /// its two sides, so the silhouette flows
+    /// body -> shoulder -> arm with no notch. A small
+    /// same-color ellipse in FRONT of the body at the
+    /// exit point erases the body outline segment
+    /// that used to cut across the arm. Resting pose
+    /// untouched.
+    private let shoulderWedgeLayer = CAShapeLayer()
+    private let shoulderOutlineLayer = CAShapeLayer()
+    private let shoulderPatchLayer = CAShapeLayer()
     private let patPawLayer = CALayer()
     /// Resting short arms, index 0 = left, 1 = right,
     /// same two-slice artwork as the pat arm. The
@@ -127,6 +163,12 @@ final class CatPawView: UIView {
     private let pawPositionAnimation = CAKeyframeAnimation(
         keyPath: "position")
     private let pawAngleAnimation = CAKeyframeAnimation(
+        keyPath: "transform.rotation.z")
+    private let wedgeTransformAnimation = CAKeyframeAnimation(
+        keyPath: "transform")
+    private let patchPositionAnimation = CAKeyframeAnimation(
+        keyPath: "position")
+    private let patchAngleAnimation = CAKeyframeAnimation(
         keyPath: "transform.rotation.z")
     private let flashAnimation = CAKeyframeAnimation(keyPath: "opacity")
     /// Idle-duck clip: one reused container holding the
@@ -198,14 +240,14 @@ final class CatPawView: UIView {
     private func shoulder(side: CGFloat) -> CGPoint {
         CGPoint(x: centerX + side * 9, y: 44)
     }
-    /// Pat shoulder: deeper inside the trapezoid
-    /// (half-width ~10.5pt at y=44-46) than the
+    /// Pat shoulder: deep inside the trapezoid
+    /// (half-width ~10.5pt at y=42-46) than the
     /// resting shoulder, so the whole shaft root
     /// hides behind the body and the arm emerges
     /// through the silhouette edge -- one with the
     /// body, no root outline on the belly.
     private func patShoulder(side: CGFloat) -> CGPoint {
-        CGPoint(x: centerX + side * 7, y: 45)
+        CGPoint(x: centerX + side * 6, y: 42.5)
     }
     private func restingPaw(side: CGFloat) -> CGPoint {
         CGPoint(x: centerX + side * 12.5, y: 52)
@@ -235,7 +277,10 @@ final class CatPawView: UIView {
         for animation in [armLengthAnimation,
                           armAngleAnimation,
                           pawPositionAnimation,
-                          pawAngleAnimation] {
+                          pawAngleAnimation,
+                          wedgeTransformAnimation,
+                          patchPositionAnimation,
+                          patchAngleAnimation] {
             animation.keyTimes = keyTimes
             animation.duration = 0.3
             animation.timingFunctions = [
@@ -299,7 +344,10 @@ final class CatPawView: UIView {
             // behind it (user 2026-12-15).
             layer.addSublayer(highlightLayer)
             patShaftContainer.addSublayer(patArmLayer)
+            patShaftContainer.addSublayer(shoulderWedgeLayer)
+            patShaftContainer.addSublayer(shoulderOutlineLayer)
             layer.addSublayer(patShaftContainer)
+            armContainer.addSublayer(shoulderPatchLayer)
             for layer in restArmLayers + restPawLayers {
                 armContainer.addSublayer(layer)
             }
@@ -325,6 +373,13 @@ final class CatPawView: UIView {
         patGeneration += 1
         patArmLayer.removeAllAnimations()
         patPawLayer.removeAllAnimations()
+        for layer in [shoulderWedgeLayer,
+                      shoulderOutlineLayer,
+                      shoulderPatchLayer] {
+            layer.removeAllAnimations()
+            layer.opacity = 1
+            layer.removeFromSuperlayer()
+        }
         for layer in restArmLayers + restPawLayers {
             layer.removeAllAnimations()
             layer.opacity = 1
@@ -395,6 +450,7 @@ final class CatPawView: UIView {
             x: 0, y: 0, width: armWidth,
             height: armWidth * pawAspect)
         patPawLayer.isHidden = true
+        layoutShoulderBlend()
         for layer in restArmLayers {
             layer.contentsRect = patArmLayer.contentsRect
             layer.contentsGravity = .resize
@@ -413,6 +469,66 @@ final class CatPawView: UIView {
             red: 1.0, green: 0.45, blue: 0.62, alpha: 1).cgColor
         highlightLayer.opacity = 0
         layoutPupils()
+    }
+
+    /// Static shoulder-blend paths, built once per
+    /// layout: wedge local coords have the shoulder
+    /// origin at (11, 10), root 8pt behind it inside
+    /// the body, tapering 18pt -> 8pt over 30pt.
+    private func layoutShoulderBlend() {
+        let fill = style.armColor.cgColor
+        let wedge = UIBezierPath()
+        let outline = UIBezierPath()
+        var left: [CGPoint] = []
+        var right: [CGPoint] = []
+        for i in 0...16 {
+            let t = CGFloat(i) / 16
+            let y = 2 + 38 * t
+            let taper = pow(cos(t * .pi / 2), 1.4)
+            let half = 4 + 5 * taper
+            left.append(CGPoint(x: 11 - half, y: y))
+            right.append(CGPoint(x: 11 + half, y: y))
+        }
+        wedge.move(to: left[0])
+        for point in left.dropFirst() {
+            wedge.addLine(to: point)
+        }
+        for point in right.reversed() {
+            wedge.addLine(to: point)
+        }
+        wedge.close()
+        outline.move(to: left[0])
+        for point in left.dropFirst() {
+            outline.addLine(to: point)
+        }
+        outline.move(to: right[0])
+        for point in right.dropFirst() {
+            outline.addLine(to: point)
+        }
+        for layer in [shoulderWedgeLayer,
+                      shoulderOutlineLayer] {
+            layer.bounds = CGRect(x: 0, y: 0,
+                                  width: 22, height: 42)
+            layer.anchorPoint = CGPoint(x: 0.5,
+                                        y: 10.0 / 42)
+            layer.isHidden = true
+        }
+        shoulderWedgeLayer.path = wedge.cgPath
+        shoulderWedgeLayer.fillColor = fill
+        shoulderOutlineLayer.path = outline.cgPath
+        shoulderOutlineLayer.fillColor = nil
+        shoulderOutlineLayer.strokeColor = UIColor(
+            red: 40.0 / 255, green: 32.0 / 255,
+            blue: 30.0 / 255, alpha: 1).cgColor
+        shoulderOutlineLayer.lineWidth = 1.1
+        shoulderOutlineLayer.lineCap = .round
+        shoulderPatchLayer.bounds = CGRect(
+            x: 0, y: 0, width: 9, height: 14)
+        shoulderPatchLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        shoulderPatchLayer.path = UIBezierPath(
+            ovalIn: shoulderPatchLayer.bounds).cgPath
+        shoulderPatchLayer.fillColor = fill
+        shoulderPatchLayer.isHidden = true
     }
 
     /// Park both short front legs in front of the
@@ -543,6 +659,9 @@ final class CatPawView: UIView {
         layoutRestingArms()
         patArmLayer.isHidden = false
         patPawLayer.isHidden = false
+        shoulderWedgeLayer.isHidden = false
+        shoulderOutlineLayer.isHidden = false
+        shoulderPatchLayer.isHidden = false
 
         // Rigid arm: rotate from the shoulder to point
         // at the key, shaft length telescopes, paw tip
@@ -612,6 +731,66 @@ final class CatPawView: UIView {
         patPawLayer.removeAnimation(forKey: "patAngle")
         patPawLayer.add(pawAngleAnimation,
                         forKey: "patAngle")
+        // Shoulder wedge rides the same rotation; its
+        // length scales with reach so a near key does
+        // not get a 30pt shoulder blob over the key
+        // face, and retracting shrinks it back into
+        // the body. Patch center sits 9pt out along
+        // the arm, covering the body outline crossing.
+        func wedgeTransform(_ pose: (angle: CGFloat,
+                                     length: CGFloat))
+            -> NSValue {
+            let scale = max(0.35, min(1, pose.length / 50))
+            let transform = CATransform3DConcat(
+                CATransform3DMakeScale(1, scale, 1),
+                CATransform3DMakeRotation(
+                    pose.angle, 0, 0, 1))
+            return NSValue(caTransform3D: transform)
+        }
+        wedgeTransformAnimation.values = [
+            wedgeTransform(startPose),
+            wedgeTransform(targetPose),
+            wedgeTransform(targetPose),
+            wedgeTransform(restPose),
+        ]
+        for layer in [shoulderWedgeLayer,
+                      shoulderOutlineLayer] {
+            layer.position = origin
+            layer.transform = CATransform3DConcat(
+                CATransform3DMakeScale(
+                    1, max(0.35, min(1,
+                        restPose.length / 50)), 1),
+                CATransform3DMakeRotation(
+                    restPose.angle, 0, 0, 1))
+            layer.removeAnimation(forKey: "patWedge")
+            layer.add(wedgeTransformAnimation,
+                      forKey: "patWedge")
+        }
+        func patchCenter(_ point: CGPoint) -> CGPoint {
+            let dx = point.x - origin.x
+            let dy = point.y - origin.y
+            let length = max(1, hypot(dx, dy))
+            return CGPoint(x: origin.x + dx / length * 9,
+                           y: origin.y + dy / length * 9)
+        }
+        patchPositionAnimation.values = [
+            NSValue(cgPoint: patchCenter(start)),
+            NSValue(cgPoint: patchCenter(target)),
+            NSValue(cgPoint: patchCenter(target)),
+            NSValue(cgPoint: patchCenter(rest)),
+        ]
+        shoulderPatchLayer.position = patchCenter(rest)
+        shoulderPatchLayer.transform =
+            CATransform3DMakeRotation(restPose.angle, 0, 0, 1)
+        shoulderPatchLayer.removeAnimation(
+            forKey: "patPatchPosition")
+        shoulderPatchLayer.add(patchPositionAnimation,
+                               forKey: "patPatchPosition")
+        patchAngleAnimation.values = armAngleAnimation.values
+        shoulderPatchLayer.removeAnimation(
+            forKey: "patPatchAngle")
+        shoulderPatchLayer.add(patchAngleAnimation,
+                               forKey: "patPatchAngle")
 
         highlightLayer.path = UIBezierPath(
             roundedRect: keyFrame.insetBy(dx: 1, dy: 1),
@@ -630,6 +809,9 @@ final class CatPawView: UIView {
             else { return }
             self.patArmLayer.isHidden = true
             self.patPawLayer.isHidden = true
+            self.shoulderWedgeLayer.isHidden = true
+            self.shoulderOutlineLayer.isHidden = true
+            self.shoulderPatchLayer.isHidden = true
             // Hand shortens back beside the body, never
             // vanishes (user 2026-12-15).
             self.patSide = nil
@@ -670,7 +852,10 @@ final class CatPawView: UIView {
         // Arms fade out over the same span.
         fadeAnimation.fromValue = 1
         fadeAnimation.toValue = 0
-        for arm in [patArmLayer, patPawLayer]
+        for arm in [patArmLayer, patPawLayer,
+                    shoulderWedgeLayer,
+                    shoulderOutlineLayer,
+                    shoulderPatchLayer]
             + restArmLayers + restPawLayers {
             arm.opacity = 0
             arm.removeAnimation(forKey: "duckFade")
@@ -714,7 +899,10 @@ final class CatPawView: UIView {
         idleWork = nil
         guard isDucked else { return }
         isDucked = false
-        for arm in [patArmLayer, patPawLayer]
+        for arm in [patArmLayer, patPawLayer,
+                    shoulderWedgeLayer,
+                    shoulderOutlineLayer,
+                    shoulderPatchLayer]
             + restArmLayers + restPawLayers {
             arm.removeAnimation(forKey: "duckFade")
             arm.opacity = 1
