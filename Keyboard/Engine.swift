@@ -782,6 +782,7 @@ final class Engine {
                 // the pre-overlay dictionary in the first moments.
                 candidateCache.removeAll()
                 segmentRowsCache.removeAll()
+                bestSentenceCache.removeAll()
                 lastBeam = nil
                 correctedRowsCache.removeAll()
                 shortPrefixCache.removeAll()
@@ -1053,6 +1054,7 @@ final class Engine {
         stmtCache.removeAll()
         candidateCache.removeAll()
         segmentRowsCache.removeAll()
+        bestSentenceCache.removeAll()
                 lastBeam = nil
         correctedRowsCache.removeAll()
         fuzzyCache.removeAll()
@@ -1061,6 +1063,7 @@ final class Engine {
         shortPrefixCache.removeAll()
         assocCache.removeAll()
         segmentRowsCache.removeAll()
+        bestSentenceCache.removeAll()
                 lastBeam = nil
         correctedRowsCache.removeAll()
         if let db { sqlite3_close(db) }
@@ -2194,6 +2197,7 @@ final class Engine {
             stmtCache.removeAll()
             candidateCache.removeAll()
             segmentRowsCache.removeAll()
+            bestSentenceCache.removeAll()
                 lastBeam = nil
             correctedRowsCache.removeAll()
                 fuzzyCache.removeAll()
@@ -2254,6 +2258,7 @@ final class Engine {
                 shortPrefixCache.removeAll()
                 candidateCache.removeAll()
                 segmentRowsCache.removeAll()
+                bestSentenceCache.removeAll()
                 lastBeam = nil
                 correctedRowsCache.removeAll()
                 dictionaryGenerationValue &+= 1
@@ -2295,6 +2300,7 @@ final class Engine {
         defer { accessLock.unlock() }
         candidateCache.removeAll()
         segmentRowsCache.removeAll()
+        bestSentenceCache.removeAll()
                 lastBeam = nil
         correctedRowsCache.removeAll()
         fuzzyCache.removeAll()
@@ -2330,6 +2336,7 @@ final class Engine {
         assocCache.trimHalf()
         shortPrefixCache.trimHalf()
         pairMemoScratch.removeAll()
+        bestSentenceCache.trimHalf()
         lastBeam = nil
     }
 
@@ -2404,6 +2411,17 @@ final class Engine {
                            dp: [[BeamState]],
                            arena: [BeamNode])?
     private var correctedRowsCache = HalfEvictingCache<[(String, Int)]>(limit: 1000, byteLimit: 750_000, costOf: { rows in rows.reduce(48) { $0 + 48 + $1.0.utf8.count } })
+    /// Best clean sentence per (buffer, context), filled by
+    /// computeCandidates whenever the beam runs. The odd-
+    /// length tail needs it for predictive completions and
+    /// used to re-run a whole clean beam for it on every
+    /// odd keystroke: lastBeam holds the correction beam
+    /// from the even keystroke, so the reuse gate (same
+    /// correction flag) always missed and the tail paid a
+    /// second full beam (~half of tail avg 5.99ms on
+    /// device, 1.1.27 log). 64 entries is plenty: only
+    /// the just-typed even prefix is ever asked for.
+    private var bestSentenceCache = HalfEvictingCache<(String, Int)>(limit: 64, byteLimit: 65_536, costOf: { 64 + $0.0.utf8.count })
     /// Beam pair-bonus memo scratch, reused across calls
     /// with capacity retained (MEMORY-MANAGEMENT.md temp
     /// reuse item): a fresh nested dictionary per keystroke
@@ -2779,8 +2797,33 @@ final class Engine {
         guard !learned.isEmpty else { return rows }
         var merged = rows
         for phrase in learned {
-            let target = 2300 + Int(min(phrase.effective, 4) * 300)
-            let score = target - codeBoost(code, phrase.text)
+            // Weak phrase (one pick): resurface target only,
+            // codeBoost subtracted so it is counted once.
+            // Strong phrase (effective >= 2, the front-lane
+            // pin grade): the user has taught this code ->
+            // text mapping at least twice, so in composition
+            // it must compete as a personal common word, not
+            // a 3500-capped guest. Device xnzl: 现在/心在
+            // both pinned for the code, but the segment row
+            // capped at 3500 lost to 心+在 singles carrying
+            // stacked codeBoosts, so the whole sentence came
+            // out 心在的问题出在那里 and 现在 only existed in
+            // the corrected lane (xmzl variant, -2600). A
+            // strong phrase therefore targets common-word
+            // level (4200 + 300/pick past 2, cap 5400) and
+            // keeps its codeBoost stacked on top, the same
+            // personal evidence the singles carry. The
+            // competing learned phrase for the same code
+            // gets the same treatment, so effective count
+            // decides between them. No learning state
+            // offline, so corpus/235 numbers cannot move.
+            let strong = phrase.effective >= 2
+            let target = strong
+                ? 4200 + Int(min(phrase.effective - 2, 4) * 300)
+                : 2300 + Int(min(phrase.effective, 4) * 300)
+            let score = strong
+                ? target
+                : target - codeBoost(code, phrase.text)
             if let index = merged.firstIndex(where: { $0.0 == phrase.text }) {
                 merged[index].1 = max(merged[index].1, score)
             } else {
@@ -2814,6 +2857,7 @@ final class Engine {
         userCounts = [:]
         candidateCache.removeAll()
         segmentRowsCache.removeAll()
+        bestSentenceCache.removeAll()
                 lastBeam = nil
         correctedRowsCache.removeAll()
         schedulePersist()
@@ -2973,6 +3017,9 @@ final class Engine {
                        : [],
                    corrected: [])
             PerfLog.recordStage("beam", stageT0)
+            if let best = beamResult.clean.first {
+                bestSentenceCache[buffer + "\u{1}" + context] = best
+            }
             stageT0 = CFAbsoluteTimeGetCurrent()
             let sentences = beamResult.clean
             correctedSentences = beamResult.corrected
@@ -3174,12 +3221,15 @@ final class Engine {
             // passes the context key as its previous word:
             // contextKey is idempotent on a key, so the
             // even part ranks in the same context.
+            var subT0 = CFAbsoluteTimeGetCurrent()
             for candidate in candidatesLocked(
                 for: evenPart, previousWord: context,
                 fullSet: fullSet) {
                 add(candidate.text, candidate.consumed,
                     candidate.score, source: candidate.source)
             }
+            PerfLog.recordStage("tail-nested", subT0)
+            subT0 = CFAbsoluteTimeGetCurrent()
             if evenPart.count >= 2,
                let sentence = bestSentence(evenPart,
                                            context: context),
@@ -3193,9 +3243,12 @@ final class Engine {
                     added += 1
                 }
             }
+            PerfLog.recordStage("tail-sentence", subT0)
+            subT0 = CFAbsoluteTimeGetCurrent()
             for row in fuzzy(buffer) {
                 add(row.0, buffer.count, row.1, source: .fuzzy)
             }
+            PerfLog.recordStage("tail-fuzzy", subT0)
         }
         // No long-word prefix completions: typing tc'ma must not
         // offer 条码标签 -- there is no use case for guessing
@@ -3250,6 +3303,7 @@ final class Engine {
         // Only added, never replacing anything: it ranks second, so
         // space still commits the usual first candidate. Once picked,
         // learnPhrase puts it first for this exact code.
+        let mixedT0 = CFAbsoluteTimeGetCurrent()
         let mixed = mixedCandidates(buffer).filter {
             !seen.contains(RowKey(text: $0.text,
                                   consumed: $0.consumed))
@@ -3257,6 +3311,8 @@ final class Engine {
         if !mixed.isEmpty {
             result.insert(contentsOf: mixed, at: min(1, result.count))
         }
+        PerfLog.recordStage("tail-mixed", mixedT0)
+        let finishT0 = CFAbsoluteTimeGetCurrent()
         // Gated position-5 reserve for the best corrected
         // sentence (see correctionReserveGap). Score gate
         // only; no exact-count hard gate, so a typo whose code
@@ -3378,6 +3434,7 @@ final class Engine {
         // source (exact/partial fetch bounds above, fuzzy
         // 20, beam pools pruned): yi full is 135 exact +
         // fuzzy, a long buffer a few hundred.
+        PerfLog.recordStage("tail-finish", finishT0)
         PerfLog.recordStage("tail", tailT0)
         return result
     }
@@ -3532,7 +3589,15 @@ final class Engine {
         }
         variants.remove(buffer)
         var best: [String: Int] = [:]
-        for variant in variants {
+        // Dictionary codes are two letters per syllable, so
+        // every code in the table has even length (audited
+        // on the standard dictionary: lengths 2/4/6/8/10/
+        // 12/14/16, zero odd rows). For an odd buffer the
+        // substitution/transposition variants are odd too:
+        // ~50 guaranteed-miss SQL lookups on every odd
+        // keystroke, the other half of the tail cost. Only
+        // deletion variants (even) can hit; query those.
+        for variant in variants where variant.count % 2 == 0 {
             for row in fuzzyVariantRows(variant) {
                 // Frequency lane, not stored score: an addon
                 // row's source priority must not leak into the
@@ -4138,7 +4203,11 @@ final class Engine {
     private func bestSentence(
         _ buffer: String, context: String = ""
     ) -> (String, Int)? {
-        bestSentences(buffer, context: context).first
+        let key = buffer + "\u{1}" + context
+        if let hit = bestSentenceCache[key] { return hit }
+        let best = bestSentences(buffer, context: context).first
+        if let best { bestSentenceCache[key] = best }
+        return best
     }
 
     /// Adjacent-key rows for one segment, penalised. Does not use
@@ -4204,6 +4273,7 @@ final class Engine {
         bigrams[previous] = row
         let prevHash = previous.hashValue
         candidateCache.removeAll { $0.prevs.contains(prevHash) }
+        bestSentenceCache.removeAll()
         assocCache[previous] = nil
         // Leaf cap as well as prev cap: 2200 prevs x 32
         // nexts was a 70k-leaf worst case no audit had
@@ -4243,6 +4313,7 @@ final class Engine {
             }
             candidateCache.removeAll()
             segmentRowsCache.removeAll()
+            bestSentenceCache.removeAll()
             lastBeam = nil
             correctedRowsCache.removeAll()
             assocCache.removeAll()
@@ -4254,6 +4325,7 @@ final class Engine {
             // Many rows dropped at once: forget everything derived.
             candidateCache.removeAll()
             segmentRowsCache.removeAll()
+            bestSentenceCache.removeAll()
                 lastBeam = nil
             correctedRowsCache.removeAll()
             assocCache.removeAll()
@@ -4533,6 +4605,7 @@ final class Engine {
         }
         candidateCache.removeAll()
         segmentRowsCache.removeAll()
+        bestSentenceCache.removeAll()
                 lastBeam = nil
         correctedRowsCache.removeAll()
         assocCache.removeAll()
@@ -4831,6 +4904,7 @@ final class Engine {
             // are stale.
             candidateCache.removeAll()
             segmentRowsCache.removeAll()
+            bestSentenceCache.removeAll()
             lastBeam = nil
             correctedRowsCache.removeAll()
         }
@@ -4918,6 +4992,7 @@ final class Engine {
             $0.words.contains(wordHash) || $0.codes.contains(codeHash)
         }
         segmentRowsCache[code] = nil
+        bestSentenceCache.removeAll()
         lastBeam = nil
         schedulePersist()
     }
@@ -5010,6 +5085,7 @@ final class Engine {
             }
             candidateCache.removeAll()
             segmentRowsCache.removeAll()
+            bestSentenceCache.removeAll()
             lastBeam = nil
             correctedRowsCache.removeAll()
         } else {
@@ -5112,6 +5188,7 @@ final class Engine {
             }
             candidateCache.removeAll()
             segmentRowsCache.removeAll()
+            bestSentenceCache.removeAll()
             lastBeam = nil
             correctedRowsCache.removeAll()
         }
@@ -5119,6 +5196,7 @@ final class Engine {
         let codeHash = code.hashValue
         candidateCache.removeAll { $0.codes.contains(codeHash) }
         segmentRowsCache[code] = nil
+        bestSentenceCache.removeAll()
         lastBeam = nil
         schedulePersist()
     }

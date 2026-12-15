@@ -278,6 +278,12 @@ private var rerankWork: DispatchWorkItem?
     /// inside strip timing, a 20-50ms spike cohort.
     private var expandFullCacheKey = ""
     private var expandFullCache: [Candidate] = []
+    /// Full-set key an async prepare is already running
+    /// for, so refreshExpandOverlay does not queue the
+    /// same compute on every rebuild while it is in
+    /// flight. Main-thread only.
+    private var expandFullInFlightKey = ""
+
     /// Set when a candidate pick leaves a remaining buffer:
     /// the expanded grid then shows a new list for the rest,
     /// which starts at the top instead of keeping the scroll
@@ -861,6 +867,8 @@ private var rerankWork: DispatchWorkItem?
             // pressure; an open grid keeps its buttons.
             // Rebuilt (re-pooled) on next expansion.
             if !candidateExpanded {
+                expandFullCache = []
+                expandFullCacheKey = ""
                 expandButtonPool = []
                 expandRowPool = []
                 expandSeparatorPool = []
@@ -1460,6 +1468,49 @@ private var rerankWork: DispatchWorkItem?
         refreshTopBar()
     }
 
+    /// Prepare the expanded grid's full set off the main
+    /// thread (first open / filter switch). Typing while
+    /// expanded already prepares it in
+    /// scheduleCandidateRefresh; this covers the paths
+    /// where no keystroke lands to trigger that. On
+    /// landing, rebuild only if the grid is still open
+    /// on the same key -- a stale prepare just fills the
+    /// cache for backspace/reopen.
+    private func prepareExpandFullAsync(
+        key: String, filterBuffer: String
+    ) {
+        guard expandFullInFlightKey != key else { return }
+        expandFullInFlightKey = key
+        let previousWord = lastCommittedWord
+        candidateQueue.async { [weak self] in
+            let full = Engine.shared.fullCandidates(
+                for: filterBuffer,
+                previousWord: previousWord)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if self.expandFullInFlightKey == key {
+                    self.expandFullInFlightKey = ""
+                }
+                self.expandFullCacheKey = key
+                self.expandFullCache = full
+                // Rebuild only when the grid still wants
+                // exactly this set; the key embeds filter
+                // buffer, previous word and dictionary
+                // generation, so a match means current.
+                let currentFilter = self.expandFilterConsumed == 0
+                    ? self.buffer
+                    : String(self.buffer.prefix(
+                        self.expandFilterConsumed))
+                let currentKey = currentFilter + "\u{1}"
+                    + self.lastCommittedWord + "\u{1}"
+                    + "\(Engine.shared.dictionaryGeneration)"
+                if self.candidateExpanded, currentKey == key {
+                    self.refreshTopBar()
+                }
+            }
+        }
+    }
+
     private func nextExpandSidebarButton() -> UIButton {
         if expandSidebarCursor < expandSidebarPool.count {
             let button = expandSidebarPool[expandSidebarCursor]
@@ -1625,7 +1676,12 @@ private var rerankWork: DispatchWorkItem?
         guard show else { expandSignature = ""; return }
         // Rebuilding the whole grid on every keystroke was a major
         // source of lag; only rebuild when something actually changed.
-        let signature = "\(buffer)|\(expandSingleOnly)|\(expandFilterConsumed)|\(candidates.count)|\(candidates.first?.text ?? "")"
+        // expandFullCacheKey in the signature: when the
+        // async full set lands for the same buffer, the
+        // grid must rebuild from the interim head set to
+        // the full set even though buffer/candidates did
+        // not change.
+        let signature = "\(buffer)|\(expandSingleOnly)|\(expandFilterConsumed)|\(candidates.count)|\(candidates.first?.text ?? "")|\(expandFullCacheKey)"
         guard signature != expandSignature else { return }
         // Scroll policy for the rebuild below: a fresh expansion
         // (signature was cleared while hidden), a syllable-filter
@@ -1713,14 +1769,27 @@ private var rerankWork: DispatchWorkItem?
         if expandFullCacheKey == fullKey {
             baseCandidates = expandFullCache
         } else {
-            // First open / filter switch: one synchronous
-            // compute (engine-cached), then typing while
-            // expanded is served by the queue-prepared set.
-            baseCandidates = Engine.shared.fullCandidates(
-                for: filterBuffer,
-                previousWord: lastCommittedWord)
-            expandFullCacheKey = fullKey
-            expandFullCache = baseCandidates
+            // First open / filter switch used to compute
+            // the full set synchronously here, on the main
+            // thread, inside strip timing: a single 27ms
+            // strip-expand spike on device (1.1.27 log)
+            // while every prepared rebuild was ~1ms. Show
+            // what is already known now -- the head set
+            // for the unfiltered grid (its first 20 rows
+            // are the full set's first 20), the previous
+            // full set filtered to the prefix for a filter
+            // switch -- and prepare the real full set on
+            // candidateQueue; it lands in the cache and
+            // rebuilds the grid if the key is still
+            // current. The panel never blocks on compute
+            // or on the engine lock.
+            baseCandidates = expandFilterConsumed == 0
+                ? candidates
+                : expandFullCache.filter {
+                    $0.consumed <= expandFilterConsumed
+                }
+            prepareExpandFullAsync(
+                key: fullKey, filterBuffer: filterBuffer)
         }
         // One candidate order, two generation depths: the
         // head set's first 20 rows are the full set's first

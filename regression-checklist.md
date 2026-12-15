@@ -78,3 +78,6 @@
 - strip 计时含展开网格重建：展开时打字全集由 candidateQueue 预备，refreshExpandOverlay 不得在主线程同步 fullCandidates 等 Engine 锁；hasDictionary/dictionaryGeneration 走快照锁，不得拿 accessLock 堵 strip
 - gram rerank 评分走 fragmentCache、prewarm 切 App 后 60s 节流重发 WILLNEED，gram 行不得再尖到 15ms 量级
 - 本地模型联想短语全长词典门（2 字也不例外），学习联想走 bigram 车道不受影响
+- tail 残差（2026-12-15，1.1.27 日志 tail avg5.99/p95 19.07）：奇数键不得重跑 clean beam 取最佳句（bestSentenceCache 由 computeCandidates 填充，学习/词库变更失效），奇数 fuzzy 只查偶数长度删除变体（词库码全偶数长度，奇数变体是保证空查的 SQL）；tail-nested/tail-sentence/tail-fuzzy/tail-mixed/tail-finish 子分段保留定位
+- 强学习短语进组句（xnzl 现在/心在双 pin）：effective>=2 的学习短语段行目标 4200+300/次封顶 5400 且 codeBoost 叠加，不得再 3500 封顶输给单字叠 boost；弱短语（单次）仍 2300+300/次且 codeBoost 扣除只计一次；同码两个强短语按 effective 决胜
+- 展开网格首开/切过滤不得主线程同步 fullCandidates：先出头部（未过滤）或上一全集过滤行，全集 candidateQueue 异步备、落地 key 仍当前才重建；expandSignature 含 expandFullCacheKey，否则异步落地被签名守卫吞掉、网格永远停在头部
