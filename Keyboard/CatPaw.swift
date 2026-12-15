@@ -33,10 +33,13 @@ enum CatPawStyle: String, CaseIterable {
         let eye: UIColor
         let stripe: UIColor?
         let bowtie: UIColor
-        /// Arm stroke. Separate from body: white/calico
-        /// bodies are near-white and vanished into the
-        /// white key faces as long white bars.
-        let paw: UIColor
+        // No separate arm color: arm, ball hand and tail
+        // all fill with `body` and share the body's dark
+        // outline. A darker arm + cream ball read as
+        // separate parts stuck on (user: hand and body
+        // each living their own life); the dark outline
+        // is what keeps a white arm readable on white
+        // keys, same as the head artwork.
     }
 
     fileprivate var palette: Palette {
@@ -48,8 +51,7 @@ enum CatPawStyle: String, CaseIterable {
                 earInner: UIColor(red: 1.00, green: 0.72, blue: 0.72, alpha: 1),
                 eye: UIColor(red: 0.25, green: 0.62, blue: 0.32, alpha: 1),
                 stripe: UIColor(red: 0.82, green: 0.42, blue: 0.12, alpha: 1),
-                bowtie: UIColor(red: 0.20, green: 0.55, blue: 0.85, alpha: 1),
-                paw: UIColor(red: 0.93, green: 0.55, blue: 0.20, alpha: 1))
+                bowtie: UIColor(red: 0.20, green: 0.55, blue: 0.85, alpha: 1))
         case .black:
             return Palette(
                 body: UIColor(red: 0.24, green: 0.24, blue: 0.28, alpha: 1),
@@ -57,8 +59,7 @@ enum CatPawStyle: String, CaseIterable {
                 earInner: UIColor(red: 0.95, green: 0.55, blue: 0.62, alpha: 1),
                 eye: UIColor(red: 0.98, green: 0.85, blue: 0.20, alpha: 1),
                 stripe: nil,
-                bowtie: UIColor(red: 0.88, green: 0.22, blue: 0.28, alpha: 1),
-                paw: UIColor(red: 0.16, green: 0.16, blue: 0.20, alpha: 1))
+                bowtie: UIColor(red: 0.88, green: 0.22, blue: 0.28, alpha: 1))
         case .white:
             return Palette(
                 body: UIColor(red: 0.99, green: 0.98, blue: 0.97, alpha: 1),
@@ -66,8 +67,7 @@ enum CatPawStyle: String, CaseIterable {
                 earInner: UIColor(red: 1.00, green: 0.68, blue: 0.76, alpha: 1),
                 eye: UIColor(red: 0.30, green: 0.58, blue: 0.92, alpha: 1),
                 stripe: nil,
-                bowtie: UIColor(red: 0.98, green: 0.55, blue: 0.72, alpha: 1),
-                paw: UIColor(red: 0.88, green: 0.76, blue: 0.80, alpha: 1))
+                bowtie: UIColor(red: 0.98, green: 0.55, blue: 0.72, alpha: 1))
         case .calico:
             return Palette(
                 body: UIColor(red: 0.99, green: 0.97, blue: 0.93, alpha: 1),
@@ -75,8 +75,7 @@ enum CatPawStyle: String, CaseIterable {
                 earInner: UIColor(red: 1.00, green: 0.70, blue: 0.74, alpha: 1),
                 eye: UIColor(red: 0.35, green: 0.28, blue: 0.20, alpha: 1),
                 stripe: nil,
-                bowtie: UIColor(red: 0.95, green: 0.62, blue: 0.18, alpha: 1),
-                paw: UIColor(red: 0.90, green: 0.72, blue: 0.58, alpha: 1))
+                bowtie: UIColor(red: 0.95, green: 0.62, blue: 0.18, alpha: 1))
         case .gray:
             return Palette(
                 body: UIColor(red: 0.69, green: 0.72, blue: 0.78, alpha: 1),
@@ -84,8 +83,7 @@ enum CatPawStyle: String, CaseIterable {
                 earInner: UIColor(red: 0.96, green: 0.68, blue: 0.72, alpha: 1),
                 eye: UIColor(red: 0.95, green: 0.68, blue: 0.18, alpha: 1),
                 stripe: UIColor(red: 0.40, green: 0.43, blue: 0.49, alpha: 1),
-                bowtie: UIColor(red: 0.55, green: 0.35, blue: 0.85, alpha: 1),
-                paw: UIColor(red: 0.52, green: 0.55, blue: 0.62, alpha: 1))
+                bowtie: UIColor(red: 0.55, green: 0.35, blue: 0.85, alpha: 1))
         }
     }
 }
@@ -218,11 +216,17 @@ final class CatPawView: UIView {
     private let duckSink: CGFloat = 40
     private let idleDelay: TimeInterval = 1.2
 
+    /// Shoulder origin sits INSIDE the body ellipse and
+    /// the arm layers draw under body+chest, so the arm
+    /// emerges from behind the body silhouette instead
+    /// of starting as a flat-capped stub on top of it.
+    /// Resting ball lands on the belly front (pad layers
+    /// draw over the chest), like paws held in front.
     private func shoulder(side: CGFloat) -> CGPoint {
-        CGPoint(x: centerX + side * 17, y: headCenterY + 19)
+        CGPoint(x: centerX + side * 14, y: headCenterY + 22)
     }
     private func restingPaw(side: CGFloat) -> CGPoint {
-        CGPoint(x: centerX + side * 13, y: headCenterY + 30)
+        CGPoint(x: centerX + side * 15, y: headCenterY + 32)
     }
 
     override init(frame: CGRect) {
@@ -306,23 +310,28 @@ final class CatPawView: UIView {
             headView.image = Self.loadHead(style: style)
         }
         if headView.superview == nil {
+            // Order is the cohesion trick: halo/arm/sheen
+            // UNDER tail+body+chest (shoulder tucked
+            // behind the body outline), ball hands OVER
+            // the chest (resting paws on the belly, pat
+            // ball on the key).
             layer.addSublayer(highlightLayer)
-            layer.addSublayer(tailOutlineLayer)
-            layer.addSublayer(tailLayer)
-            layer.addSublayer(bodyLayer)
-            layer.addSublayer(chestLayer)
             layer.addSublayer(leftFurLayer)
             layer.addSublayer(rightFurLayer)
             layer.addSublayer(patFurLayer)
             layer.addSublayer(leftArmLayer)
             layer.addSublayer(rightArmLayer)
             layer.addSublayer(patArmLayer)
-            layer.addSublayer(leftPadLayer)
-            layer.addSublayer(rightPadLayer)
-            layer.addSublayer(patPadLayer)
             layer.addSublayer(leftSheenLayer)
             layer.addSublayer(rightSheenLayer)
             layer.addSublayer(patSheenLayer)
+            layer.addSublayer(tailOutlineLayer)
+            layer.addSublayer(tailLayer)
+            layer.addSublayer(bodyLayer)
+            layer.addSublayer(chestLayer)
+            layer.addSublayer(leftPadLayer)
+            layer.addSublayer(rightPadLayer)
+            layer.addSublayer(patPadLayer)
             addSubview(headView)
             pupilGroup.addSublayer(pupilLayer)
             pupilGroup.addSublayer(highlightDotLayer)
@@ -412,15 +421,16 @@ final class CatPawView: UIView {
             arm.isHidden = false
             sheen.isHidden = false
             fur.isHidden = false
+            // Resting ball bigger than the short arm's
+            // width scale: paws on the belly should read
+            // at the same size as the pat ball.
             pad.path = padPath(at: restingPaw(side: side),
-                               scale: armFrame(
-                                   from: shoulder(side: side),
-                                   to: restingPaw(side: side)).scale).cgPath
-            pad.fillColor = palette.muzzle.cgColor
+                               scale: 0.85).cgPath
+            pad.fillColor = palette.body.cgColor
             pad.strokeColor = UIColor(red: 0.23, green: 0.16,
                                       blue: 0.13,
                                       alpha: 1).cgColor
-            pad.lineWidth = 1.4
+            pad.lineWidth = 1.6
             pad.isHidden = false
         }
         styleArm(patArmLayer, sheen: patSheenLayer,
@@ -428,11 +438,11 @@ final class CatPawView: UIView {
         patArmLayer.isHidden = true
         patSheenLayer.isHidden = true
         patFurLayer.isHidden = true
-        patPadLayer.fillColor = palette.muzzle.cgColor
+        patPadLayer.fillColor = palette.body.cgColor
         patPadLayer.strokeColor = UIColor(
             red: 0.23, green: 0.16, blue: 0.13,
             alpha: 1).cgColor
-        patPadLayer.lineWidth = 1.4
+        patPadLayer.lineWidth = 1.6
         patPadLayer.isHidden = true
         highlightLayer.fillColor = UIColor(
             red: 1.0, green: 0.45, blue: 0.62, alpha: 1).cgColor
@@ -461,9 +471,9 @@ final class CatPawView: UIView {
         chestLayer.fillColor = palette.muzzle.cgColor
         chestLayer.strokeColor = nil
         let tail = UIBezierPath()
-        tail.addArc(withCenter: CGPoint(x: centerX + 26,
-                                        y: 49),
-                    radius: 9, startAngle: -1.35,
+        tail.addArc(withCenter: CGPoint(x: centerX + 24,
+                                        y: 50),
+                    radius: 8, startAngle: -1.35,
                     endAngle: 2.6, clockwise: true)
         tailOutlineLayer.path = tail.cgPath
         tailOutlineLayer.fillColor = nil
@@ -472,7 +482,7 @@ final class CatPawView: UIView {
         tailOutlineLayer.lineCap = .round
         tailLayer.path = tail.cgPath
         tailLayer.fillColor = nil
-        tailLayer.strokeColor = palette.paw.cgColor
+        tailLayer.strokeColor = palette.body.cgColor
         tailLayer.lineWidth = 5
         tailLayer.lineCap = .round
     }
@@ -591,9 +601,10 @@ final class CatPawView: UIView {
             padPath(at: start).cgPath,
             padPath(at: target).cgPath,
             padPath(at: target).cgPath,
-            padPath(at: rest).cgPath,
+            padPath(at: rest, scale: 0.85).cgPath,
         ]
-        patPadLayer.path = padPath(at: rest).cgPath
+        patPadLayer.path = padPath(at: rest,
+                                   scale: 0.85).cgPath
         patPadLayer.removeAnimation(forKey: "pat")
         patPadLayer.add(padAnimation, forKey: "pat")
         sheenAnimation.values = [
@@ -760,21 +771,21 @@ final class CatPawView: UIView {
                           sheen: CAShapeLayer,
                           fur: CAShapeLayer,
                           palette: CatPawStyle.Palette) {
-        arm.fillColor = palette.paw.cgColor
+        arm.fillColor = palette.body.cgColor
         arm.strokeColor = UIColor(red: 0.23, green: 0.16,
                                   blue: 0.13, alpha: 1).cgColor
-        arm.lineWidth = 1.2
+        arm.lineWidth = 1.6
         arm.lineJoin = .round
-        sheen.fillColor = Self.shade(palette.paw,
-                                     by: 1.35).cgColor
+        sheen.fillColor = Self.shade(palette.body,
+                                     by: 1.18).cgColor
         sheen.strokeColor = nil
-        sheen.opacity = 0.45
+        sheen.opacity = 0.35
         // Soft downy halo, not stubble -- and no shadow:
         // the blurred shadow read as a black smudge
         // around the arm on device (user). Just a wider
         // pale copy under the arm, low alpha, no shadow
         // at all; softness from the sheen + pale edge.
-        let halo = Self.shade(palette.paw, by: 1.45)
+        let halo = Self.shade(palette.body, by: 1.3)
         fur.fillColor = halo.withAlphaComponent(0.18).cgColor
         fur.strokeColor = nil
         fur.shadowOpacity = 0
@@ -824,8 +835,13 @@ final class CatPawView: UIView {
         let f = armFrame(from: origin, to: paw)
         func edgePoint(_ t: CGFloat,
                        side: CGFloat) -> CGPoint {
-            let w = (5.5 * (1 - t) + 4.2 * t) * f.scale
-                + inflate
+            // Wrist flares into the ball hand over the
+            // last fifth so arm and ball merge instead
+            // of a thin wrist meeting a round ball.
+            let flare = t > 0.8
+                ? pow((t - 0.8) / 0.2, 2) * 1.5 : 0
+            let w = (5.5 * (1 - t) + 4.2 * t + flare)
+                * f.scale + inflate
             return CGPoint(
                 x: origin.x + (paw.x - origin.x) * t
                     + f.nx * side * w,
@@ -866,8 +882,15 @@ final class CatPawView: UIView {
     private func sheenPath(from origin: CGPoint,
                            to paw: CGPoint) -> UIBezierPath {
         let f = armFrame(from: origin, to: paw)
-        func point(_ t: CGFloat, side: CGFloat) -> CGPoint {
+        func point(_ rawT: CGFloat,
+                   side: CGFloat) -> CGPoint {
+            // Inset + tapered ends: a flat-ended band on
+            // the short resting arm read as a rectangle
+            // sticker on the body.
+            let t = 0.08 + 0.84 * rawT
+            let taper = 0.2 + 0.8 * sin(.pi * rawT)
             let w = (2.4 * (1 - t) + 1.8 * t) * f.scale
+                * taper
             let cx = origin.x + (paw.x - origin.x) * t
                 + f.nx * 1.5 * f.scale
             let cy = origin.y + (paw.y - origin.y) * t

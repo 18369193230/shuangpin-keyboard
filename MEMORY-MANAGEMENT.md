@@ -196,3 +196,15 @@ key p95 ≤1.5ms、strip p95 ≤4ms。超线先查档位（tier 行）与池（c
     改一并裁，gram trimHalf 后重建字典存储释放峰值桶。
     不砍功能、不调配额上限。验证：长用停手几秒后
     mem/frag 对照 41.7/73 降，peak 不爬。
+17. 长用 arena 平台（2026-12-15，1.1.33 长用 mem46.0/
+    peak56.8/frag69.6/allocated96.1 与修前同一平台、
+    live vc=5）：连续聊天使用时爆发间停顿 <4 秒，空闲
+    扫仍落不了地，arena 停峰值。落地：提交清空 buffer
+    的句子边界加扫（next runloop、不进按键路径、30 秒
+    节流，与空闲扫共用 performArenaRelief，含
+    cloudTitleCache）；teardown 清 per-VC 缓存
+    （stripWidth/cloudTitle/llm/llmSentence/calc/
+    llmConfig），系统保留的约 5 个 VC 不再各自常驻缓存
+    钉页。不砍功能、不调配额。验证：长用 mem/frag
+    对照 46.0/69.6 降，peak 不再 56 量级，打字 p95
+    不变。

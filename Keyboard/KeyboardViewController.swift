@@ -626,6 +626,19 @@ private var rerankWork: DispatchWorkItem?
         expandSignature = ""
         expandFullCache = []
         expandFullCacheKey = ""
+        // Per-controller caches die with the tree: the
+        // system retains ~5 controllers (live vc=5 in
+        // the 2026-12-15 log) and each kept its strip
+        // widths / cloud titles / LLM caches resident
+        // off-screen, pinning arena pages no sweep on
+        // the active controller could return.
+        stripWidthCache.removeAll()
+        cloudTitleCache.removeAll()
+        llmCache.removeAll()
+        llmSentenceCache.removeAll()
+        calcCacheKey = nil
+        calcCacheValue = []
+        llmConfigCache = nil
         stripRefreshTimer?.invalidate()
         stripRefreshTimer = nil
         rerankWork?.cancel()
@@ -4542,24 +4555,48 @@ private var rerankWork: DispatchWorkItem?
                 self.scheduleIdleArenaRelief()
                 return
             }
-            self.lastIdleRelief = now
-            // Trim-half rebuilds cache dictionary storage,
-            // unpinning fragmented arena pages that relief
-            // alone cannot return while live buckets are
-            // scattered through them. Idle-only, so the
-            // re-warm cost never lands in typing.
-            Engine.shared.trimCaches()
-            // VC/Gram-side caches were outside the idle
-            // sweep, so their buckets kept pinning arena
-            // pages relief alone could not return.
-            self.stripWidthCache.removeAll()
-            self.trimExpandPoolsToQuota()
-            GramModel.shared.trimFragmentCache(full: false)
-            malloc_zone_pressure_relief(nil, 0)
+            self.performArenaRelief()
         }
         idleReliefWork = work
         DispatchQueue.main.asyncAfter(
             deadline: .now() + 4, execute: work)
+    }
+
+    /// One sweep: trim-half rebuilds cache dictionary
+    /// storage, unpinning fragmented arena pages that
+    /// relief alone cannot return while live buckets
+    /// are scattered through them; VC/Gram-side caches
+    /// included (their buckets pinned pages too).
+    /// Main-thread, throttled by callers to once/30s.
+    private func performArenaRelief() {
+        lastIdleRelief = Date()
+        Engine.shared.trimCaches()
+        stripWidthCache.removeAll()
+        cloudTitleCache.removeAll()
+        trimExpandPoolsToQuota()
+        GramModel.shared.trimFragmentCache(full: false)
+        malloc_zone_pressure_relief(nil, 0)
+    }
+
+    /// Sentence-boundary sweep (2026-12-15 long-use log
+    /// mem 46.0/peak 56.8/frag 69.6, allocated 96.1 --
+    /// the same plateau as before the idle fixes): in
+    /// continuous chat use the pauses between bursts
+    /// are under the 4s idle gate, so the idle sweep
+    /// still never lands and the arena sits at its
+    /// peak. A commit that empties the buffer is the
+    /// natural boundary: sweep on the next runloop
+    /// (never in the key path), at most once per 30s.
+    private func scheduleCommitArenaRelief() {
+        guard Date().timeIntervalSince(lastIdleRelief)
+            >= 30 else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  Date().timeIntervalSince(
+                      self.lastIdleRelief) >= 30
+            else { return }
+            self.performArenaRelief()
+        }
     }
 
     private func scheduleCandidateRefresh() {
@@ -5773,8 +5810,11 @@ private var rerankWork: DispatchWorkItem?
             scheduleAssociations()
             // Commit ends the typing burst without going
             // through scheduleCandidateRefresh, so idle
-            // arena relief was never armed after a pick.
+            // arena relief was never armed after a pick;
+            // and continuous use never reaches the 4s
+            // idle gate, so sweep at this boundary too.
             scheduleIdleArenaRelief()
+            scheduleCommitArenaRelief()
         }
     }
 

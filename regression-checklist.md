@@ -91,3 +91,5 @@
 - 空闲 arena 归还（2026-12-15）：scheduleIdleArenaRelief 武装一次不得每键 cancel 重排；到点 buffer 非空/节流未到须重武装不得丢弃；真空闲 trimCaches+relief；长用 mem/peak/frag 对照 47.8/53.2/70.9 降
 - 空闲 arena 归还不得要求 buffer 空（2026-12-15 长用 mem41.7/frag73）：距上键 4 秒即扫，idle 扫含 Engine trimCaches+stripWidth 清空+展开池裁配额+gram fragmentCache 半裁重建桶，再 relief；长句思考停顿后 mem/frag 须回落
 - 猫爪（2026-12-15）：胳膊不透明渐变直臂不折弯（无下垂控制点），爪尖圆球+粉肉垫（主垫+三趾豆），pat/duck/wake/stop 肉垫层同步显隐释放；猫脸三丽鸥式超圆脸椭圆豆豆眼小嘴腮红头顶蝴蝶结，藏 T/Y 键后只露耳朵
+- 猫手身子融洽（2026-12-15）：胳膊/球手/尾巴与身子同色（palette.body）同深描边，无独立 paw 色、无奶白球；肩部原点在身子椭圆内且臂层在 body/chest 之下（肩藏轮廓下），球手层在 chest 之上；腕部末端 flare 衔接球手，sheen 两端收尖内缩不得成矩形贴纸；休息球 scale 0.85 与 pat 收回终点一致不跳变
+- arena 句子边界扫（2026-12-15 长用 mem46/peak56.8/frag69.6/vc=5）：提交清空 buffer 时 next runloop 扫（30 秒节流、不进按键路径），连续使用停顿 <4 秒也须定期归还；teardown 须清 per-VC 缓存（stripWidth/cloudTitle/llm/sentence/calc/llmConfig），保留 VC 不得常驻缓存钉页；长用 mem/frag 对照 46.0/69.6 降
