@@ -95,6 +95,12 @@ final class CatPawView: UIView {
     /// patting side's resting pair hides while its pat
     /// arm is out and returns when it retracts, so a
     /// hand is always parked beside the body.
+    /// Arms live in one container whose translation
+    /// follows the head's duck sink/wake rise, so a
+    /// pat starting while ducked emerges with the
+    /// body instead of flying in from beside where
+    /// the body is not (user 2026-12-15).
+    private let armContainer = CALayer()
     private let restArmLayers = [CALayer(), CALayer()]
     private let restPawLayers = [CALayer(), CALayer()]
     private var patSide: CGFloat?
@@ -107,8 +113,6 @@ final class CatPawView: UIView {
     private let pawAngleAnimation = CAKeyframeAnimation(
         keyPath: "transform.rotation.z")
     private let flashAnimation = CAKeyframeAnimation(keyPath: "opacity")
-    private let tiltAnimation = CABasicAnimation(
-        keyPath: "transform.rotation.z")
     /// Idle-duck clip: one reused container holding the
     /// head view, permanently clipped at the ear strip
     /// (the resting cat, y 0-50, fits inside it). Only
@@ -209,8 +213,6 @@ final class CatPawView: UIView {
         flashAnimation.keyTimes = [0, 0.4, 0.62, 1]
         flashAnimation.values = [0, 0.40, 0.40, 0]
         flashAnimation.duration = 0.3
-        tiltAnimation.duration = 0.1
-        tiltAnimation.autoreverses = true
         gazeAnimation.duration = 0.18
         gazeAnimation.timingFunction = CAMediaTimingFunction(
             name: .easeOut)
@@ -261,10 +263,11 @@ final class CatPawView: UIView {
             // shaft but still under the cat.
             layer.addSublayer(highlightLayer)
             for layer in restArmLayers + restPawLayers {
-                layer.addSublayer(layer)
+                armContainer.addSublayer(layer)
             }
-            layer.addSublayer(patArmLayer)
-            layer.addSublayer(patPawLayer)
+            armContainer.addSublayer(patArmLayer)
+            armContainer.addSublayer(patPawLayer)
+            layer.addSublayer(armContainer)
             addSubview(duckClipView)
             duckClipView.addSubview(headView)
             pupilGroup.addSublayer(pupilLayer)
@@ -290,6 +293,9 @@ final class CatPawView: UIView {
             layer.opacity = 1
         }
         patSide = nil
+        armContainer.removeAllAnimations()
+        armContainer.transform = CATransform3DIdentity
+        armContainer.removeFromSuperlayer()
         highlightLayer.removeAllAnimations()
         headView.layer.removeAllAnimations()
         duckClipView.layer.removeAllAnimations()
@@ -476,7 +482,15 @@ final class CatPawView: UIView {
         // approximate with the last target while a pat is
         // still in flight, else the resting paw.
         let inFlight = patArmLayer.animation(forKey: "patLength") != nil
-        let start = inFlight ? patTarget : rest
+        // Redirect from the paw's actual presentation
+        // position, not the last target: mid-retract
+        // the paw is near the body, and restarting
+        // from the old key made the hand teleport out
+        // and fly back in (user 2026-12-15).
+        let start = inFlight
+            ? (patPawLayer.presentation()?.position
+                ?? patTarget)
+            : rest
         patTarget = target
 
         patSide = side
@@ -550,10 +564,11 @@ final class CatPawView: UIView {
         highlightLayer.removeAnimation(forKey: "flash")
         highlightLayer.add(flashAnimation, forKey: "flash")
 
-        tiltAnimation.fromValue = 0
-        tiltAnimation.toValue = side * 0.03
-        headView.layer.removeAnimation(forKey: "tilt")
-        headView.layer.add(tiltAnimation, forKey: "tilt")
+        // No head tilt: animating transform.rotation.z
+        // on the head layer fights the duck/wake
+        // translation in the same transform and the
+        // cat jumped (user 2026-12-15). Gaze still
+        // follows the key.
 
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.patGeneration == generation
@@ -606,6 +621,18 @@ final class CatPawView: UIView {
             arm.removeAnimation(forKey: "duckFade")
             arm.add(fadeAnimation, forKey: "duckFade")
         }
+        let sink = CABasicAnimation(
+            keyPath: "transform.translation.y")
+        sink.fromValue = armContainer.presentation()?
+            .transform.m42 ?? 0
+        sink.toValue = duckSink
+        sink.duration = 0.6
+        sink.timingFunction = CAMediaTimingFunction(
+            name: .linear)
+        armContainer.transform = CATransform3DMakeTranslation(
+            0, duckSink, 0)
+        armContainer.removeAnimation(forKey: "duckSink")
+        armContainer.add(sink, forKey: "duckSink")
         UIView.animate(
             withDuration: 0.6, delay: 0,
             options: [.curveLinear,
@@ -629,6 +656,17 @@ final class CatPawView: UIView {
             arm.removeAnimation(forKey: "duckFade")
             arm.opacity = 1
         }
+        let rise = CABasicAnimation(
+            keyPath: "transform.translation.y")
+        rise.fromValue = armContainer.presentation()?
+            .transform.m42 ?? duckSink
+        rise.toValue = 0
+        rise.duration = 0.25
+        rise.timingFunction = CAMediaTimingFunction(
+            name: .easeOut)
+        armContainer.transform = CATransform3DIdentity
+        armContainer.removeAnimation(forKey: "duckSink")
+        armContainer.add(rise, forKey: "duckSink")
         UIView.animate(
             withDuration: 0.25, delay: 0,
             options: [.curveEaseOut,
