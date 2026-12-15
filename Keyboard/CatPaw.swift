@@ -8,11 +8,13 @@ import UIKit
 /// pivots.json gives the shoulder points in cat-image
 /// coordinates and the arm's own pivot (64, 110);
 /// aligning the arm pivot on a shoulder and rotating
-/// around it is the pat motion -- the arm's extra top
-/// segment stays hidden under the head/collar up to
-/// about +-30 degrees, so no joint ever shows and the
-/// arm never telescopes like a stick (user
-/// 2026-12-15). Bundled copies are downscaled to
+/// around it is the pat motion. The arm is split at
+/// the sock line: the solid shaft stretches along its
+/// length while the sock/paw tip keeps its shape, so
+/// the paw actually reaches the pressed key (user
+/// 2026-12-15: +-30 degrees only reached the center
+/// keys) and rest legs stay short instead of dangling
+/// 41pt over the top row. Bundled copies are downscaled to
 /// 192px wide (display 48pt) for memory; all geometry
 /// below is in fractions of the original 712x739
 /// layer / 128x724 arm, so it is resolution-free.
@@ -41,7 +43,7 @@ enum CatPawStyle: String, CaseIterable {
 }
 
 /// One cat perched on the keyboard's top edge, both
-/// front arms dangling over the top row. Every key
+/// short front legs resting on the top row. Every key
 /// press swings the nearer arm around its shoulder
 /// toward that key (pink flash under it), the head
 /// tilts around the neck toward the key, then both
@@ -58,7 +60,7 @@ enum CatPawStyle: String, CaseIterable {
 /// Idle: 1.2s after the last press (or after
 /// appearing) the cat sinks down behind the top key
 /// row (user: hide behind the T/Y keys, not at the
-/// very top edge) -- the whole cat sinks 40pt at a
+/// very top edge) -- the whole cat sinks 28pt at a
 /// constant speed behind a FIXED clip line at y=57
 /// (just above the top-row key faces, under the 54pt
 /// top bar), so bell, chin, mouth, nose and eyes
@@ -88,7 +90,12 @@ final class CatPawView: UIView {
     private let bodySinkLayer = CALayer()
     private let bodyLayer = CALayer()
     private let armContainer = CALayer()
-    private let armLayers = [CALayer(), CALayer()]
+    /// Per arm: a container at the shoulder (rotation),
+    /// a shaft layer (length scale) and a paw-tip layer
+    /// (position along the arm, shape never stretches).
+    private let armContainers = [CALayer(), CALayer()]
+    private let shaftLayers = [CALayer(), CALayer()]
+    private let pawLayers = [CALayer(), CALayer()]
     private let headClipView = UIView()
     private let headSinkLayer = CALayer()
     private let headLayer = CALayer()
@@ -102,8 +109,25 @@ final class CatPawView: UIView {
 
     private let armAngleAnimation = CAKeyframeAnimation(
         keyPath: "transform.rotation.z")
-    private let armReturnAnimation = CABasicAnimation(
-        keyPath: "transform.rotation.z")
+    private let armLengthAnimation = CAKeyframeAnimation(
+        keyPath: "transform.scale.y")
+    private let pawPositionAnimation = CAKeyframeAnimation(
+        keyPath: "position.y")
+    private let pawScaleAnimation = CAKeyframeAnimation(
+        keyPath: "transform.scale.y")
+    /// Return-to-rest animations per arm (rotation,
+    /// shaft scale, paw position, paw scale), preallocated
+    /// so interrupting the other arm allocates nothing.
+    private let armReturnAnimations: [[CABasicAnimation]] = [
+        [CABasicAnimation(keyPath: "transform.rotation.z"),
+         CABasicAnimation(keyPath: "transform.scale.y"),
+         CABasicAnimation(keyPath: "position.y"),
+         CABasicAnimation(keyPath: "transform.scale.y")],
+        [CABasicAnimation(keyPath: "transform.rotation.z"),
+         CABasicAnimation(keyPath: "transform.scale.y"),
+         CABasicAnimation(keyPath: "position.y"),
+         CABasicAnimation(keyPath: "transform.scale.y")],
+    ]
     private let headAngleAnimation = CAKeyframeAnimation(
         keyPath: "transform.rotation.z")
     private let flashAnimation = CAKeyframeAnimation(
@@ -127,25 +151,49 @@ final class CatPawView: UIView {
     private var patGeneration = 0
 
     // Geometry, fractions of the supplied artwork:
-    // cat layer 712x739 displayed 48pt wide; shoulders
-    // at (253, 642) / (459, 642); neck pivot (356, 640)
-    // just under the collar; arm 128x724, pivot
-    // (64, 110), displayed at the same scale, so the
-    // dangling paw tip lands ~84pt down over the top
-    // row. Arm swing clamps to +-30 degrees, the range
-    // where the arm's top segment stays hidden under
-    // the head/collar (user-supplied pivots note).
+    // cat layer 712x739 displayed 48pt wide, shifted
+    // down so the body sits flush on the T/Y keys
+    // instead of floating at the top edge (user
+    // 2026-12-15); shoulders at (253, 642) / (459, 642);
+    // neck pivot (356, 640) just under the collar; arm
+    // 128x724, pivot (64, 110), sock line at y=520.
+    // Only the below-pivot part is drawn (contentsRect
+    // crops the top segment), so at wide swing angles
+    // nothing pokes out the far side of the head; the
+    // flat root stays buried under the head/collar.
     private var centerX: CGFloat { bounds.width / 2 }
     private let catWidth: CGFloat = 48
+    private let catYOffset: CGFloat = 12
     private var catHeight: CGFloat { catWidth * 739 / 712 }
     private var shoulderDX: CGFloat { 103.0 / 712 * catWidth }
-    private var shoulderY: CGFloat { 642.0 / 739 * catHeight }
-    private var neckY: CGFloat { 640.0 / 739 * catHeight }
-    private var armSize: CGSize {
-        CGSize(width: 128.0 / 712 * catWidth,
-               height: 724.0 / 712 * catWidth)
+    private var shoulderY: CGFloat {
+        catYOffset + 642.0 / 739 * catHeight
     }
-    private let maxArmSwing: CGFloat = 30 * .pi / 180
+    private var neckY: CGFloat {
+        catYOffset + 640.0 / 739 * catHeight
+    }
+    private var armWidth: CGFloat { 128.0 / 712 * catWidth }
+    /// Shaft: pivot (110) to sock line (520).
+    private var shaftHeight: CGFloat {
+        (520.0 - 110.0) / 712 * catWidth
+    }
+    /// Sock/paw tip: sock line (520) to arm end (724).
+    private var pawHeight: CGFloat {
+        (724.0 - 520.0) / 712 * catWidth
+    }
+    /// Rest pose: shaft nearly fully retracted and the
+    /// paw slightly squashed, total leg ~14pt below the
+    /// shoulder, paws resting on the T/Y key tops --
+    /// not the 41pt stilts of the full-length arm.
+    private let restShaftScale: CGFloat = 0.12
+    private let restPawScale: CGFloat = 0.8
+    private var restLegLength: CGFloat {
+        shaftHeight * restShaftScale
+            + pawHeight * restPawScale
+    }
+    /// Rest arms splay slightly outward so the short
+    /// legs sit beside the bell, not glued together.
+    private let restSplay: CGFloat = 0.17
     /// Head tilt around the neck, up to ~12.6 degrees
     /// toward the pressed key (user 2026-12-15: bigger
     /// head rotation; the old code tilt was ~2-4
@@ -159,9 +207,10 @@ final class CatPawView: UIView {
     /// plus a hair), so the sunk head hides behind the
     /// T/Y keys with ears peeking over them.
     private let duckMaskHeight: CGFloat = 57
-    /// How far the cat sinks when ducked: ear tips land
-    /// ~45pt, eyes below the clip line.
-    private let duckSink: CGFloat = 40
+    /// How far the cat sinks when ducked: with the
+    /// 12pt downward shift, ear tips land ~40pt, eyes
+    /// below the clip line, ears peeking over T/Y.
+    private let duckSink: CGFloat = 28
     private let idleDelay: TimeInterval = 1.2
 
     private func shoulder(side: CGFloat) -> CGPoint {
@@ -179,6 +228,9 @@ final class CatPawView: UIView {
         // arm only rotates around the shoulder.
         let keyTimes: [NSNumber] = [0, 0.4, 0.58, 1]
         for animation in [armAngleAnimation,
+                          armLengthAnimation,
+                          pawPositionAnimation,
+                          pawScaleAnimation,
                           headAngleAnimation] {
             animation.keyTimes = keyTimes
             animation.duration = 0.3
@@ -188,9 +240,13 @@ final class CatPawView: UIView {
                 CAMediaTimingFunction(name: .easeIn),
             ]
         }
-        armReturnAnimation.duration = 0.15
-        armReturnAnimation.timingFunction =
-            CAMediaTimingFunction(name: .easeIn)
+        for set in armReturnAnimations {
+            for animation in set {
+                animation.duration = 0.15
+                animation.timingFunction =
+                    CAMediaTimingFunction(name: .easeIn)
+            }
+        }
         flashAnimation.keyTimes = [0, 0.4, 0.62, 1]
         flashAnimation.values = [0, 0.40, 0.40, 0]
         flashAnimation.duration = 0.3
@@ -231,7 +287,7 @@ final class CatPawView: UIView {
                 "cat-\(style.rawValue)-head")?.cgImage
             let arm = Self.loadImage(
                 "arm-\(style.rawValue)")?.cgImage
-            for layer in armLayers {
+            for layer in shaftLayers + pawLayers {
                 layer.contents = arm
             }
         }
@@ -243,8 +299,12 @@ final class CatPawView: UIView {
             bodySinkLayer.addSublayer(bodyLayer)
             bodyClipView.layer.addSublayer(bodySinkLayer)
             addSubview(bodyClipView)
-            for arm in armLayers {
-                armContainer.addSublayer(arm)
+            for index in 0..<2 {
+                armContainers[index].addSublayer(
+                    shaftLayers[index])
+                armContainers[index].addSublayer(
+                    pawLayers[index])
+                armContainer.addSublayer(armContainers[index])
             }
             layer.addSublayer(armContainer)
             pupilGroup.addSublayer(pupilLayer)
@@ -266,7 +326,7 @@ final class CatPawView: UIView {
         idleWork?.cancel()
         idleWork = nil
         patGeneration += 1
-        for layer in armLayers {
+        for layer in armContainers + shaftLayers + pawLayers {
             layer.removeAllAnimations()
             layer.transform = CATransform3DIdentity
             layer.opacity = 1
@@ -334,15 +394,16 @@ final class CatPawView: UIView {
         // Heal arm opacity desync on relayout (a duck
         // fade interrupted by stop/start/layout must
         // not leave the hands invisible while up).
-        if armLayers[0].animation(forKey: "duckFade") == nil {
-            for arm in armLayers {
+        if armContainers[0].animation(forKey: "duckFade") == nil {
+            for arm in armContainers {
                 arm.opacity = isDucked ? 0 : 1
             }
         }
         bodyLayer.bounds = CGRect(
             x: 0, y: 0, width: catWidth, height: catHeight)
         bodyLayer.anchorPoint = CGPoint(x: 0.5, y: 0)
-        bodyLayer.position = CGPoint(x: centerX, y: 0)
+        bodyLayer.position = CGPoint(
+            x: centerX, y: catYOffset)
         bodyLayer.contentsGravity = .resize
         // Head rotates around the neck: anchor at
         // (356, 640) of the 712x739 layer, positioned
@@ -353,20 +414,47 @@ final class CatPawView: UIView {
             x: 0.5, y: 640.0 / 739)
         headLayer.position = CGPoint(x: centerX, y: neckY)
         headLayer.contentsGravity = .resize
-        // Arms rotate around their shoulders: anchor at
-        // the arm pivot (64, 110) of 128x724, positioned
-        // on the shoulder point. Resting rotation is
-        // straight down, paws dangling over the top row
-        // in front of the body, under the head/collar.
+        // Arms rotate around their shoulders. Shaft and
+        // paw are contentsRect crops of the one arm
+        // image (below-pivot only, split at the sock
+        // line); the shaft stretches along its length,
+        // the paw tip rides at its end unstretched, so
+        // the paw reaches the pressed key at any
+        // distance while rest legs stay short. Rest
+        // pose splays slightly outward, paws on the
+        // T/Y key tops beside the bell.
         for (index, side) in [CGFloat(-1), 1].enumerated() {
-            let arm = armLayers[index]
-            arm.bounds = CGRect(
+            let container = armContainers[index]
+            container.bounds = .zero
+            container.anchorPoint = .zero
+            container.position = shoulder(side: side)
+            container.transform = CATransform3DMakeRotation(
+                -side * restSplay, 0, 0, 1)
+            let shaft = shaftLayers[index]
+            shaft.bounds = CGRect(
                 x: 0, y: 0,
-                width: armSize.width, height: armSize.height)
-            arm.anchorPoint = CGPoint(
-                x: 0.5, y: 110.0 / 724)
-            arm.position = shoulder(side: side)
-            arm.contentsGravity = .resize
+                width: armWidth, height: shaftHeight)
+            shaft.anchorPoint = CGPoint(x: 0.5, y: 0)
+            shaft.position = .zero
+            shaft.contentsGravity = .resize
+            shaft.contentsRect = CGRect(
+                x: 0, y: 110.0 / 724, width: 1,
+                height: (520.0 - 110.0) / 724)
+            shaft.transform = CATransform3DMakeScale(
+                1, restShaftScale, 1)
+            let paw = pawLayers[index]
+            paw.bounds = CGRect(
+                x: 0, y: 0,
+                width: armWidth, height: pawHeight)
+            paw.anchorPoint = CGPoint(x: 0.5, y: 0)
+            paw.position = CGPoint(
+                x: 0, y: shaftHeight * restShaftScale)
+            paw.contentsGravity = .resize
+            paw.contentsRect = CGRect(
+                x: 0, y: 520.0 / 724, width: 1,
+                height: (724.0 - 520.0) / 724)
+            paw.transform = CATransform3DMakeScale(
+                1, restPawScale, 1)
         }
         highlightLayer.fillColor = UIColor(
             red: 1.0, green: 0.45, blue: 0.62, alpha: 1).cgColor
@@ -439,12 +527,11 @@ final class CatPawView: UIView {
 
     /// Swing the nearer arm around its shoulder toward
     /// `keyFrame` (this view's coordinates) and tilt
-    /// the head the same way. The arm only rotates --
-    /// no stretching, no bending -- clamped to the
-    /// +-30 degree range where its top segment stays
-    /// hidden under the head/collar. Rapid presses
-    /// redirect from the presentation angle; nothing
-    /// queues.
+    /// the head the same way. The shaft stretches along
+    /// its length so the paw tip lands on the key; the
+    /// paw tip itself never stretches or bends. Rapid
+    /// presses redirect from the presentation values;
+    /// nothing queues.
     func pat(keyFrame: CGRect) {
         guard isRunning, bounds.width > 0 else { return }
         // Wake first, same beat: the cat rises back
@@ -460,42 +547,123 @@ final class CatPawView: UIView {
         lookAt(keyCenter: target)
         let side: CGFloat = target.x < centerX ? -1 : 1
         let armIndex = side < 0 ? 0 : 1
-        let arm = armLayers[armIndex]
-        let other = armLayers[1 - armIndex]
+        let container = armContainers[armIndex]
+        let shaft = shaftLayers[armIndex]
+        let paw = pawLayers[armIndex]
         let origin = shoulder(side: side)
         // Rotation.z turns the down vector to
         // (-sin, cos), so pointing at the key takes
-        // theta = atan2(-dx, dy), clamped to +-30deg.
+        // theta = atan2(-dx, dy). No swing clamp: the
+        // paw must reach far keys too, and the cropped
+        // root stays buried under the head at any angle.
         let dx = target.x - origin.x
-        let dy = max(1, target.y - origin.y)
-        let swing = max(-maxArmSwing, min(maxArmSwing,
-            atan2(-dx, dy)))
+        let dy = target.y - origin.y
+        let swing = atan2(-dx, dy)
+        // Shaft stretches so the paw tip lands on the
+        // key center; the paw itself never stretches.
+        let reach = max(restLegLength, hypot(dx, dy))
+        let shaftScale = max(restShaftScale,
+            (reach - pawHeight) / shaftHeight)
+        let pawY = shaftHeight * shaftScale
         // Redirect from the arm's actual presentation
-        // angle, not from rest or the last target:
+        // values, not from rest or the last target:
         // restarting elsewhere made the hand teleport
         // (user 2026-12-15).
-        let startAngle = arm.presentation()?
+        let restAngle = -side * restSplay
+        let startAngle = container.presentation()?
             .value(forKeyPath: "transform.rotation.z")
-            as? CGFloat ?? 0
+            as? CGFloat ?? restAngle
+        let startScale = shaft.presentation()?
+            .value(forKeyPath: "transform.scale.y")
+            as? CGFloat ?? restShaftScale
+        let startPawY = paw.presentation()?.position.y
+            ?? shaftHeight * restShaftScale
+        let startPawScale = paw.presentation()?
+            .value(forKeyPath: "transform.scale.y")
+            as? CGFloat ?? restPawScale
         armAngleAnimation.values = [
-            startAngle, swing, swing, 0,
+            startAngle, swing, swing, restAngle,
         ]
-        arm.transform = CATransform3DIdentity
-        arm.removeAnimation(forKey: "patSwing")
-        arm.add(armAngleAnimation, forKey: "patSwing")
-        // The other arm, if it was mid-swing from the
-        // previous press, settles back instead of
-        // snapping to rest.
+        armLengthAnimation.values = [
+            startScale, shaftScale, shaftScale,
+            restShaftScale,
+        ]
+        pawPositionAnimation.values = [
+            startPawY, pawY, pawY,
+            shaftHeight * restShaftScale,
+        ]
+        pawScaleAnimation.values = [
+            startPawScale, 1, 1, restPawScale,
+        ]
+        container.transform = CATransform3DMakeRotation(
+            restAngle, 0, 0, 1)
+        container.removeAnimation(forKey: "patSwing")
+        container.add(armAngleAnimation, forKey: "patSwing")
+        shaft.transform = CATransform3DMakeScale(
+            1, restShaftScale, 1)
+        shaft.removeAnimation(forKey: "patLength")
+        shaft.add(armLengthAnimation, forKey: "patLength")
+        paw.position = CGPoint(
+            x: 0, y: shaftHeight * restShaftScale)
+        paw.transform = CATransform3DMakeScale(
+            1, restPawScale, 1)
+        paw.removeAnimation(forKey: "patPawY")
+        paw.removeAnimation(forKey: "patPawScale")
+        paw.add(pawPositionAnimation, forKey: "patPawY")
+        paw.add(pawScaleAnimation, forKey: "patPawScale")
+        // The other arm, if it was mid-pat from the
+        // previous press, settles back to its short
+        // rest leg instead of snapping.
+        let otherIndex = 1 - armIndex
+        let otherSide: CGFloat = side < 0 ? 1 : -1
+        let other = armContainers[otherIndex]
         if other.animation(forKey: "patSwing") != nil {
-            armReturnAnimation.fromValue = other
-                .presentation()?
-                .value(forKeyPath: "transform.rotation.z")
-                as? CGFloat ?? 0
-            armReturnAnimation.toValue = 0
-            other.transform = CATransform3DIdentity
-            other.removeAnimation(forKey: "patSwing")
-            other.removeAnimation(forKey: "patReturn")
-            other.add(armReturnAnimation, forKey: "patReturn")
+            let returns = armReturnAnimations[otherIndex]
+            let layers: [CALayer] = [
+                other, shaftLayers[otherIndex],
+                pawLayers[otherIndex], pawLayers[otherIndex],
+            ]
+            let froms: [CGFloat] = [
+                other.presentation()?
+                    .value(forKeyPath: "transform.rotation.z")
+                    as? CGFloat ?? -otherSide * restSplay,
+                shaftLayers[otherIndex].presentation()?
+                    .value(forKeyPath: "transform.scale.y")
+                    as? CGFloat ?? restShaftScale,
+                pawLayers[otherIndex].presentation()?
+                    .position.y
+                    ?? shaftHeight * restShaftScale,
+                pawLayers[otherIndex].presentation()?
+                    .value(forKeyPath: "transform.scale.y")
+                    as? CGFloat ?? restPawScale,
+            ]
+            let tos: [CGFloat] = [
+                -otherSide * restSplay, restShaftScale,
+                shaftHeight * restShaftScale, restPawScale,
+            ]
+            for i in 0..<4 {
+                returns[i].fromValue = froms[i]
+                returns[i].toValue = tos[i]
+            }
+            other.transform = CATransform3DMakeRotation(
+                tos[0], 0, 0, 1)
+            shaftLayers[otherIndex].transform =
+                CATransform3DMakeScale(1, restShaftScale, 1)
+            pawLayers[otherIndex].position = CGPoint(
+                x: 0, y: tos[2])
+            pawLayers[otherIndex].transform =
+                CATransform3DMakeScale(1, restPawScale, 1)
+            for key in ["patSwing", "patLength",
+                        "patPawY", "patPawScale",
+                        "patReturn"] {
+                for layer in layers {
+                    layer.removeAnimation(forKey: key)
+                }
+            }
+            for i in 0..<4 {
+                layers[i].add(returns[i],
+                              forKey: "patReturn\(i)")
+            }
         }
         // Head tilts around the neck toward the key,
         // proportional to horizontal distance. Positive
@@ -557,7 +725,7 @@ final class CatPawView: UIView {
         // Arms fade out over the same span.
         fadeAnimation.fromValue = 1
         fadeAnimation.toValue = 0
-        for arm in armLayers {
+        for arm in armContainers {
             arm.opacity = 0
             arm.removeAnimation(forKey: "duckFade")
             arm.add(fadeAnimation, forKey: "duckFade")
@@ -577,7 +745,7 @@ final class CatPawView: UIView {
         // isDucked cleared by stop/start), an early
         // return here left the hands faded out for
         // good -- cat sunk on T/Y, hands never reach.
-        for arm in armLayers {
+        for arm in armContainers {
             arm.removeAnimation(forKey: "duckFade")
             arm.opacity = 1
         }
