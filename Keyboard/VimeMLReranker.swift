@@ -158,6 +158,25 @@ final class VimeMLReranker {
     /// was pure repeated CPU (heat). Queue only.
     private var cachedPrefill: (tokens: [Int32], key: MLMultiArray,
                                 value: MLMultiArray)?
+    /// Phrase-decode scratch pooled across calls (queue
+    /// only): up to 17 KV boxes (221KB each) plus the
+    /// step input arrays (key/value 1.77MB each). Every
+    /// association used to allocate ~7MB of boxes and
+    /// step arrays and free them at decode end,
+    /// interleaved with the resident model and learning
+    /// tables -- the long-session arena fragmentation
+    /// source (2026-12-15 log mem 57.0/peak 61.7/
+    /// frag 75.1, allocated 108.1 vs inUse 33.0, caches
+    /// themselves under 1MB). Pooled, the same pages are
+    /// reused every decode instead of alloc/free churn;
+    /// dropped on hide (trimPrefill) and release, so
+    /// nothing stays resident off-screen.
+    private var phraseBoxPool: [PhraseCache] = []
+    private var phraseStepScratch: (
+        input: MLMultiArray, position: MLMultiArray,
+        key: MLMultiArray, value: MLMultiArray,
+        allowed: MLMultiArray,
+        prefixLength: MLMultiArray)?
     /// All-zero KV for the no-prefill case is allocated
     /// per use and NOT cached: at the large tier the
     /// cached copy was 1.3MB resident for a path taken
@@ -330,6 +349,19 @@ final class VimeMLReranker {
         }
         /// Overwrite contents reusing this box's existing
         /// array storage (memcpy), for recycled boxes.
+        /// Zero both arrays in place (storage reused):
+        /// a pooled box reused as a decode's first hyp
+        /// must present the same all-zero cache a fresh
+        /// box would, slots past the current position
+        /// included.
+        func zero() {
+            key.withUnsafeMutableBytes {
+                memset($0.baseAddress!, 0, $0.count)
+            }
+            value.withUnsafeMutableBytes {
+                memset($0.baseAddress!, 0, $0.count)
+            }
+        }
         /// Plain assignment would share the source buffer
         /// (COW) and copy on first mutation anyway --
         /// a fresh 221KB allocation per array.
@@ -415,32 +447,72 @@ final class VimeMLReranker {
             }
             guard let stepModel = aneModels[
                 "step_b16_p32_s8"] else { return nil }
-            // allowed = ids 8..<12288 (12280 columns);
-            // logits column for token id t is t - 8.
-            let allowed = try MLMultiArray(
-                shape: [12280], dataType: .int32)
-            let allowedPtr = allowed.dataPointer
-                .assumingMemoryBound(to: Int32.self)
-            let allowedStride = allowed.strides.first?
-                .intValue ?? 1
-            for i in 0..<12280 {
-                allowedPtr[i * allowedStride] = Int32(i + 8)
+            // Step scratch pooled across decodes (see
+            // phraseBoxPool note): allowed is a constant
+            // table (ids 8..<12288, logits column for
+            // token id t is t - 8) filled once; the rest
+            // are refilled per decode/step below.
+            let scratch: (
+                input: MLMultiArray,
+                position: MLMultiArray,
+                key: MLMultiArray, value: MLMultiArray,
+                allowed: MLMultiArray,
+                prefixLength: MLMultiArray)
+            if let pooled = phraseStepScratch {
+                scratch = pooled
+            } else {
+                let allowed = try MLMultiArray(
+                    shape: [12280], dataType: .int32)
+                let allowedPtr = allowed.dataPointer
+                    .assumingMemoryBound(to: Int32.self)
+                let allowedStride = allowed.strides.first?
+                    .intValue ?? 1
+                for i in 0..<12280 {
+                    allowedPtr[i * allowedStride] =
+                        Int32(i + 8)
+                }
+                scratch = (
+                    input: try MLMultiArray(
+                        shape: [16, 1], dataType: .int32),
+                    position: try MLMultiArray(
+                        shape: [16], dataType: .int32),
+                    key: try MLMultiArray(
+                        shape: [9, 16, 6, 8, 64].map {
+                            NSNumber(value: $0)
+                        }, dataType: .float32),
+                    value: try MLMultiArray(
+                        shape: [9, 16, 6, 8, 64].map {
+                            NSNumber(value: $0)
+                        }, dataType: .float32),
+                    allowed: allowed,
+                    prefixLength: try MLMultiArray(
+                        shape: [1], dataType: .int32))
+                phraseStepScratch = scratch
             }
-            let prefixLength = try MLMultiArray(
-                shape: [1], dataType: .int32)
-            prefixLength[0] = NSNumber(
-                value: prefillTokens.count)
+            let allowed = scratch.allowed
+            let prefixLength = scratch.prefixLength
+            prefixLength.dataPointer
+                .assumingMemoryBound(to: Int32.self)[0] =
+                Int32(prefillTokens.count)
             // Private cache per row, flat
             // [layer][head][slot][64]; S=8 slots. One
             // shared PhraseCache box per row (see its
             // comment): 16 boxes x 221KB worst case,
             // not one copy per candidate.
             let cacheCount = 9 * 6 * 8 * 64
+            let firstBox: PhraseCache
+            if let pooled = phraseBoxPool.popLast(),
+               pooled.key.count == cacheCount {
+                pooled.zero()
+                firstBox = pooled
+            } else {
+                firstBox = PhraseCache(count: cacheCount)
+            }
             var hyps = [PhraseHyp(
                 score: 0, text: "",
                 fedToken: tokens[tokens.count - 1],
                 position: 0,
-                cache: PhraseCache(count: cacheCount))]
+                cache: firstBox)]
             // Finished phrases keep score+text only;
             // retaining their KV caches accumulated
             // ~113MB per beam step until decode end.
@@ -450,18 +522,10 @@ final class VimeMLReranker {
             // reallocating them 6x only churned arena.
             // Synchronous prediction has returned before
             // the next refill, so reuse is safe.
-            let inputIDs = try MLMultiArray(
-                shape: [16, 1], dataType: .int32)
-            let positionArr = try MLMultiArray(
-                shape: [16], dataType: .int32)
-            let keyCacheArr = try MLMultiArray(
-                shape: [9, 16, 6, 8, 64].map {
-                    NSNumber(value: $0)
-                }, dataType: .float32)
-            let valueCacheArr = try MLMultiArray(
-                shape: [9, 16, 6, 8, 64].map {
-                    NSNumber(value: $0)
-                }, dataType: .float32)
+            let inputIDs = scratch.input
+            let positionArr = scratch.position
+            let keyCacheArr = scratch.key
+            let valueCacheArr = scratch.value
             // Stride-aware writes: MLMultiArray storage
             // is not guaranteed contiguous (ANE-backed
             // arrays may pad rows), and raw contiguous
@@ -488,14 +552,17 @@ final class VimeMLReranker {
                 throw CocoaError(.featureUnsupported)
             }
             // Recycled KV boxes from the previous beam
-            // step. Each step creates one updated box per
-            // row (16 x 442KB) and the previous step's
-            // boxes die; without recycling that is ~36MB
-            // of alloc/free churn per association call,
-            // interleaved with the resident model. The
-            // pool is local to this decode -- nothing is
-            // retained between calls.
-            var boxPool: [PhraseCache] = []
+            // step, pooled across decodes in
+            // phraseBoxPool (queue-confined, capped at
+            // 17 = 16 rows + first hyp): each step needs
+            // one updated box per row and the previous
+            // step's boxes die; without recycling that
+            // was ~7MB of alloc/free churn per
+            // association call, interleaved with the
+            // resident model -- the fragmentation source
+            // in the mem 57.0/frag 75.1 long-use log.
+            // Dropped on hide/release, never resident
+            // off-screen.
             // 4 steps, not 6: phrases are capped at 4
             // chars (see usable filter), so steps 5-6 only
             // explored continuations that could never be
@@ -685,7 +752,7 @@ final class VimeMLReranker {
                         // Recycled boxes copy in place
                         // (memcpy into existing storage).
                         let box: PhraseCache
-                        if let recycled = boxPool.popLast() {
+                        if let recycled = phraseBoxPool.popLast() {
                             recycled.copyContents(
                                 from: hyp.cache)
                             box = recycled
@@ -737,7 +804,9 @@ final class VimeMLReranker {
                 for hyp in hyps
                 where recycledIDs.insert(
                     ObjectIdentifier(hyp.cache)).inserted {
-                    boxPool.append(hyp.cache)
+                    if phraseBoxPool.count < 17 {
+                        phraseBoxPool.append(hyp.cache)
+                    }
                 }
                 candidates.sort { $0.score > $1.score }
                 // Same text via different tokenizations
@@ -768,6 +837,17 @@ final class VimeMLReranker {
                 }
                 if hyps.isEmpty { break }
             }
+            // Final hyps' boxes back to the pool for the
+            // next decode (finished keeps score+text).
+            var pooledIDs = Set<ObjectIdentifier>()
+            for hyp in hyps
+            where pooledIDs.insert(
+                ObjectIdentifier(hyp.cache)).inserted {
+                if phraseBoxPool.count < 17 {
+                    phraseBoxPool.append(hyp.cache)
+                }
+            }
+            hyps = []
             // Rank finished phrases by length-normalized
             // score, not raw logp sum: every extra token
             // adds a negative term, so raw sums make the
@@ -898,6 +978,12 @@ final class VimeMLReranker {
     func trimPrefill() {
         queue.async { [weak self] in
             self?.cachedPrefill = nil
+            // Phrase scratch pool dies with the hide:
+            // ~7MB of boxes/step arrays must not stay
+            // resident off-screen; next association
+            // re-pools on demand.
+            self?.phraseBoxPool = []
+            self?.phraseStepScratch = nil
         }
     }
 
@@ -928,6 +1014,8 @@ final class VimeMLReranker {
             self?.aneMode = false
             self?.aneTierSmall = nil
             self?.cachedPrefill = nil
+            self?.phraseBoxPool = []
+            self?.phraseStepScratch = nil
             self?.tokenizer = nil
             malloc_zone_pressure_relief(nil, 0)
         }

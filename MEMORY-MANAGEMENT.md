@@ -221,3 +221,18 @@ key p95 ≤1.5ms、strip p95 ≤4ms。超线先查档位（tier 行）与池（c
     复用上限不是常驻目标）。不砍功能。验证：长用
     mem/frag 对照 55.3/71.5 降、candBtn 回落、打字
     p95 不变。
+19. churn 治理（2026-12-15，1.1.34 长用 mem57.0/peak61.7/
+    frag75.1/allocated108.1 vs inUse33.0、blocks161k，
+    缓存合计 <1MB）：根源不是常驻量，是 alloc/free 循环
+    与常驻对象交错钉页。①联想 beam 每调用分配约 7MB
+    scratch（16 个 KV box 各 221KB + step key/value 数组
+    各 1.77MB + allowed 表）解码完即释放；改跨调用池化
+    （box 池上限 17、step 数组与 allowed 常量表复用、
+    首 hyp box 清零保语义），hide（trimPrefill）与
+    release 丢池，离屏不常驻。②8 秒句子边界 sweep 每
+    次 trim 半全部缓存、下几键回填，trim/回填循环本身
+    散布活桶；改 sweep 只 relief+展开池裁 32，缓存 trim
+    只留 hide/压力（trimMemory），配额上限不变。猫图改
+    分层包缩 192px 宽（三图常驻约 330KB 解码）。不砍
+    功能。验证：长用 mem/frag 对照 57.0/75.1 降、peak
+    不再 61 量级，联想照出、打字 p95 不变。

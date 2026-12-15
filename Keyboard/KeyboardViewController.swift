@@ -4589,17 +4589,22 @@ private var rerankWork: DispatchWorkItem?
             deadline: .now() + 4, execute: work)
     }
 
-    /// One sweep: trim-half rebuilds cache dictionary
-    /// storage, unpinning fragmented arena pages that
-    /// relief alone cannot return while live buckets
-    /// are scattered through them; VC/Gram-side caches
-    /// included (their buckets pinned pages too).
-    /// Main-thread, throttled by callers to once/30s.
+    /// One sweep: hand arena pages back and cap the
+    /// expand pool. It deliberately does NOT trim the
+    /// engine/strip/cloud/gram caches any more: the
+    /// 8s sentence-boundary sweep halving every cache
+    /// and the next keys refilling them was itself an
+    /// alloc/free churn generator scattering live
+    /// buckets through the arena (2026-12-15 long-use
+    /// log mem 57.0/peak 61.7/frag 75.1 with the caches
+    /// themselves under 1MB -- trim/refill cycles, not
+    /// cache size, were the problem). Cache trims stay
+    /// on hide/pressure (trimMemory), where the refill
+    /// cost is paid once per appearance, and every
+    /// cache remains byte/count bounded by quota.
+    /// Main-thread, throttled by callers to once/8s.
     private func performArenaRelief() {
         lastIdleRelief = Date()
-        Engine.shared.trimCaches()
-        stripWidthCache.removeAll()
-        cloudTitleCache.removeAll()
         // Expand pool is reuse, not residence: at sweep
         // time keep only a strip-sized warm set (device
         // candBtn 108 in the mem 55.3 log, pool quota 96
@@ -4613,7 +4618,6 @@ private var rerankWork: DispatchWorkItem?
             expandFullCache = []
             expandFullCacheKey = ""
         }
-        GramModel.shared.trimFragmentCache(full: false)
         malloc_zone_pressure_relief(nil, 0)
     }
 
