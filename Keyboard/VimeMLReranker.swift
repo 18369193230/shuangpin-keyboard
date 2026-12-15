@@ -145,13 +145,12 @@ final class VimeMLReranker {
     /// ANE package selected (files installed); models load
     /// lazily per tier on first rerank, not at appear.
     private var aneMode = false
-    /// Resident ANE tier: true = small (t8/p32), false =
-    /// large (t32/p96), nil = nothing loaded yet. Only
-    /// one tier (score+prefix = 2 MLModels) is ever
-    /// resident: four instances each specialized their
-    /// own weight copy and peaked at 78.5MB on device.
-    /// Upgrades small->large once and never downgrades,
-    /// so a long suffix cannot thrash reloads.
+    /// Resident ANE tier: true = small (t8/p32), nil =
+    /// nothing loaded yet. The large tier (t32/p96) is
+    /// never loaded any more (see ensureANETier); a
+    /// false value can only be left by an older build
+    /// in the same process and is downgraded on the
+    /// next ensureANETier call.
     private var aneTierSmall: Bool?
     /// KV cache of the last prefilled context prefix. While
     /// composing one sentence the committed context does not
@@ -273,8 +272,7 @@ final class VimeMLReranker {
     /// tier switches drop it with the rest of aneModels
     /// and the next association reloads it.
     private func ensureStep(small: Bool) -> Bool {
-        let name = small ? "step_b16_p32_s8"
-            : "step_b16_p96_s8"
+        let name = "step_b16_p32_s8"
         if aneModels[name] != nil { return true }
         guard ModelInstaller.hasStepModel,
               Date() >= aneLoadFailedUntil,
@@ -290,10 +288,7 @@ final class VimeMLReranker {
         default: return false
         }
         if aneModels[name] != nil { return true }
-        // Resident tier may be large while small was
-        // asked (sticky); load that tier's step instead.
-        let residentName = aneTierSmall == true
-            ? "step_b16_p32_s8" : "step_b16_p96_s8"
+        let residentName = "step_b16_p32_s8"
         if aneModels[residentName] != nil { return true }
         do {
             let config = MLModelConfiguration()
@@ -377,12 +372,16 @@ final class VimeMLReranker {
         else { return nil }
         var tokens = [Self.bosID]
             + tokenizer.encode(context).map(Int32.init)
-        // Prefill slots: small tier holds 32, large 96.
-        // No available-memory gate (see ensureStep).
-        let small = tokens.count - 1 <= 32
-        guard ensureStep(small: small) else { return nil }
-        let large = aneTierSmall != true
-        let slots = large ? 96 : 32
+        // Small tier only (see scoreLocked): a long
+        // context truncates to 32 prefill slots instead
+        // of upgrading to the large tier, whose sticky
+        // residency measured +26MB and never came back
+        // down (2026-12-15 device log: peak 81.8MB,
+        // iosurface 31.1MB in the settings scene).
+        // Association keeps running on the same context
+        // tail; nothing is cut.
+        guard ensureStep(small: true) else { return nil }
+        let slots = 32
         if tokens.count - 1 > slots {
             tokens = [Self.bosID]
                 + Array(tokens.suffix(slots))
@@ -415,8 +414,7 @@ final class VimeMLReranker {
                                              slots: slots)
             }
             guard let stepModel = aneModels[
-                large ? "step_b16_p96_s8"
-                    : "step_b16_p32_s8"] else { return nil }
+                "step_b16_p32_s8"] else { return nil }
             // allowed = ids 8..<12288 (12280 columns);
             // logits column for token id t is t - 8.
             let allowed = try MLMultiArray(
@@ -910,9 +908,7 @@ final class VimeMLReranker {
             else { return }
             self.diagnosedTierSmall = small
             PerfLog.diagnoseCount += 1
-            let names = small
-                ? ["score_b16_t8_p32", "prefix_t32"]
-                : ["score_b16_t32_p96", "prefix_t96"]
+            let names = ["score_b16_t8_p32", "prefix_t32"]
             PerfLog.aneLine = "ane: diagnosing, copy again"
             self.diagnoseComputePlan(
                 compiled: self.cacheDirectory
@@ -1009,51 +1005,33 @@ final class VimeMLReranker {
 
         var maxSuffix0 = rows.map(\.suffix.count).max() ?? 0
         if aneMode {
-            // Only a suffix wider than the small tier's
-            // 8-token scoring width may upgrade to large.
-            // A long prefix alone must not: the context is
-            // the last sentence capped at 64 chars, and one
-            // long comma-joined sentence (device log
-            // 2026-12-14: ctx 50 chars, prefix 37 tokens)
-            // upgraded the sticky tier, cost a 6.7s load,
-            // ~+26MB resident and slower rerank p95
-            // (8.11 -> 13.94ms) for five extra context
-            // tokens a 20M model barely uses. Truncate the
-            // prefix to the small width instead; rerank
-            // keeps running on the same candidates. When
-            // the suffix itself is wide and avail is tight,
-            // stay small the same way (64MB behaviour
-            // threshold, calibrated 2026-12-14 from device
-            // logs: large residency measured +26MB and
-            // frag +19, so upgrading needs the 26MB plus
-            // a peak/fragmentation margin of the same
-            // order again, ~2.5x the 28MB any-load gate;
-            // on the tighter 13 Pro Max this acts earlier,
-            // which is the conservative direction -- rerank
-            // still runs small, nothing is cut): rows whose suffix
-            // cannot fit are dropped from scoring and keep
-            // engine order via nil entries.
-            var wantSmall = maxSuffix0 <= 8
-            if aneTierSmall != false,
-               wantSmall || Double(os_proc_available_memory())
-                   / 1_048_576 <= 64 {
-                if prefix.count - 1 > 32 {
-                    prefix = [Self.bosID]
-                        + Array(prefix.suffix(32))
-                    prefixCount = prefix.count
-                    metaCut = true
-                }
-                if !wantSmall {
-                    let rowsBeforeTierFilter = rows.count
-                    rows = rows.filter { $0.suffix.count <= 8 }
-                    metaTierDrop = rowsBeforeTierFilter - rows.count
-                    guard !rows.isEmpty else { return nil }
-                    maxSuffix0 = rows.map(\.suffix.count)
-                        .max() ?? 0
-                    wantSmall = true
-                }
+            // Small tier only, unconditionally. The old
+            // rule upgraded to large when a suffix was
+            // wider than 8 tokens and avail exceeded
+            // 64MB; whole-sentence candidates are wider
+            // than 8 tokens routinely (2026-12-15 log:
+            // rerank7 upgraded on a long sentence,
+            // 4.9s load, mem 32.2->43.2, then sticky
+            // large for the process lifetime -- peak
+            // 81.8MB with the settings panel stacked).
+            // On the 17 Pro Max avail sits far above
+            // 64MB, so the gate never fired; on the
+            // 13 Pro Max it was the only thing between
+            // typing and a +26MB resident tier. Wide
+            // rows are scored below in a second batch
+            // whose shared prefix extends over their
+            // common head (identical log-probability
+            // for every row, so ranking is unchanged);
+            // rows still wider than 8 after that keep
+            // engine order via nil entries. Rerank
+            // itself always runs.
+            if prefix.count - 1 > 32 {
+                prefix = [Self.bosID]
+                    + Array(prefix.suffix(32))
+                prefixCount = prefix.count
+                metaCut = true
             }
-            switch ensureANETier(small: wantSmall) {
+            switch ensureANETier(small: true) {
             case .ready:
                 break
             case .memoryTight, .backoff:
@@ -1095,184 +1073,74 @@ final class VimeMLReranker {
                 }
             }
         }
-        metaTier = aneMode ? (aneTierSmall == true ? "small" : "large")
+        metaTier = aneMode ? "small"
             : "cpu"
         metaPrefix = prefixCount
         metaSufMax = maxSuffix0
         do {
-            // Prefill the shared prefix without its last token;
-            // the scoring call feeds [last prefix token] +
-            // suffix[:-1] and reads log P(suffix) per position.
-            var cache: (key: MLMultiArray, value: MLMultiArray)?
-            let prefillTokens = Array(prefix.dropLast())
-            if !prefillTokens.isEmpty {
-                if let hit = cachedPrefill,
-                   hit.tokens == prefillTokens {
-                    cache = (hit.key, hit.value)
-                } else if aneMode {
-                    // Drop the stale KV before allocating
-                    // the new one: holding both through the
-                    // prefill doubled the transient peak
-                    // (~2.6MB at the large tier) on every
-                    // context change, and the arena keeps
-                    // the peak.
-                    cachedPrefill = nil
-                    cache = try prefillANE(tokens: prefillTokens)
-                    if let cache {
-                        cachedPrefill = (prefillTokens, cache.key,
-                                         cache.value)
-                    }
-                } else if let prefixModel {
-                    cachedPrefill = nil
-                    cache = try prefill(model: prefixModel,
-                                        tokens: prefillTokens)
-                    if let cache {
-                        cachedPrefill = (prefillTokens, cache.key,
-                                         cache.value)
-                    }
-                }
+            if !aneMode {
+                return try scoreBatch(prefix: prefix,
+                                      rows: rows,
+                                      candidatesCount: candidates.count)
             }
-            // ANE package: fixed shapes. Batch always 16
-            // (extra rows repeat row 0, scores discarded),
-            // width 8 when suffix+prefix fit the small
-            // function, else 32; KV padded to P=32/96.
-            let maxSuffix = maxSuffix0
-            let aneSmall = aneMode && aneTierSmall == true
-            let batch = aneMode ? 16 : rows.count
-            let width = aneMode ? (aneSmall ? 8 : 32)
-                : maxSuffix
-            let kvSlots = aneMode ? (aneSmall ? 32 : 96) : 0
-            let inputIDs = try MLMultiArray(
-                shape: [batch, width].map { NSNumber(value: $0) }, dataType: .int32)
-            let targets = try MLMultiArray(
-                shape: [batch, width].map { NSNumber(value: $0) }, dataType: .int32)
-            // Stride-aware pointer writes, as in the
-            // phrase path: subscript writes allocated an
-            // [NSNumber] key array plus an NSNumber per
-            // element -- up to 1024 small objects per
-            // rerank, freed immediately, interleaved with
-            // resident allocations. That small-object
-            // churn is exactly what fragments the arena.
-            guard inputIDs.strides.count == 2,
-                  targets.strides.count == 2 else {
-                throw CocoaError(.featureUnsupported)
-            }
-            let idPtr = inputIDs.dataPointer
-                .assumingMemoryBound(to: Int32.self)
-            let targetPtr = targets.dataPointer
-                .assumingMemoryBound(to: Int32.self)
-            let idStrides = inputIDs.strides.map(\.intValue)
-            let targetStrides = targets.strides.map(\.intValue)
-            for row in 0..<batch {
-                let item = rows[min(row, rows.count - 1)]
-                let fed = [prefix[prefixCount - 1]]
-                    + item.suffix.dropLast()
-                for t in 0..<width {
-                    idPtr[row * idStrides[0]
-                        + t * idStrides[1]] =
-                        t < fed.count ? fed[t] : 0
-                    targetPtr[row * targetStrides[0]
-                        + t * targetStrides[1]] =
-                        t < item.suffix.count
-                            ? item.suffix[t] : 0
-                }
-            }
-            // Shared prefix: one copy for every row. With no
-            // prefill (prefix is just BOS) length 0 + a zero
-            // slot, which the model masks out.
-            let prefixLength = try MLMultiArray(
-                shape: [1], dataType: .int32)
-            prefixLength.dataPointer
-                .assumingMemoryBound(to: Int32.self)[0] =
-                Int32(prefillTokens.count)
-            // Empty-KV slot only when actually sent
-            // (legacy, no cache); the old code allocated
-            // it on every rerank and discarded it whenever
-            // a cached prefill existed.
-            var prefixKey: MLMultiArray
-            var prefixValue: MLMultiArray
-            if let cache {
-                prefixKey = cache.key
-                prefixValue = cache.value
-            } else if aneMode {
-                prefixKey = try zeroKVArray(slots: kvSlots)
-                prefixValue = prefixKey
-            } else {
-                prefixKey = try emptyKVArray()
-                prefixValue = prefixKey
-            }
-            if aneMode {
-                if cache == nil {
-                    // No prefill: one fresh zero KV at
-                    // fixed slots serves as both key and
-                    // value (see zeroKVArray note).
-                    let zero = prefixKey
-                    prefixKey = zero
-                    prefixValue = zero
-                } else {
-                    prefixKey = try Self.padKV(prefixKey,
-                                               slots: kvSlots)
-                    prefixValue = try Self.padKV(prefixValue,
-                                                 slots: kvSlots)
-                }
-            }
-            let provider = try MLDictionaryFeatureProvider(dictionary: [
-                "input_ids": MLFeatureValue(multiArray: inputIDs),
-                "targets": MLFeatureValue(multiArray: targets),
-                "prefix_length": MLFeatureValue(
-                    multiArray: prefixLength),
-                "prefix_key": MLFeatureValue(
-                    multiArray: prefixKey),
-                "prefix_value": MLFeatureValue(
-                    multiArray: prefixValue),
-            ])
-            let scoreModel = aneMode
-                ? aneModels[aneSmall
-                    ? "score_b16_t8_p32"
-                    : "score_b16_t32_p96"]
-                : model
-            guard let scoreModel else { return nil }
-            let output = try scoreModel.prediction(from: provider)
-            guard let logprobs = output
-                .featureValue(for: "target_logprobs")?.multiArrayValue
-            else { return nil }
-            // Pointer reads for the same reason as the
-            // input writes above; fail closed on an
-            // unexpected shape/dtype instead of walking
-            // off the allocation with padded strides.
-            guard logprobs.shape.count == 2,
-                  logprobs.strides.count == 2,
-                  logprobs.shape[0].intValue >= rows.count,
-                  logprobs.shape[1].intValue >= maxSuffix
-            else { return nil }
+            let narrow = rows.filter { $0.suffix.count <= 8 }
+            let wide = rows.filter { $0.suffix.count > 8 }
             var scores = [Double?](repeating: nil,
-                                    count: candidates.count)
-            if logprobs.dataType == .float32 {
-                // ANE package declares float32 outputs.
-                let logPtr = logprobs.dataPointer
-                    .assumingMemoryBound(to: Float.self)
-                let logStrides = logprobs.strides
-                    .map(\.intValue)
-                for (row, item) in rows.enumerated() {
-                    var sum = 0.0
-                    for t in 0..<item.suffix.count {
-                        sum += Double(logPtr[
-                            row * logStrides[0]
-                                + t * logStrides[1]])
-                    }
-                    scores[item.index] = sum
+                                   count: candidates.count)
+            if !narrow.isEmpty {
+                let part = try scoreBatch(
+                    prefix: prefix, rows: narrow,
+                    candidatesCount: candidates.count)
+                for (index, value) in part.enumerated()
+                where value != nil {
+                    scores[index] = value
                 }
-            } else {
-                // Legacy package dtype is not declared in
-                // this repo; keep the subscript path there
-                // rather than failing rerank closed.
-                for (row, item) in rows.enumerated() {
-                    var sum = 0.0
-                    for t in 0..<item.suffix.count {
-                        sum += logprobs[[row, t] as [NSNumber]]
-                            .doubleValue
+            }
+            if !wide.isEmpty {
+                // Extend the shared prefix over the wide
+                // rows' common head: those tokens carry
+                // the same log-probability in every row,
+                // so dropping them from the scored suffix
+                // cannot change the ranking, and the
+                // divergent tail usually fits width 8
+                // (我去现在非常牛逼 / 我去先在非常牛逼
+                // share 我去, tails are 6 tokens).
+                var head = wide[0].suffix
+                for row in wide.dropFirst() {
+                    var common = 0
+                    while common < min(head.count,
+                                       row.suffix.count),
+                          head[common] == row.suffix[common] {
+                        common += 1
                     }
-                    scores[item.index] = sum
+                    head = Array(head.prefix(common))
+                    if head.isEmpty { break }
+                }
+                // Keep at least one scored token per row.
+                let minSuffix = wide.map(\.suffix.count)
+                    .min() ?? 0
+                let ext = min(head.count, max(0, minSuffix - 1))
+                var prefix2 = prefix + Array(head.prefix(ext))
+                if prefix2.count - 1 > 32 {
+                    prefix2 = [Self.bosID]
+                        + Array(prefix2.suffix(32))
+                }
+                let rows2 = wide.compactMap {
+                    row -> (index: Int, suffix: [Int32])? in
+                    let suffix = Array(row.suffix.dropFirst(ext))
+                    return suffix.count <= 8
+                        ? (index: row.index, suffix: suffix)
+                        : nil
+                }
+                metaTierDrop = wide.count - rows2.count
+                if !rows2.isEmpty {
+                    let part = try scoreBatch(
+                        prefix: prefix2, rows: rows2,
+                        candidatesCount: candidates.count)
+                    for (index, value) in part.enumerated()
+                    where value != nil {
+                        scores[index] = value
+                    }
                 }
             }
             return scores
@@ -1280,6 +1148,193 @@ final class VimeMLReranker {
             PerfLog.recordRerankError(error)
             return nil
         }
+    }
+
+    /// One scoring batch: shared prefix prefill plus a
+    /// single score call. ANE rows must fit width 8 /
+    /// 32 KV slots (small tier only); the legacy CPU
+    /// package keeps its dynamic width. Queue only.
+    private func scoreBatch(
+        prefix: [Int32],
+        rows: [(index: Int, suffix: [Int32])],
+        candidatesCount: Int
+    ) throws -> [Double?] {
+        let prefixCount = prefix.count
+        let maxSuffix0 = rows.map(\.suffix.count).max() ?? 0
+        // Prefill the shared prefix without its last token;
+        // the scoring call feeds [last prefix token] +
+        // suffix[:-1] and reads log P(suffix) per position.
+        var cache: (key: MLMultiArray, value: MLMultiArray)?
+        let prefillTokens = Array(prefix.dropLast())
+        if !prefillTokens.isEmpty {
+            if let hit = cachedPrefill,
+               hit.tokens == prefillTokens {
+                cache = (hit.key, hit.value)
+            } else if aneMode {
+                // Drop the stale KV before allocating
+                // the new one: holding both through the
+                // prefill doubled the transient peak
+                // (~2.6MB at the large tier) on every
+                // context change, and the arena keeps
+                // the peak.
+                cachedPrefill = nil
+                cache = try prefillANE(tokens: prefillTokens)
+                if let cache {
+                    cachedPrefill = (prefillTokens, cache.key,
+                                     cache.value)
+                }
+            } else if let prefixModel {
+                cachedPrefill = nil
+                cache = try prefill(model: prefixModel,
+                                    tokens: prefillTokens)
+                if let cache {
+                    cachedPrefill = (prefillTokens, cache.key,
+                                     cache.value)
+                }
+            }
+        }
+        // ANE package: fixed shapes. Batch always 16
+        // (extra rows repeat row 0, scores discarded),
+        // width 8 when suffix+prefix fit the small
+        // function, else 32; KV padded to P=32/96.
+        let maxSuffix = maxSuffix0
+        let batch = aneMode ? 16 : rows.count
+        let width = aneMode ? 8 : maxSuffix
+        let kvSlots = aneMode ? 32 : 0
+        let inputIDs = try MLMultiArray(
+            shape: [batch, width].map { NSNumber(value: $0) }, dataType: .int32)
+        let targets = try MLMultiArray(
+            shape: [batch, width].map { NSNumber(value: $0) }, dataType: .int32)
+        // Stride-aware pointer writes, as in the
+        // phrase path: subscript writes allocated an
+        // [NSNumber] key array plus an NSNumber per
+        // element -- up to 1024 small objects per
+        // rerank, freed immediately, interleaved with
+        // resident allocations. That small-object
+        // churn is exactly what fragments the arena.
+        guard inputIDs.strides.count == 2,
+              targets.strides.count == 2 else {
+            throw CocoaError(.featureUnsupported)
+        }
+        let idPtr = inputIDs.dataPointer
+            .assumingMemoryBound(to: Int32.self)
+        let targetPtr = targets.dataPointer
+            .assumingMemoryBound(to: Int32.self)
+        let idStrides = inputIDs.strides.map(\.intValue)
+        let targetStrides = targets.strides.map(\.intValue)
+        for row in 0..<batch {
+            let item = rows[min(row, rows.count - 1)]
+            let fed = [prefix[prefixCount - 1]]
+                + item.suffix.dropLast()
+            for t in 0..<width {
+                idPtr[row * idStrides[0]
+                    + t * idStrides[1]] =
+                    t < fed.count ? fed[t] : 0
+                targetPtr[row * targetStrides[0]
+                    + t * targetStrides[1]] =
+                    t < item.suffix.count
+                        ? item.suffix[t] : 0
+            }
+        }
+        // Shared prefix: one copy for every row. With no
+        // prefill (prefix is just BOS) length 0 + a zero
+        // slot, which the model masks out.
+        let prefixLength = try MLMultiArray(
+            shape: [1], dataType: .int32)
+        prefixLength.dataPointer
+            .assumingMemoryBound(to: Int32.self)[0] =
+            Int32(prefillTokens.count)
+        // Empty-KV slot only when actually sent
+        // (legacy, no cache); the old code allocated
+        // it on every rerank and discarded it whenever
+        // a cached prefill existed.
+        var prefixKey: MLMultiArray
+        var prefixValue: MLMultiArray
+        if let cache {
+            prefixKey = cache.key
+            prefixValue = cache.value
+        } else if aneMode {
+            prefixKey = try zeroKVArray(slots: kvSlots)
+            prefixValue = prefixKey
+        } else {
+            prefixKey = try emptyKVArray()
+            prefixValue = prefixKey
+        }
+        if aneMode {
+            if cache == nil {
+                // No prefill: one fresh zero KV at
+                // fixed slots serves as both key and
+                // value (see zeroKVArray note).
+                let zero = prefixKey
+                prefixKey = zero
+                prefixValue = zero
+            } else {
+                prefixKey = try Self.padKV(prefixKey,
+                                           slots: kvSlots)
+                prefixValue = try Self.padKV(prefixValue,
+                                             slots: kvSlots)
+            }
+        }
+        let provider = try MLDictionaryFeatureProvider(dictionary: [
+            "input_ids": MLFeatureValue(multiArray: inputIDs),
+            "targets": MLFeatureValue(multiArray: targets),
+            "prefix_length": MLFeatureValue(
+                multiArray: prefixLength),
+            "prefix_key": MLFeatureValue(
+                multiArray: prefixKey),
+            "prefix_value": MLFeatureValue(
+                multiArray: prefixValue),
+        ])
+        let scoreModel = aneMode
+            ? aneModels["score_b16_t8_p32"]
+            : model
+        guard let scoreModel else {
+            throw CocoaError(.featureUnsupported)
+        }
+        let output = try scoreModel.prediction(from: provider)
+        guard let logprobs = output
+            .featureValue(for: "target_logprobs")?.multiArrayValue
+        else { return nil }
+        // Pointer reads for the same reason as the
+        // input writes above; fail closed on an
+        // unexpected shape/dtype instead of walking
+        // off the allocation with padded strides.
+        guard logprobs.shape.count == 2,
+              logprobs.strides.count == 2,
+              logprobs.shape[0].intValue >= rows.count,
+              logprobs.shape[1].intValue >= maxSuffix
+        else { throw CocoaError(.featureUnsupported) }
+        var scores = [Double?](repeating: nil,
+                                count: candidatesCount)
+        if logprobs.dataType == .float32 {
+            // ANE package declares float32 outputs.
+            let logPtr = logprobs.dataPointer
+                .assumingMemoryBound(to: Float.self)
+            let logStrides = logprobs.strides
+                .map(\.intValue)
+            for (row, item) in rows.enumerated() {
+                var sum = 0.0
+                for t in 0..<item.suffix.count {
+                    sum += Double(logPtr[
+                        row * logStrides[0]
+                            + t * logStrides[1]])
+                }
+                scores[item.index] = sum
+            }
+        } else {
+            // Legacy package dtype is not declared in
+            // this repo; keep the subscript path there
+            // rather than failing rerank closed.
+            for (row, item) in rows.enumerated() {
+                var sum = 0.0
+                for t in 0..<item.suffix.count {
+                    sum += logprobs[[row, t] as [NSNumber]]
+                        .doubleValue
+                }
+                scores[item.index] = sum
+            }
+        }
+        return scores
     }
 
 
@@ -1334,7 +1389,7 @@ final class VimeMLReranker {
     private func prefillANE(
         tokens: [Int32]
     ) throws -> (key: MLMultiArray, value: MLMultiArray) {
-        let width = aneTierSmall == true ? 32 : 96
+        let width = 32
         guard let prefixModel = aneModels["prefix_t\(width)"]
         else { throw CocoaError(.featureUnsupported) }
         let inputIDs = try MLMultiArray(
@@ -1528,16 +1583,21 @@ final class VimeMLReranker {
         case backoff
     }
 
-    /// Load the needed ANE tier (score+prefix pair),
-    /// releasing the other tier first so the switch peak
-    /// never holds four specialized models. Sticky: once
-    /// large is resident, small requests reuse large
-    /// (shapes still fit, ANE share is higher there).
+    /// Load the small ANE tier (score+prefix pair).
+    /// The large tier is never loaded: its sticky
+    /// residency (+26MB, 4.9s load, iosurface growth
+    /// stacked under heavy panels) cost far more than
+    /// scoring suffixes wider than 8 tokens in one
+    /// call earns -- wide rows group-score on small
+    /// instead (see scoreLocked). A large tier left
+    /// resident by an older build in the same process
+    /// is released and replaced with small here, so
+    /// residency always comes back down.
     private func ensureANETier(
         small: Bool, forceLoad: Bool = false
     ) -> ANETierResult {
-        if let resident = aneTierSmall,
-           resident == small || !resident {
+        let small = true
+        if aneTierSmall == true {
             return aneModels.isEmpty ? .loadFailed : .ready
         }
         guard Date() >= aneLoadFailedUntil else {
@@ -1567,9 +1627,7 @@ final class VimeMLReranker {
         cachedPrefill = nil
         malloc_zone_pressure_relief(nil, 0)
         let loadT0 = CFAbsoluteTimeGetCurrent()
-        let names = small
-            ? ["score_b16_t8_p32", "prefix_t32"]
-            : ["score_b16_t32_p96", "prefix_t96"]
+        let names = ["score_b16_t8_p32", "prefix_t32"]
         do {
             var loaded: [String: MLModel] = [:]
             for name in names {
@@ -1582,7 +1640,7 @@ final class VimeMLReranker {
             }
             aneModels = loaded
             aneTierSmall = small
-            recordLoadMs(tier: small ? "small" : "large",
+            recordLoadMs(tier: "small",
                          ms: (CFAbsoluteTimeGetCurrent()
                              - loadT0) * 1000,
                          memBefore: memBefore)
@@ -1590,11 +1648,11 @@ final class VimeMLReranker {
             PerfLog.tierSwitches += 1
             PerfLog.tierSwitchLine = String(
                 format: "lastSwitch=%@ %.1f->%.1fMB@rerank%d",
-                small ? "small" : "large", memBefore,
+                "small", memBefore,
                 PerfLog.footprintMB(), PerfLog.rerankTotal)
             PerfLog.aneLine = String(
                 format: "ane: %@ tier loading mem %.1f->%.1fMB",
-                small ? "small" : "large",
+                "small",
                 memBefore, PerfLog.footprintMB())
             return .ready
         } catch {

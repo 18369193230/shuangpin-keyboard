@@ -752,6 +752,28 @@ private var rerankWork: DispatchWorkItem?
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         isOnScreen = true
+        // App-switch stacking: the system retains one
+        // controller per host session, and the previous
+        // host's viewWillDisappear may not have run (or
+        // its tree may still be draining) when this
+        // controller appears -- two glass trees plus the
+        // resident model stack (2026-12-15 log after
+        // switching apps and typing: peak 81.8MB,
+        // iosurface 31.1MB). Only one keyboard is ever
+        // on screen, so shed every other controller's
+        // tree before building this one; they rebuild
+        // on their next appear.
+        var shedOther = false
+        for entry in Self.controllerRegistry {
+            guard let vc = entry.vc, vc !== self,
+                  vc.viewTreeBuilt else { continue }
+            vc.isOnScreen = false
+            vc.tearDownViewTree()
+            shedOther = true
+        }
+        if shedOther {
+            malloc_zone_pressure_relief(nil, 0)
+        }
         // Rebuild after an off-screen teardown before
         // anything below touches views (leaves, paste
         // check, return-key title).

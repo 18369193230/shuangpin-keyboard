@@ -81,3 +81,6 @@
 - tail 残差（2026-12-15，1.1.27 日志 tail avg5.99/p95 19.07）：奇数键不得重跑 clean beam 取最佳句（bestSentenceCache 由 computeCandidates 填充，学习/词库变更失效），奇数 fuzzy 只查偶数长度删除变体（词库码全偶数长度，奇数变体是保证空查的 SQL）；tail-nested/tail-sentence/tail-fuzzy/tail-mixed/tail-finish 子分段保留定位
 - 强学习短语进组句（xnzl 现在/心在双 pin）：effective>=2 的学习短语段行目标 4200+300/次封顶 5400 且 codeBoost 叠加，不得再 3500 封顶输给单字叠 boost；弱短语（单次）仍 2300+300/次且 codeBoost 扣除只计一次；同码两个强短语按 effective 决胜
 - 展开网格首开/切过滤不得主线程同步 fullCandidates：先出头部（未过滤）或上一全集过滤行，全集 candidateQueue 异步备、落地 key 仍当前才重建；expandSignature 含 expandFullCacheKey，否则异步落地被签名守卫吞掉、网格永远停在头部
+- large 档永不加载（2026-12-15）：rerank 宽 suffix（整句候选 >8 token）与联想长上下文（>32 token）都不得升 large，prefix 截断 32、宽行共同头分组评分、仍宽保引擎序；loadMs 不得出现 large，subsys model 只许 t8/p32/step_b16_p32_s8；切 App 后打长句 peak 不得再 80 量级
+- 切屏叠加：viewWillAppear 先拆其他 VC 视图树（系统按宿主保留 VC，旧宿主 disappear 可能未跑），只许一个玻璃树在屏；切回旧宿主重建正常、buffer 保留
+- tail-sentence 不得 miss 重跑 clean beam：缓存命中用 beam 最佳句，miss 用嵌套候选首个整覆盖干净行；单字母 prefix 缓存与 limit 无关（60/256 共用一条），tail-sentence avg 回 1ms 量级

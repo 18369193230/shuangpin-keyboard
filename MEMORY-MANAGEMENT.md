@@ -138,3 +138,18 @@ key p95 ≤1.5ms、strip p95 ≤4ms。超线先查档位（tier 行）与池（c
     落叶粒子懒建/stop 释放/图缓存压力清理。目标长用
     mem ≤45/peak ≤50，真机 vmtags iosurface 与 frag 对照
     验证；step 模型闲置释放待测重加载耗时，未动。
+12. large 档退役（2026-12-15，1.1.28 切 App 打字后
+    peak 81.8/settings mem 80.5/iosurface 31.1）：
+    宽 suffix（整句候选 >8 token 是常态）+ avail>64MB
+    门在 17 Pro Max 上永不触发，large 一升粘性常驻
+    +26MB 不回落，叠加切屏双 VC 玻璃树与 settings
+    重面板。落地：rerank/联想永不加载 large（长
+    prefix 截断 32、宽 suffix 按共同头扩展共享
+    prefix 分组评分、仍宽者保引擎序 nil，rerank
+    本身照常跑；存量 large 常驻在下次 ensure 时
+    释放换 small）；viewWillAppear 先拆其他 VC 的
+    视图树再建自己的（切屏叠加）；隐藏面板 detach
+    已在第 11 条。13 Pro Max 同样永不升 large，
+    不再依赖 avail 门。验证：loadMs 无 large 行、
+    subsys model 只有 t8/p32、切屏打字 peak 回落、
+    settings 场景 iosurface 不再 30 量级。

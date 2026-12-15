@@ -2516,6 +2516,26 @@ final class Engine {
     private func prefix(_ code: String, limit: Int,
                         singleCharacterOnly: Bool = false) -> [(String, Int)] {
         if code.count <= 2 {
+            // Limit-independent entry: the tail path asks
+            // limit 60 for a lone initial, the
+            // single-letter lane asks 256/1024 -- keyed by
+            // limit, each was a separate cold range scan
+            // (tail-sentence avg 5.5-6ms on device, most
+            // of it first-touch prefix SQL per initial).
+            // Fetch/store the widest head once (256; the
+            // 1024 full-set ask still gets its own entry
+            // via the >256 branch below) and slice.
+            if limit <= 256 {
+                let key = "\(code)|\(singleCharacterOnly)"
+                if let hit = shortPrefixCache[key] {
+                    return Array(hit.prefix(limit))
+                }
+                let rows = prefixUncached(
+                    code, limit: 256,
+                    singleCharacterOnly: singleCharacterOnly)
+                shortPrefixCache[key] = rows
+                return Array(rows.prefix(limit))
+            }
             let key = "\(code)|\(limit)|\(singleCharacterOnly)"
             if let hit = shortPrefixCache[key] { return hit }
             let rows = prefixUncached(code, limit: limit,
@@ -3239,17 +3259,33 @@ final class Engine {
             // contextKey is idempotent on a key, so the
             // even part ranks in the same context.
             var subT0 = CFAbsoluteTimeGetCurrent()
-            for candidate in candidatesLocked(
+            let nested = candidatesLocked(
                 for: evenPart, previousWord: context,
-                fullSet: fullSet) {
+                fullSet: fullSet)
+            for candidate in nested {
                 add(candidate.text, candidate.consumed,
                     candidate.score, source: candidate.source)
             }
             PerfLog.recordStage("tail-nested", subT0)
             subT0 = CFAbsoluteTimeGetCurrent()
+            // Predictive base sentence: the cached beam
+            // best when present, else the nested list's
+            // first full-coverage clean row -- never a
+            // fresh clean beam here. bestSentence() on a
+            // cache miss re-ran the whole beam on the odd
+            // keystroke (tail-sentence p95 22ms on
+            // device); the nested candidates were just
+            // computed for exactly this even part, and
+            // their head is what the user already sees.
+            let sentence: (String, Int)? =
+                bestSentenceCache[evenPart + "\u{1}" + context]
+                ?? nested.first(where: {
+                    $0.consumed == evenPart.count
+                        && $0.source != .corrected
+                        && $0.source != .fuzzy
+                }).map { ($0.text, $0.score) }
             if evenPart.count >= 2,
-               let sentence = bestSentence(evenPart,
-                                           context: context),
+               let sentence,
                let initial = buffer.last {
                 var added = 0
                 for row in boostedSegment(String(initial), prefix(String(initial), limit: 60,
@@ -4225,15 +4261,6 @@ final class Engine {
         return (clean: clean, corrected: corrected)
     }
 
-    private func bestSentence(
-        _ buffer: String, context: String = ""
-    ) -> (String, Int)? {
-        let key = buffer + "\u{1}" + context
-        if let hit = bestSentenceCache[key] { return hit }
-        let best = bestSentences(buffer, context: context).first
-        if let best { bestSentenceCache[key] = best }
-        return best
-    }
 
     /// Adjacent-key rows for one segment, penalised. Does not use
     /// variant codes are mostly misses and would evict
