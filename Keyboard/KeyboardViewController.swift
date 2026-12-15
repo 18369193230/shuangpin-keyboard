@@ -2211,6 +2211,7 @@ private var rerankWork: DispatchWorkItem?
     }
 
     private func refreshTopBar() {
+        registerCatPatHook()
         let perfT0 = CFAbsoluteTimeGetCurrent()
         defer { PerfLog.record(&PerfLog.strip, perfT0) }
         if buffer.isEmpty {
@@ -4126,19 +4127,38 @@ private var rerankWork: DispatchWorkItem?
         return panelView
     }
 
+    /// Register the cat pat hook. Idempotent and
+    /// self-healing: the hook is a single static slot
+    /// shared by every retained controller, so another
+    /// controller appearing/disappearing can steal or
+    /// clear it while this one stays on screen -- then
+    /// no press ever woke the cat and it sat ducked on
+    /// the T/Y keys with faded arms (user 2026-12-15).
+    /// Re-asserted from refreshTopBar (typing path)
+    /// whenever the slot is not ours.
+    private func registerCatPatHook() {
+        guard Settings.catPaw, isOnScreen else { return }
+        if KeyButton.onAnyKeyPressOwner
+            == ObjectIdentifier(self),
+           KeyButton.onAnyKeyPress != nil {
+            return
+        }
+        KeyButton.onAnyKeyPressOwner = ObjectIdentifier(self)
+        KeyButton.onAnyKeyPress = { [weak self] key in
+            guard let self, self.isOnScreen,
+                  self.panel == .letters
+                    || self.panel == .numbers,
+                  self.expandOverlay.isHidden
+            else { return }
+            let frame = key.convert(key.bounds, to: self.view)
+            self.catView.pat(keyFrame: frame)
+        }
+    }
+
     private func applyCatSetting() {
         if Settings.catPaw {
             catView.start(style: .saved)
-            KeyButton.onAnyKeyPressOwner = ObjectIdentifier(self)
-            KeyButton.onAnyKeyPress = { [weak self] key in
-                guard let self, self.isOnScreen,
-                      self.panel == .letters
-                        || self.panel == .numbers,
-                      self.expandOverlay.isHidden
-                else { return }
-                let frame = key.convert(key.bounds, to: self.view)
-                self.catView.pat(keyFrame: frame)
-            }
+            registerCatPatHook()
         } else {
             catView.stop()
             if KeyButton.onAnyKeyPressOwner

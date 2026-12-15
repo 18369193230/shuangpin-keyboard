@@ -85,10 +85,12 @@ final class CatPawView: UIView {
     /// together, so the layers never separate.
     private let highlightLayer = CAShapeLayer()
     private let bodyClipView = UIView()
+    private let bodySinkLayer = CALayer()
     private let bodyLayer = CALayer()
     private let armContainer = CALayer()
     private let armLayers = [CALayer(), CALayer()]
     private let headClipView = UIView()
+    private let headSinkLayer = CALayer()
     private let headLayer = CALayer()
     /// Pupils + highlights on tiny layers inside the
     /// head layer, so the head tilt carries them; a
@@ -115,6 +117,13 @@ final class CatPawView: UIView {
     private var restoreWork: DispatchWorkItem?
     private var idleWork: DispatchWorkItem?
     private var isDucked = false
+    /// Current duck sink offset (0 = up, duckSink =
+    /// ducked). Tracked separately from isDucked so a
+    /// desynced state (layout/stop/start interleavings)
+    /// still heals on the next pat instead of leaving
+    /// the cat sunk with faded arms (user 2026-12-15:
+    /// cat would not retract, hands would not reach).
+    private var sinkOffset: CGFloat = 0
     private var patGeneration = 0
 
     // Geometry, fractions of the supplied artwork:
@@ -231,7 +240,8 @@ final class CatPawView: UIView {
             // head. Sublayer/subview adds interleave in
             // call order on the same parent layer.
             layer.addSublayer(highlightLayer)
-            bodyClipView.layer.addSublayer(bodyLayer)
+            bodySinkLayer.addSublayer(bodyLayer)
+            bodyClipView.layer.addSublayer(bodySinkLayer)
             addSubview(bodyClipView)
             for arm in armLayers {
                 armContainer.addSublayer(arm)
@@ -240,7 +250,8 @@ final class CatPawView: UIView {
             pupilGroup.addSublayer(pupilLayer)
             pupilGroup.addSublayer(highlightDotLayer)
             headLayer.addSublayer(pupilGroup)
-            headClipView.layer.addSublayer(headLayer)
+            headSinkLayer.addSublayer(headLayer)
+            headClipView.layer.addSublayer(headSinkLayer)
             addSubview(headClipView)
         }
         if bounds.width > 0 { layoutCat() }
@@ -275,10 +286,16 @@ final class CatPawView: UIView {
         bodyLayer.removeAllAnimations()
         bodyLayer.contents = nil
         bodyLayer.removeFromSuperlayer()
+        bodySinkLayer.removeAllAnimations()
+        bodySinkLayer.transform = CATransform3DIdentity
+        bodySinkLayer.removeFromSuperlayer()
         headLayer.removeAllAnimations()
         headLayer.transform = CATransform3DIdentity
         headLayer.contents = nil
         headLayer.removeFromSuperlayer()
+        headSinkLayer.removeAllAnimations()
+        headSinkLayer.transform = CATransform3DIdentity
+        headSinkLayer.removeFromSuperlayer()
         pupilGroup.removeAllAnimations()
         pupilGroup.transform = CATransform3DIdentity
         pupilGroup.removeFromSuperlayer()
@@ -286,6 +303,7 @@ final class CatPawView: UIView {
         highlightDotLayer.removeFromSuperlayer()
         gazeOffset = .zero
         isDucked = false
+        sinkOffset = 0
         builtWidth = 0
         isHidden = true
     }
@@ -296,12 +314,30 @@ final class CatPawView: UIView {
             clip.frame = CGRect(
                 x: 0, y: 0, width: bounds.width,
                 height: duckMaskHeight)
-            // Frame writes under a transform are
-            // undefined; re-apply the duck sink.
-            clip.transform = isDucked
-                ? CGAffineTransform(
-                    translationX: 0, y: duckSink)
-                : .identity
+            // The clip views NEVER move: transforming a
+            // clip view moves its clipping window with
+            // the cat, so the sunk cat stayed fully
+            // visible sitting on the T/Y keys instead
+            // of submerging behind them (user screenshot
+            // 2026-12-15). The sink lives on the inner
+            // sink layers; the clip line stays at y=57.
+            clip.transform = .identity
+        }
+        for sinkLayer in [bodySinkLayer, headSinkLayer,
+                          armContainer] {
+            sinkLayer.anchorPoint = .zero
+            sinkLayer.position = .zero
+            sinkLayer.bounds = .zero
+            sinkLayer.transform = CATransform3DMakeTranslation(
+                0, sinkOffset, 0)
+        }
+        // Heal arm opacity desync on relayout (a duck
+        // fade interrupted by stop/start/layout must
+        // not leave the hands invisible while up).
+        if armLayers[0].animation(forKey: "duckFade") == nil {
+            for arm in armLayers {
+                arm.opacity = isDucked ? 0 : 1
+            }
         }
         bodyLayer.bounds = CGRect(
             x: 0, y: 0, width: catWidth, height: catHeight)
@@ -536,42 +572,48 @@ final class CatPawView: UIView {
     private func wake() {
         idleWork?.cancel()
         idleWork = nil
-        guard isDucked else { return }
-        isDucked = false
+        // Always reset the arms, even when not ducked:
+        // if state desynced (duck fade applied but
+        // isDucked cleared by stop/start), an early
+        // return here left the hands faded out for
+        // good -- cat sunk on T/Y, hands never reach.
         for arm in armLayers {
             arm.removeAnimation(forKey: "duckFade")
             arm.opacity = 1
         }
+        guard isDucked || sinkOffset != 0 else { return }
+        isDucked = false
         sink(to: 0, duration: 0.25, linear: false)
     }
 
-    /// Move body clip, arm container and head clip by
-    /// the same amount so the stack never separates.
-    /// The head tilt lives on headLayer inside its
-    /// clip, so sink and tilt cannot fight.
+    /// Move the inner sink layers and the arm
+    /// container by the same amount so the stack never
+    /// separates, while the clip views stay fixed at
+    /// y=57 -- that fixed clip line is what makes the
+    /// parts submerge behind the T/Y keys one after
+    /// another. (Transforming the clip views instead
+    /// moved the window with the cat and nothing ever
+    /// hid.) The head tilt lives on headLayer inside
+    /// its sink layer, so sink and tilt cannot fight.
     private func sink(to offset: CGFloat,
                       duration: TimeInterval,
                       linear: Bool) {
-        let move = CABasicAnimation(
-            keyPath: "transform.translation.y")
-        move.fromValue = armContainer.presentation()?
-            .transform.m42 ?? (isDucked ? 0 : duckSink)
-        move.toValue = offset
-        move.duration = duration
-        move.timingFunction = CAMediaTimingFunction(
-            name: linear ? .linear : .easeOut)
-        armContainer.transform = CATransform3DMakeTranslation(
-            0, offset, 0)
-        armContainer.removeAnimation(forKey: "duckSink")
-        armContainer.add(move, forKey: "duckSink")
-        UIView.animate(
-            withDuration: duration, delay: 0,
-            options: [linear ? .curveLinear : .curveEaseOut,
-                      .beginFromCurrentState]) {
-            let transform = CGAffineTransform(
-                translationX: 0, y: offset)
-            self.bodyClipView.transform = transform
-            self.headClipView.transform = transform
+        let from = armContainer.presentation()?
+            .transform.m42 ?? sinkOffset
+        sinkOffset = offset
+        for sinkLayer in [bodySinkLayer, headSinkLayer,
+                          armContainer] {
+            let move = CABasicAnimation(
+                keyPath: "transform.translation.y")
+            move.fromValue = from
+            move.toValue = offset
+            move.duration = duration
+            move.timingFunction = CAMediaTimingFunction(
+                name: linear ? .linear : .easeOut)
+            sinkLayer.transform = CATransform3DMakeTranslation(
+                0, offset, 0)
+            sinkLayer.removeAnimation(forKey: "duckSink")
+            sinkLayer.add(move, forKey: "duckSink")
         }
     }
 
