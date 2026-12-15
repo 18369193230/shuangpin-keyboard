@@ -50,7 +50,7 @@ enum CatPawStyle: String, CaseIterable {
         case .black:
             return Palette(
                 body: UIColor(red: 0.13, green: 0.13, blue: 0.16, alpha: 1),
-                muzzle: UIColor(red: 0.24, green: 0.24, blue: 0.28, alpha: 1),
+                muzzle: UIColor(red: 0.98, green: 0.97, blue: 0.96, alpha: 1),
                 earInner: UIColor(red: 0.95, green: 0.55, blue: 0.62, alpha: 1),
                 eye: UIColor(red: 0.98, green: 0.85, blue: 0.20, alpha: 1),
                 stripe: nil,
@@ -105,12 +105,16 @@ enum CatPawStyle: String, CaseIterable {
 /// every layer and the mask.
 ///
 /// Idle: 1.2s after the last press (or after appearing)
-/// the cat ducks down behind the top edge -- a mask
-/// shrinks to the top 13pt so only the ear tips and a
-/// sliver of forehead peek out, arms fade with it. The
-/// next press wakes it instantly (mask off, small pop)
-/// and the pat proceeds in the same beat, so typing
-/// never waits on the cat.
+/// the cat sinks down behind the top key row (user:
+/// hide behind the T/Y keys, not at the very top edge)
+/// -- the head translates down 40pt while a mask clips
+/// everything below y=57 (just above the top-row key
+/// faces, under the 54pt top bar), so only the ear
+/// tips and forehead peek out above T/Y and the rest
+/// reads as hidden behind the keys. Arms fade with it.
+/// The next press wakes it instantly (mask off, head
+/// pops back up) and the pat proceeds in the same
+/// beat, so typing never waits on the cat.
 final class CatPawView: UIView {
     private(set) var style: CatPawStyle = .orange
     private var isRunning = false
@@ -167,9 +171,14 @@ final class CatPawView: UIView {
     private var centerX: CGFloat { bounds.width / 2 }
     private let headCenterY: CGFloat = 19
     private let headImageSize = CGSize(width: 50, height: 38)
-    /// Ducked: mask keeps only this top strip visible --
-    /// ear tips plus a sliver of forehead.
-    private let earStripHeight: CGFloat = 13
+    /// Ducked: mask keeps only above this y visible --
+    /// just above the top-row key faces (54pt top bar
+    /// plus a hair), so the sunk head hides behind the
+    /// T/Y keys with ears peeking over them.
+    private let duckMaskHeight: CGFloat = 57
+    /// How far the head sinks when ducked: ear tips land
+    /// ~45pt, eyes below the mask line.
+    private let duckSink: CGFloat = 40
     private let idleDelay: TimeInterval = 1.2
 
     private func shoulder(side: CGFloat) -> CGPoint {
@@ -228,7 +237,7 @@ final class CatPawView: UIView {
                 idleMask.removeAllAnimations()
                 idleMask.frame = CGRect(
                     x: 0, y: 0, width: bounds.width,
-                    height: earStripHeight)
+                    height: duckMaskHeight)
             }
         }
     }
@@ -328,16 +337,16 @@ final class CatPawView: UIView {
         let pupils = UIBezierPath()
         let dots = UIBezierPath()
         for side in [CGFloat(-1), CGFloat(1)] {
-            let ex = 42 + side * 14
+            let ex = 42 + side * 15
             pupils.append(UIBezierPath(ovalIn: CGRect(
-                x: (ex - 4.6) * sx, y: (31 - 8) * sy,
-                width: 9.2 * sx, height: 13 * sy)))
+                x: (ex - 4.6) * sx, y: (35 - 6) * sy,
+                width: 9.2 * sx, height: 12 * sy)))
             dots.append(UIBezierPath(ovalIn: CGRect(
-                x: (ex - 5.5) * sx, y: (31 - 8.5) * sy,
+                x: (ex - 4.8) * sx, y: (35 - 6.2) * sy,
                 width: 5 * sx, height: 5 * sy)))
             dots.append(UIBezierPath(ovalIn: CGRect(
-                x: (ex + 1.5) * sx, y: (31 - 1) * sy,
-                width: 2.6 * sx, height: 2.6 * sy)))
+                x: (ex + 1.8) * sx, y: (35 + 2.2) * sy,
+                width: 2.8 * sx, height: 2.8 * sy)))
         }
         pupilLayer.path = pupils.cgPath
         pupilLayer.fillColor = UIColor(
@@ -463,13 +472,14 @@ final class CatPawView: UIView {
         guard isRunning, !isDucked, bounds.width > 0
         else { return }
         isDucked = true
-        // Mask shrinks full-bounds -> ear strip; model
-        // values land on the strip, animations run from
-        // the full frame. Head sinks 3pt for the duck
-        // feel, dangling arms fade out under the mask.
+        // Mask shrinks full-bounds -> above-the-keys
+        // strip while the head sinks behind the top
+        // row; model values land on the strip, animations
+        // run from the full frame. Dangling arms fade
+        // out (they would otherwise float over the bar).
         let full = bounds
         let strip = CGRect(x: 0, y: 0, width: bounds.width,
-                           height: earStripHeight)
+                           height: duckMaskHeight)
         idleMask.frame = strip
         layer.mask = idleMask
         maskBoundsAnimation.fromValue = NSValue(
@@ -486,9 +496,9 @@ final class CatPawView: UIView {
         idleMask.add(maskPositionAnimation,
                      forKey: "duckPosition")
         headView.transform = CGAffineTransform(
-            translationX: 0, y: 3)
+            translationX: 0, y: duckSink)
         duckAnimation.fromValue = 0
-        duckAnimation.toValue = 3
+        duckAnimation.toValue = duckSink
         headView.layer.removeAnimation(forKey: "duck")
         headView.layer.add(duckAnimation, forKey: "duck")
         fadeAnimation.fromValue = 1
@@ -501,7 +511,7 @@ final class CatPawView: UIView {
     }
 
     /// Instant wake: mask off, transforms/opacity reset,
-    /// then a small pop (head rises 3pt) so it reads as
+    /// then the head pops back up from behind the keys
     /// the cat springing back up. Safe to call when not
     /// ducked -- it just cancels any pending duck.
     private func wake() {
@@ -516,7 +526,7 @@ final class CatPawView: UIView {
         leftArmLayer.opacity = 1
         rightArmLayer.opacity = 1
         headView.transform = .identity
-        duckAnimation.fromValue = 3
+        duckAnimation.fromValue = duckSink
         duckAnimation.toValue = 0
         duckAnimation.duration = 0.16
         headView.layer.removeAnimation(forKey: "duck")
@@ -537,17 +547,25 @@ final class CatPawView: UIView {
     // MARK: - Static head (rendered once per style)
 
     private static func renderHead(style: CatPawStyle) -> UIImage {
-        // Drawn in the original 84x64 coordinate space,
-        // scaled down to 50x38 (~40% smaller, and a
-        // smaller bitmap: memory goes down, not up).
+        // Drawn in an 84x64 coordinate space, scaled to
+        // the 50x38 bitmap. Round soft style after the
+        // reference video (user: previous Q redraw was
+        // uglier): wide round face, small triangular
+        // ears with pink inners, big round glossy eyes,
+        // pale muzzle patch, blush, omega mouth, bowtie,
+        // soft top highlight for a plush 3D feel.
+        // Proportions verified on a local render of all
+        // five styles before committing. Same bitmap
+        // size, so memory is unchanged.
         let size = CGSize(width: 50, height: 38)
         let palette = style.palette
         let renderer = UIGraphicsImageRenderer(size: size)
         return renderer.image { rendererContext in
-            rendererContext.cgContext.scaleBy(
-                x: size.width / 84, y: size.height / 64)
+            let ctx = rendererContext.cgContext
+            ctx.scaleBy(x: size.width / 84,
+                        y: size.height / 64)
             let cx: CGFloat = 42
-            let cy: CGFloat = 31
+            let cy: CGFloat = 36
             func fill(_ path: UIBezierPath, _ color: UIColor) {
                 color.setFill()
                 path.fill()
@@ -555,164 +573,136 @@ final class CatPawView: UIView {
             func ellipse(_ rect: CGRect) -> UIBezierPath {
                 UIBezierPath(ovalIn: rect)
             }
-            // Q-style redraw (user: previous cat was
-            // ugly): big round face filling the frame,
-            // short stubby ears, huge glossy eyes,
-            // blush, tiny omega mouth. Same 50x38
-            // bitmap, so memory is unchanged.
-            //
-            // Short round ears, mostly tucked behind
-            // the big head -- tips only just clear it,
-            // which is also what peeks out when ducked.
+            // Small triangular ears, pink inners.
             for side in [CGFloat(-1), CGFloat(1)] {
-                let baseX = cx + side * 20
+                let bx = cx + side * 23
                 let ear = UIBezierPath()
-                ear.move(to: CGPoint(x: baseX - 11, y: cy - 12))
+                ear.move(to: CGPoint(x: bx - 13, y: cy - 11))
                 ear.addQuadCurve(
-                    to: CGPoint(x: baseX + side * 2, y: cy - 27),
-                    controlPoint: CGPoint(x: baseX - 9,
-                                          y: cy - 24))
+                    to: CGPoint(x: bx + side, y: cy - 27),
+                    controlPoint: CGPoint(x: bx - 7,
+                                          y: cy - 21))
                 ear.addQuadCurve(
-                    to: CGPoint(x: baseX + 12, y: cy - 10),
-                    controlPoint: CGPoint(x: baseX + 9,
-                                          y: cy - 22))
+                    to: CGPoint(x: bx + 13, y: cy - 8),
+                    controlPoint: CGPoint(x: bx + 8,
+                                          y: cy - 19))
                 ear.close()
                 fill(ear, palette.body)
                 let inner = UIBezierPath()
-                inner.move(to: CGPoint(x: baseX - 5, y: cy - 13))
-                inner.addQuadCurve(
-                    to: CGPoint(x: baseX + side * 1, y: cy - 22),
-                    controlPoint: CGPoint(x: baseX - 4,
-                                          y: cy - 20))
-                inner.addQuadCurve(
-                    to: CGPoint(x: baseX + 6, y: cy - 12),
-                    controlPoint: CGPoint(x: baseX + 5,
-                                          y: cy - 18))
+                inner.move(to: CGPoint(x: bx - 6, y: cy - 12))
+                inner.addLine(to: CGPoint(x: bx + side * 1,
+                                          y: cy - 23))
+                inner.addLine(to: CGPoint(x: bx + 7,
+                                          y: cy - 11))
                 inner.close()
                 fill(inner, palette.earInner)
             }
-            // Big round face with cheek puffs.
-            let headRect = CGRect(x: cx - 32, y: cy - 21,
-                                  width: 64, height: 44)
+            // Wide round face, soft darker outline so
+            // pale styles read on the light keyboard.
+            let headRect = CGRect(x: cx - 32, y: cy - 24,
+                                  width: 64, height: 49)
             fill(ellipse(headRect), palette.body)
-            for side in [CGFloat(-1), CGFloat(1)] {
-                fill(ellipse(CGRect(
-                    x: cx + side * 24 - 11, y: cy + 2,
-                    width: 22, height: 18)), palette.body)
-            }
-            // Calico patches, clipped to the head.
+            palette.body.withAlphaComponent(0.35).setStroke()
+            let outline = ellipse(headRect)
+            outline.lineWidth = 1.4
+            outline.stroke()
+            // Plush top highlight, clipped to the face.
+            ctx.saveGState()
+            ellipse(headRect).addClip()
+            let highlight = ellipse(CGRect(
+                x: cx - 26, y: cy - 23, width: 52,
+                height: 25))
+            UIColor(white: 1, alpha: 0.16).setFill()
+            highlight.fill()
+            // Calico patches.
             if style == .calico {
-                let ctx = UIGraphicsGetCurrentContext()
-                ctx?.saveGState()
-                ellipse(headRect).addClip()
-                fill(ellipse(CGRect(x: cx - 34, y: cy - 25,
-                                    width: 32, height: 26)),
+                fill(ellipse(CGRect(x: cx - 36, y: cy - 27,
+                                    width: 34, height: 25)),
                      UIColor(red: 0.96, green: 0.58,
                              blue: 0.22, alpha: 1))
-                fill(ellipse(CGRect(x: cx + 10, y: cy - 23,
-                                    width: 28, height: 22)),
+                fill(ellipse(CGRect(x: cx + 12, y: cy - 25,
+                                    width: 26, height: 21)),
                      UIColor(red: 0.20, green: 0.18,
                              blue: 0.20, alpha: 1))
-                ctx?.restoreGState()
             }
-            // Stubby forehead stripes.
+            ctx.restoreGState()
+            // Forehead stripes (orange/gray).
             if let stripe = palette.stripe {
-                stripe.setStroke()
-                for dx in [-10, 0, 10] as [CGFloat] {
-                    let line = UIBezierPath()
-                    line.lineWidth = 3.6
-                    line.lineCapStyle = .round
-                    line.move(to: CGPoint(x: cx + dx, y: cy - 19))
-                    line.addLine(to: CGPoint(x: cx + dx,
-                                             y: cy - 14))
-                    line.stroke()
+                for dx in [-11, 0, 11] as [CGFloat] {
+                    fill(ellipse(CGRect(
+                        x: cx + dx - 1.7, y: cy - 23.7,
+                        width: 3.4, height: 9.4)),
+                         stripe.withAlphaComponent(0.8))
                 }
             }
-            // Blush.
+            // Pale muzzle patch + blush.
+            fill(ellipse(CGRect(x: cx - 17, y: cy + 6,
+                                width: 34, height: 18)),
+                 palette.muzzle.withAlphaComponent(0.92))
             for side in [CGFloat(-1), CGFloat(1)] {
                 fill(ellipse(CGRect(
-                    x: cx + side * 21 - 7, y: cy + 5,
-                    width: 14, height: 8)),
+                    x: cx + side * 24 - 7, y: cy + 5,
+                    width: 14, height: 7)),
                      UIColor(red: 1.0, green: 0.55,
-                             blue: 0.62, alpha: 0.55))
+                             blue: 0.62, alpha: 0.45))
             }
-            // Muzzle puffs, tiny nose, omega mouth.
+            // Big round eyes: iris ring baked in,
+            // pupils/highlights are separate layers
+            // (layoutPupils) so gaze follows the key.
             for side in [CGFloat(-1), CGFloat(1)] {
-                fill(ellipse(CGRect(
-                    x: cx + side * 6 - 8, y: cy + 6,
-                    width: 16, height: 12)), palette.muzzle)
+                let ex = cx + side * 15
+                fill(ellipse(CGRect(x: ex - 8, y: cy - 9,
+                                    width: 16, height: 16)),
+                     palette.eye)
             }
-            fill(ellipse(CGRect(x: cx - 3, y: cy + 6.5,
-                                width: 6, height: 4.4)),
+            // Tiny nose + omega mouth.
+            fill(ellipse(CGRect(x: cx - 3, y: cy + 8,
+                                width: 6, height: 4)),
                  UIColor(red: 0.96, green: 0.45,
                          blue: 0.55, alpha: 1))
             let mouth = UIBezierPath()
-            mouth.lineWidth = 1.6
+            mouth.lineWidth = 1.5
             mouth.lineCapStyle = .round
-            mouth.move(to: CGPoint(x: cx - 6, y: cy + 12))
+            mouth.move(to: CGPoint(x: cx - 9.2, y: cy + 12.5))
             mouth.addQuadCurve(
-                to: CGPoint(x: cx, y: cy + 12),
-                controlPoint: CGPoint(x: cx - 3, y: cy + 15.5))
+                to: CGPoint(x: cx, y: cy + 12.5),
+                controlPoint: CGPoint(x: cx - 4.6,
+                                      y: cy + 17))
             mouth.addQuadCurve(
-                to: CGPoint(x: cx + 6, y: cy + 12),
-                controlPoint: CGPoint(x: cx + 3, y: cy + 15.5))
-            UIColor(white: 0.25, alpha: 0.75).setStroke()
+                to: CGPoint(x: cx + 9.2, y: cy + 12.5),
+                controlPoint: CGPoint(x: cx + 4.6,
+                                      y: cy + 17))
+            UIColor(red: 0.35, green: 0.24, blue: 0.24,
+                    alpha: 0.85).setStroke()
             mouth.stroke()
-            // Huge glossy eyes: iris + tiny upper lash
-            // flick baked in; pupils/highlights are
-            // separate layers (layoutPupils) so the gaze
-            // can follow the pressed key.
+            // Thin whiskers.
+            UIColor(white: 0.47, alpha: 0.5).setStroke()
             for side in [CGFloat(-1), CGFloat(1)] {
-                let ex = cx + side * 14
-                fill(ellipse(CGRect(x: ex - 8, y: cy - 11,
-                                    width: 16, height: 18)),
-                     palette.eye)
-                let lash = UIBezierPath()
-                lash.lineWidth = 2
-                lash.lineCapStyle = .round
-                lash.move(to: CGPoint(x: ex + side * 6,
-                                      y: cy - 9))
-                lash.addLine(to: CGPoint(x: ex + side * 9.5,
-                                         y: cy - 12))
-                UIColor(white: 0.15, alpha: 0.8).setStroke()
-                lash.stroke()
-            }
-            // Short whiskers.
-            UIColor(white: 0.45, alpha: 0.5).setStroke()
-            for side in [CGFloat(-1), CGFloat(1)] {
-                for dy in [CGFloat(7), CGFloat(11)] {
+                for (dy, tilt) in [(CGFloat(8), CGFloat(-2)),
+                                   (CGFloat(12), CGFloat(1))] {
                     let line = UIBezierPath()
-                    line.lineWidth = 1.1
+                    line.lineWidth = 1.0
                     line.lineCapStyle = .round
-                    line.move(to: CGPoint(x: cx + side * 24,
+                    line.move(to: CGPoint(x: cx + side * 25,
                                           y: cy + dy))
                     line.addLine(to: CGPoint(
-                        x: cx + side * 36,
-                        y: cy + dy + (dy == 7 ? -1.5 : 1.5)))
+                        x: cx + side * 37, y: cy + dy + tilt))
                     line.stroke()
                 }
             }
-            // Small bowtie under the chin.
+            // Bowtie overlapping the chin.
             for side in [CGFloat(-1), CGFloat(1)] {
                 let wing = UIBezierPath()
-                wing.move(to: CGPoint(x: cx, y: cy + 22))
-                wing.addQuadCurve(
-                    to: CGPoint(x: cx + side * 10, y: cy + 17),
-                    controlPoint: CGPoint(x: cx + side * 6,
-                                          y: cy + 17))
-                wing.addQuadCurve(
-                    to: CGPoint(x: cx + side * 10, y: cy + 27),
-                    controlPoint: CGPoint(x: cx + side * 11,
-                                          y: cy + 22))
-                wing.addQuadCurve(
-                    to: CGPoint(x: cx, y: cy + 22),
-                    controlPoint: CGPoint(x: cx + side * 6,
-                                          y: cy + 27))
+                wing.move(to: CGPoint(x: cx, y: cy + 23))
+                wing.addLine(to: CGPoint(x: cx + side * 11,
+                                         y: cy + 18))
+                wing.addLine(to: CGPoint(x: cx + side * 11,
+                                         y: cy + 28))
                 wing.close()
                 fill(wing, palette.bowtie)
             }
-            fill(ellipse(CGRect(x: cx - 3.2, y: cy + 18.8,
-                                width: 6.4, height: 6.4)),
+            fill(ellipse(CGRect(x: cx - 3.4, y: cy + 19.6,
+                                width: 6.8, height: 6.8)),
                  palette.bowtie)
         }
     }
