@@ -2373,7 +2373,13 @@ final class Engine {
             + " learn \(userCounts.count)+\(codeCounts.count)"
             + "+\(userPhrases.count)"
             + " ctx \(contextCounts.values.reduce(0) { $0 + $1.values.reduce(0) { $0 + $1.count } })"
+            + " fuzzy \(fuzzyCache.count)/\(kb(fuzzyCache.totalCost))KB"
+            + " bestSent \(bestSentenceCache.count)"
+            + " learnLeaf \(codeCounts.values.reduce(0) { $0 + $1.count })"
+            + "+\(userPhrases.values.reduce(0) { $0 + $1.count })"
+            + " lastLearned \(lastLearned.count)"
             + " lastBeam \(lastBeam?.dp.reduce(0) { $0 + $1.count } ?? 0)"
+            + "/arena\(lastBeam?.arena.count ?? 0)"
     }
 
     private var stmtCache: [String: OpaquePointer] = [:]
@@ -3913,7 +3919,15 @@ final class Engine {
         // to 36 states/position but expansions still
         // append ~2500 nodes/sentence. Reserve once so
         // the arena itself does not realloc-copy per key.
-        arena.reserveCapacity(arena.count + 2600)
+        // Amortized reserve: reserveCapacity(count+2600)
+        // ran every key, and with incremental reuse count
+        // keeps growing, so nearly every key realloc-
+        // copied the whole arena (up to ~288KB) and handed
+        // the old buffer to the malloc arena -- a frag
+        // generator. Only grow when headroom runs low.
+        if arena.capacity - arena.count < 2600 {
+            arena.reserveCapacity(arena.count + 5200)
+        }
         let chars = Array(buffer)
         // Pair-bonus memo for this call: dozens of beam paths share
         // the same last word, so the same pair was re-checked (and
