@@ -1,10 +1,11 @@
 import UIKit
 
-/// Cat styles for the paw-pat decoration. Head artwork
-/// is user-supplied (five heads cut from one sheet,
-/// background keyed out, bundled as cat-<style>.png at
-/// 151x150px); pupils are code layers over the painted
-/// irises so the gaze can follow the pressed key.
+/// Cat styles for the paw-pat decoration. Whole-cat
+/// artwork is user-supplied (five cats with body and
+/// front legs cut from one sheet, background keyed
+/// out, bundled as cat-<style>.png at 150x170px);
+/// pupils are code layers over the painted irises so
+/// the gaze can follow the pressed key.
 enum CatPawStyle: String, CaseIterable {
     case orange
     case black
@@ -27,63 +28,35 @@ enum CatPawStyle: String, CaseIterable {
     }
 
     fileprivate struct Palette {
+        /// Front-leg color sampled from the artwork, so
+        /// the code pat arm matches the painted legs.
         let body: UIColor
-        let muzzle: UIColor
-        let earInner: UIColor
-        let eye: UIColor
-        let stripe: UIColor?
-        let bowtie: UIColor
-        // No separate arm color: arm, ball hand and tail
-        // all fill with `body` and share the body's dark
-        // outline. A darker arm + cream ball read as
-        // separate parts stuck on (user: hand and body
-        // each living their own life); the dark outline
-        // is what keeps a white arm readable on white
-        // keys, same as the head artwork.
+        /// Painted paw tips are cream/white on all five.
+        let paw: UIColor
     }
 
     fileprivate var palette: Palette {
         switch self {
         case .orange:
             return Palette(
-                body: UIColor(red: 0.98, green: 0.67, blue: 0.35, alpha: 1),
-                muzzle: UIColor(red: 1.00, green: 0.90, blue: 0.78, alpha: 1),
-                earInner: UIColor(red: 1.00, green: 0.72, blue: 0.72, alpha: 1),
-                eye: UIColor(red: 0.25, green: 0.62, blue: 0.32, alpha: 1),
-                stripe: UIColor(red: 0.82, green: 0.42, blue: 0.12, alpha: 1),
-                bowtie: UIColor(red: 0.20, green: 0.55, blue: 0.85, alpha: 1))
+                body: UIColor(red: 0.98, green: 0.67, blue: 0.31, alpha: 1),
+                paw: UIColor(red: 1.00, green: 0.92, blue: 0.80, alpha: 1))
         case .black:
             return Palette(
-                body: UIColor(red: 0.24, green: 0.24, blue: 0.28, alpha: 1),
-                muzzle: UIColor(red: 0.98, green: 0.97, blue: 0.96, alpha: 1),
-                earInner: UIColor(red: 0.95, green: 0.55, blue: 0.62, alpha: 1),
-                eye: UIColor(red: 0.98, green: 0.85, blue: 0.20, alpha: 1),
-                stripe: nil,
-                bowtie: UIColor(red: 0.88, green: 0.22, blue: 0.28, alpha: 1))
+                body: UIColor(red: 0.20, green: 0.20, blue: 0.24, alpha: 1),
+                paw: UIColor(red: 0.99, green: 0.99, blue: 1.00, alpha: 1))
         case .white:
             return Palette(
-                body: UIColor(red: 0.99, green: 0.98, blue: 0.97, alpha: 1),
-                muzzle: UIColor(red: 1.00, green: 0.92, blue: 0.92, alpha: 1),
-                earInner: UIColor(red: 1.00, green: 0.68, blue: 0.76, alpha: 1),
-                eye: UIColor(red: 0.30, green: 0.58, blue: 0.92, alpha: 1),
-                stripe: nil,
-                bowtie: UIColor(red: 0.98, green: 0.55, blue: 0.72, alpha: 1))
+                body: UIColor(red: 0.99, green: 0.99, blue: 0.98, alpha: 1),
+                paw: UIColor(red: 1.00, green: 1.00, blue: 1.00, alpha: 1))
         case .calico:
             return Palette(
-                body: UIColor(red: 0.99, green: 0.97, blue: 0.93, alpha: 1),
-                muzzle: UIColor(red: 1.00, green: 0.94, blue: 0.88, alpha: 1),
-                earInner: UIColor(red: 1.00, green: 0.70, blue: 0.74, alpha: 1),
-                eye: UIColor(red: 0.35, green: 0.28, blue: 0.20, alpha: 1),
-                stripe: nil,
-                bowtie: UIColor(red: 0.95, green: 0.62, blue: 0.18, alpha: 1))
+                body: UIColor(red: 1.00, green: 0.97, blue: 0.90, alpha: 1),
+                paw: UIColor(red: 1.00, green: 1.00, blue: 0.99, alpha: 1))
         case .gray:
             return Palette(
-                body: UIColor(red: 0.69, green: 0.72, blue: 0.78, alpha: 1),
-                muzzle: UIColor(red: 0.86, green: 0.88, blue: 0.91, alpha: 1),
-                earInner: UIColor(red: 0.96, green: 0.68, blue: 0.72, alpha: 1),
-                eye: UIColor(red: 0.95, green: 0.68, blue: 0.18, alpha: 1),
-                stripe: UIColor(red: 0.40, green: 0.43, blue: 0.49, alpha: 1),
-                bowtie: UIColor(red: 0.55, green: 0.35, blue: 0.85, alpha: 1))
+                body: UIColor(red: 0.69, green: 0.71, blue: 0.77, alpha: 1),
+                paw: UIColor(red: 0.95, green: 0.96, blue: 0.98, alpha: 1))
         }
     }
 }
@@ -95,10 +68,9 @@ enum CatPawStyle: String, CaseIterable {
 /// never blocks typing.
 ///
 /// Memory-first (user rule: fun feature, must not bloat
-/// memory): the whole static cat head is ONE small bundled
-/// image (48x48pt display, reused, released on stop); the moving
-/// parts are four CAShapeLayers total (two dangling arms,
-/// one pat arm, one key flash) and reused animation
+/// memory): the whole static cat is ONE small bundled
+/// image (48x54pt display, reused, released on stop); the moving
+/// parts are the pat arm trio, one key flash and reused animation
 /// objects. No display link, no per-press view/layer
 /// allocation -- a pat only swaps paths/values on the
 /// existing layers. Idle ducking (below) reuses one mask
@@ -122,26 +94,15 @@ final class CatPawView: UIView {
     private var builtWidth: CGFloat = 0
 
     private let headView = UIImageView()
-    /// Round loaf body under the head (user: head with
-    /// only legs under it looked creepy). Three static
-    /// shape layers -- tail curl, body, chest patch --
-    /// paths set in layoutCat, sunk with the head when
-    /// ducking, released on stop. Arms grow out of the
-    /// body's sides, not out of the chin.
-    private let tailOutlineLayer = CAShapeLayer()
-    private let tailLayer = CAShapeLayer()
-    private let bodyLayer = CAShapeLayer()
-    private let chestLayer = CAShapeLayer()
     private let highlightLayer = CAShapeLayer()
-    private let leftArmLayer = CAShapeLayer()
-    private let rightArmLayer = CAShapeLayer()
+    /// No resting arms: the artwork already has front
+    /// legs. Only the pat arm is code-drawn, growing
+    /// out of the painted leg on that side.
     private let patArmLayer = CAShapeLayer()
     /// Pink paw pads (main pad + toe beans), one layer
     /// per arm; the arm shape itself is a filled tapered
     /// path ending in a round paw ball. Opaque (user:
     /// stick-like translucent arms looked bad).
-    private let leftPadLayer = CAShapeLayer()
-    private let rightPadLayer = CAShapeLayer()
     private let patPadLayer = CAShapeLayer()
     /// Fluffy texture: a lighter sheen band along the
     /// arm plus short fur strokes angled back toward
@@ -151,11 +112,7 @@ final class CatPawView: UIView {
     /// (user feedback). Two extra tiny shape layers per
     /// arm, paths swapped like the arm's, no allocation
     /// per press beyond the path objects already made.
-    private let leftSheenLayer = CAShapeLayer()
-    private let rightSheenLayer = CAShapeLayer()
     private let patSheenLayer = CAShapeLayer()
-    private let leftFurLayer = CAShapeLayer()
-    private let rightFurLayer = CAShapeLayer()
     private let patFurLayer = CAShapeLayer()
     private let patAnimation = CAKeyframeAnimation(keyPath: "path")
     private let padAnimation = CAKeyframeAnimation(keyPath: "path")
@@ -196,16 +153,13 @@ final class CatPawView: UIView {
     /// mid-flight from the presentation position.
     private var patTarget: CGPoint = .zero
 
-    // Geometry (shrunk ~40% on device feedback: the head
-    // blocked the middle of the candidate strip and the
-    // long pale dangling arms covered key faces): head
-    // image 50x38 centered at the top, head center y=19
-    // inside the 54pt top bar; dangling paw tips end at
-    // y=43, still inside the top bar, clear of the keys.
-    // Only the pat arm reaches down to the pressed key.
+    // Geometry: whole-cat image 48x54 centered at the
+    // top, inside the 54pt top bar, painted paw tips
+    // at y~51 clear of the keys. Only the pat arm
+    // reaches down to the pressed key.
     private var centerX: CGFloat { bounds.width / 2 }
-    private let headCenterY: CGFloat = 24
-    private let headImageSize = CGSize(width: 48, height: 48)
+    private let headCenterY: CGFloat = 27
+    private let headImageSize = CGSize(width: 48, height: 54)
     /// Ducked: mask keeps only above this y visible --
     /// just above the top-row key faces (54pt top bar
     /// plus a hair), so the sunk head hides behind the
@@ -216,17 +170,16 @@ final class CatPawView: UIView {
     private let duckSink: CGFloat = 40
     private let idleDelay: TimeInterval = 1.2
 
-    /// Shoulder origin sits INSIDE the body ellipse and
-    /// the arm layers draw under body+chest, so the arm
-    /// emerges from behind the body silhouette instead
-    /// of starting as a flat-capped stub on top of it.
-    /// Resting ball lands on the belly front (pad layers
-    /// draw over the chest), like paws held in front.
+    /// Shoulder sits at the painted front leg's root
+    /// (legs at x fractions ~55/188 and ~133/188 of the
+    /// artwork, visible leg y ~182/213), so the pat arm grows
+    /// out of that leg; resting paw is the painted paw
+    /// tip (y ~200/213).
     private func shoulder(side: CGFloat) -> CGPoint {
-        CGPoint(x: centerX + side * 14, y: headCenterY + 22)
+        CGPoint(x: centerX + side * 10, y: 46)
     }
     private func restingPaw(side: CGFloat) -> CGPoint {
-        CGPoint(x: centerX + side * 15, y: headCenterY + 32)
+        CGPoint(x: centerX + side * 10, y: 51)
     }
 
     override init(frame: CGRect) {
@@ -310,29 +263,15 @@ final class CatPawView: UIView {
             headView.image = Self.loadHead(style: style)
         }
         if headView.superview == nil {
-            // Order is the cohesion trick: halo/arm/sheen
-            // UNDER tail+body+chest (shoulder tucked
-            // behind the body outline), ball hands OVER
-            // the chest (resting paws on the belly, pat
-            // ball on the key).
+            // Flash under everything; cat image next;
+            // pat arm trio OVER the image so the arm
+            // visibly grows out of the painted leg.
             layer.addSublayer(highlightLayer)
-            layer.addSublayer(leftFurLayer)
-            layer.addSublayer(rightFurLayer)
-            layer.addSublayer(patFurLayer)
-            layer.addSublayer(leftArmLayer)
-            layer.addSublayer(rightArmLayer)
-            layer.addSublayer(patArmLayer)
-            layer.addSublayer(leftSheenLayer)
-            layer.addSublayer(rightSheenLayer)
-            layer.addSublayer(patSheenLayer)
-            layer.addSublayer(tailOutlineLayer)
-            layer.addSublayer(tailLayer)
-            layer.addSublayer(bodyLayer)
-            layer.addSublayer(chestLayer)
-            layer.addSublayer(leftPadLayer)
-            layer.addSublayer(rightPadLayer)
-            layer.addSublayer(patPadLayer)
             addSubview(headView)
+            layer.addSublayer(patFurLayer)
+            layer.addSublayer(patArmLayer)
+            layer.addSublayer(patSheenLayer)
+            layer.addSublayer(patPadLayer)
             pupilGroup.addSublayer(pupilLayer)
             pupilGroup.addSublayer(highlightDotLayer)
             headView.layer.addSublayer(pupilGroup)
@@ -359,10 +298,8 @@ final class CatPawView: UIView {
         layer.mask = nil
         isDucked = false
         headView.transform = .identity
-        for armLayer in [leftArmLayer, rightArmLayer,
-                         leftPadLayer, rightPadLayer,
-                         leftSheenLayer, rightSheenLayer,
-                         leftFurLayer, rightFurLayer] {
+        for armLayer in [patArmLayer, patPadLayer,
+                         patSheenLayer, patFurLayer] {
             armLayer.opacity = 1
         }
         pupilGroup.removeAllAnimations()
@@ -371,26 +308,12 @@ final class CatPawView: UIView {
         highlightDotLayer.removeFromSuperlayer()
         pupilGroup.transform = CATransform3DIdentity
         gazeOffset = .zero
-        for bodyPart in [tailOutlineLayer, tailLayer,
-                         bodyLayer, chestLayer] {
-            bodyPart.removeAllAnimations()
-            bodyPart.transform = CATransform3DIdentity
-            bodyPart.removeFromSuperlayer()
-        }
         headView.image = nil
         headView.removeFromSuperview()
         highlightLayer.removeFromSuperlayer()
-        leftArmLayer.removeFromSuperlayer()
-        rightArmLayer.removeFromSuperlayer()
         patArmLayer.removeFromSuperlayer()
-        leftPadLayer.removeFromSuperlayer()
-        rightPadLayer.removeFromSuperlayer()
         patPadLayer.removeFromSuperlayer()
-        leftSheenLayer.removeFromSuperlayer()
-        rightSheenLayer.removeFromSuperlayer()
         patSheenLayer.removeFromSuperlayer()
-        leftFurLayer.removeFromSuperlayer()
-        rightFurLayer.removeFromSuperlayer()
         patFurLayer.removeFromSuperlayer()
         builtWidth = 0
         isHidden = true
@@ -403,42 +326,12 @@ final class CatPawView: UIView {
             x: centerX - headImageSize.width / 2, y: 0,
             width: headImageSize.width,
             height: headImageSize.height)
-        layoutBody(palette: palette)
-        for (arm, pad, sheen, fur, side) in [
-            (leftArmLayer, leftPadLayer, leftSheenLayer,
-             leftFurLayer, CGFloat(-1)),
-            (rightArmLayer, rightPadLayer, rightSheenLayer,
-             rightFurLayer, CGFloat(1))] {
-            styleArm(arm, sheen: sheen, fur: fur,
-                     palette: palette)
-            arm.path = armPath(from: shoulder(side: side),
-                               to: restingPaw(side: side)).cgPath
-            sheen.path = sheenPath(
-                from: shoulder(side: side),
-                to: restingPaw(side: side)).cgPath
-            fur.path = furPath(from: shoulder(side: side),
-                               to: restingPaw(side: side)).cgPath
-            arm.isHidden = false
-            sheen.isHidden = false
-            fur.isHidden = false
-            // Resting ball bigger than the short arm's
-            // width scale: paws on the belly should read
-            // at the same size as the pat ball.
-            pad.path = padPath(at: restingPaw(side: side),
-                               scale: 0.85).cgPath
-            pad.fillColor = palette.body.cgColor
-            pad.strokeColor = UIColor(red: 0.23, green: 0.16,
-                                      blue: 0.13,
-                                      alpha: 1).cgColor
-            pad.lineWidth = 1.6
-            pad.isHidden = false
-        }
         styleArm(patArmLayer, sheen: patSheenLayer,
                  fur: patFurLayer, palette: palette)
         patArmLayer.isHidden = true
         patSheenLayer.isHidden = true
         patFurLayer.isHidden = true
-        patPadLayer.fillColor = palette.body.cgColor
+        patPadLayer.fillColor = palette.paw.cgColor
         patPadLayer.strokeColor = UIColor(
             red: 0.23, green: 0.16, blue: 0.13,
             alpha: 1).cgColor
@@ -450,58 +343,21 @@ final class CatPawView: UIView {
         layoutPupils()
     }
 
-    /// Loaf body tucked under the chin: a wide round
-    /// ellipse (56x28, y 32...60) in the style's body
-    /// color with the artwork's dark outline, a pale
-    /// chest patch, and a tail curling up the right
-    /// side (dark under-stroke + body-color stroke).
-    /// Static paths; ducking sinks them with the head.
-    private func layoutBody(palette: CatPawStyle.Palette) {
-        let outline = UIColor(red: 0.23, green: 0.16,
-                              blue: 0.13, alpha: 1)
-        bodyLayer.path = UIBezierPath(ovalIn: CGRect(
-            x: centerX - 28, y: 32, width: 56,
-            height: 28)).cgPath
-        bodyLayer.fillColor = palette.body.cgColor
-        bodyLayer.strokeColor = outline.cgColor
-        bodyLayer.lineWidth = 1.8
-        chestLayer.path = UIBezierPath(ovalIn: CGRect(
-            x: centerX - 13, y: 40, width: 26,
-            height: 20)).cgPath
-        chestLayer.fillColor = palette.muzzle.cgColor
-        chestLayer.strokeColor = nil
-        let tail = UIBezierPath()
-        tail.addArc(withCenter: CGPoint(x: centerX + 24,
-                                        y: 50),
-                    radius: 8, startAngle: -1.35,
-                    endAngle: 2.6, clockwise: true)
-        tailOutlineLayer.path = tail.cgPath
-        tailOutlineLayer.fillColor = nil
-        tailOutlineLayer.strokeColor = outline.cgColor
-        tailOutlineLayer.lineWidth = 7.5
-        tailOutlineLayer.lineCap = .round
-        tailLayer.path = tail.cgPath
-        tailLayer.fillColor = nil
-        tailLayer.strokeColor = palette.body.cgColor
-        tailLayer.lineWidth = 5
-        tailLayer.lineCap = .round
-    }
-
-    /// Pupil/highlight paths in head-image coordinates
-    /// (48x48). Iris centers/radius measured on the
-    /// supplied sheet (all five heads share geometry):
-    /// centers at x fractions 61/218 and 156/218, y
-    /// 120/217, iris radius 15.5/218 of the width.
+    /// Pupil/highlight paths in cat-image coordinates
+    /// (48x54). Iris centers/radius measured on the
+    /// supplied sheet (all five cats share geometry):
+    /// centers at x fractions 51.5/188 and 135.5/188,
+    /// y 103.5/213, iris radius 14/188 of the width.
     /// Static paths; only the group transform moves.
     private func layoutPupils() {
         let w = headImageSize.width
         let h = headImageSize.height
-        let irisR = 15.5 / 218 * w
+        let irisR = 14.0 / 188 * w
         let pupils = UIBezierPath()
         let dots = UIBezierPath()
-        for fx in [CGFloat(61) / 218, CGFloat(156) / 218] {
+        for fx in [CGFloat(51.5) / 188, CGFloat(135.5) / 188] {
             let ex = fx * w
-            let ey = 120.0 / 217 * h
+            let ey = 103.5 / 213 * h
             let pr = irisR * 0.48
             pupils.append(UIBezierPath(ovalIn: CGRect(
                 x: ex - pr, y: ey - pr * 1.15,
@@ -575,14 +431,6 @@ final class CatPawView: UIView {
         let start = inFlight ? patTarget : rest
         patTarget = target
 
-        leftArmLayer.isHidden = side < 0
-        rightArmLayer.isHidden = side > 0
-        leftPadLayer.isHidden = side < 0
-        rightPadLayer.isHidden = side > 0
-        leftSheenLayer.isHidden = side < 0
-        rightSheenLayer.isHidden = side > 0
-        leftFurLayer.isHidden = side < 0
-        rightFurLayer.isHidden = side > 0
         patArmLayer.isHidden = false
         patPadLayer.isHidden = false
         patSheenLayer.isHidden = false
@@ -601,7 +449,7 @@ final class CatPawView: UIView {
             padPath(at: start).cgPath,
             padPath(at: target).cgPath,
             padPath(at: target).cgPath,
-            padPath(at: rest, scale: 0.85).cgPath,
+            padPath(at: rest).cgPath,
         ]
         patPadLayer.path = padPath(at: rest,
                                    scale: 0.85).cgPath
@@ -642,14 +490,6 @@ final class CatPawView: UIView {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.patGeneration == generation
             else { return }
-            self.leftArmLayer.isHidden = false
-            self.rightArmLayer.isHidden = false
-            self.leftPadLayer.isHidden = false
-            self.rightPadLayer.isHidden = false
-            self.leftSheenLayer.isHidden = false
-            self.rightSheenLayer.isHidden = false
-            self.leftFurLayer.isHidden = false
-            self.rightFurLayer.isHidden = false
             self.patArmLayer.isHidden = true
             self.patPadLayer.isHidden = true
             self.patSheenLayer.isHidden = true
@@ -711,19 +551,10 @@ final class CatPawView: UIView {
         duckAnimation.toValue = duckSink
         headView.layer.removeAnimation(forKey: "duck")
         headView.layer.add(duckAnimation, forKey: "duck")
-        for bodyPart in [tailOutlineLayer, tailLayer,
-                         bodyLayer, chestLayer] {
-            bodyPart.transform = CATransform3DMakeTranslation(
-                0, duckSink, 0)
-            bodyPart.removeAnimation(forKey: "duck")
-            bodyPart.add(duckAnimation, forKey: "duck")
-        }
         fadeAnimation.fromValue = 1
         fadeAnimation.toValue = 0
-        for arm in [leftArmLayer, rightArmLayer,
-                    leftPadLayer, rightPadLayer,
-                    leftSheenLayer, rightSheenLayer,
-                    leftFurLayer, rightFurLayer] {
+        for arm in [patArmLayer, patPadLayer,
+                    patSheenLayer, patFurLayer] {
             arm.opacity = 0
             arm.removeAnimation(forKey: "duckFade")
             arm.add(fadeAnimation, forKey: "duckFade")
@@ -741,10 +572,8 @@ final class CatPawView: UIView {
         isDucked = false
         idleMask.removeAllAnimations()
         layer.mask = nil
-        for arm in [leftArmLayer, rightArmLayer,
-                    leftPadLayer, rightPadLayer,
-                    leftSheenLayer, rightSheenLayer,
-                    leftFurLayer, rightFurLayer] {
+        for arm in [patArmLayer, patPadLayer,
+                    patSheenLayer, patFurLayer] {
             arm.removeAnimation(forKey: "duckFade")
             arm.opacity = 1
         }
@@ -754,12 +583,6 @@ final class CatPawView: UIView {
         duckAnimation.duration = 0.16
         headView.layer.removeAnimation(forKey: "duck")
         headView.layer.add(duckAnimation, forKey: "duck")
-        for bodyPart in [tailOutlineLayer, tailLayer,
-                         bodyLayer, chestLayer] {
-            bodyPart.transform = CATransform3DIdentity
-            bodyPart.removeAnimation(forKey: "duck")
-            bodyPart.add(duckAnimation, forKey: "duck")
-        }
         duckAnimation.duration = 0.35
     }
 
